@@ -50,6 +50,7 @@
   dev.weavejester/ragtime {:mvn/version "0.12.1"}
   honeysql/honeysql {:mvn/version "1.0.461"}
   migratus/migratus {:mvn/version "1.6.8"}
+  org.xerial/sqlite-jdbc {:mvn/version "3.55.0.0"}
 
   cljfx/cljfx {:mvn/version "1.10.362"}
   clojure2d/clojure2d {:mvn/version "1.4.5"}

@@ -153,3 +153,16 @@ did not reload.
 **Remedy:** reload each *edited* namespace by name — its own file changed, so it is
 picked up — or restart the JVM. Do not trust a green suite that ran while `:stale`
 was non-empty.
+
+## T12 — `next.jdbc` qualifies result columns by table name
+
+**Symptom:** a row that a query plainly returned reads as absent or nil —
+`(get row :content)` is nil even though `SELECT content …` matched a row, so an
+existence check falsely reports no object.
+
+**Cause:** `next.jdbc`'s default result-set builder keys a row by the table-
+qualified column name, for example `:objects/content`, not by the bare column
+label `:content`.
+
+**Remedy:** pass `{:builder-fn next.jdbc.result-set/as-unqualified-maps}` to the
+query, or read the qualified keys deliberately. Do not assume the bare label.
