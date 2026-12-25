@@ -1,7 +1,9 @@
 {
   "private": true,
   "dependencies": {
+    "js-synthesizer": "1.13.0",
     "three": "^0.160.0",
+    "vexflow": "5.12.0",
     "wabt": "1.0.39"
   }
 }

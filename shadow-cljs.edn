@@ -37,9 +37,9 @@
    :js-options
    {:resolve
     {"fs" {:target :file
-            :file "src/omkamra/dsp/wabt-fs-stub.js"}
+           :file "src/omkamra/dsp/wabt-fs-stub.js"}
      "process" {:target :file
-                 :file "src/omkamra/dsp/wabt-fs-stub.js"}}}
+                :file "src/omkamra/dsp/wabt-fs-stub.js"}}}
    :modules
    {:main
     {:init-fn omkamra.dsp.harness.testbed/init}}}
@@ -70,4 +70,16 @@
    :asset-path "/omkamra/body/examples"
    :modules
    {:main
-    {:init-fn omkamra.body.examples/init}}}}}
+    {:init-fn omkamra.body.examples/init}}}
+
+  ;; The piano trainer page, served by omkamra.dev.on-demand-http at
+  ;; /omkamra/piano-trainer. js-synthesizer's libfluidsynth asset is served at
+  ;; runtime by omkamra.piano-trainer.dev.assets (never imported by Shadow), so
+  ;; its Node-only `process`/`require("fs")` branch needs no resolve stub.
+  :omkamra.piano-trainer
+  {:target :browser
+   :output-dir ".dev/cljs/omkamra/piano_trainer"
+   :asset-path "/omkamra/piano_trainer"
+   :modules
+   {:main
+    {:init-fn omkamra.piano-trainer/init}}}}}
