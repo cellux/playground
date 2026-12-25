@@ -1,15 +1,15 @@
 {:hooks {:analyze-call {omkamra.assembler.6502/define-asm hooks.assembler/define-asm
-                         omkamra.assembler.6502/asm hooks.assembler/asm
-                         omkamra.assembler/define-resource hooks.assembler/define-resource
-                         omkamra.cgen.core/defn hooks.cgen/defn
-                         omkamra.cgen.core/fn hooks.cgen/anonymous-fn
-                         omkamra.dsp/defn hooks.dsp/defn
-                         omkamra.dsp/fn hooks.dsp/dsp-fn
-                         omkamra.dsp/defstruct hooks.dsp/dsp-defstruct
-                         squint.defclass/defclass hooks.squint/defclass
-                         omkamra.vice/with-conn hooks.vice/with-binding-vector
-                         omkamra.vice.driver/with-conn hooks.vice/with-binding-vector
-                         omkamra.vice.examples.common/with-run hooks.vice/with-binding-vector}}
+                        omkamra.assembler.6502/asm hooks.assembler/asm
+                        omkamra.assembler/define-resource hooks.assembler/define-resource
+                        omkamra.cgen.core/defn hooks.cgen/defn
+                        omkamra.cgen.core/fn hooks.cgen/anonymous-fn
+                        omkamra.dsp/defn hooks.dsp/defn
+                        omkamra.dsp/fn hooks.dsp/dsp-fn
+                        omkamra.dsp/defstruct hooks.dsp/dsp-defstruct
+                        squint.defclass/defclass hooks.squint/defclass
+                        omkamra.vice/with-conn hooks.vice/with-binding-vector
+                        omkamra.vice.driver/with-conn hooks.vice/with-binding-vector
+                        omkamra.vice.examples.common/with-run hooks.vice/with-binding-vector}}
 
  :lint-as
  {;; spel ships these as clj-kondo config exports; mirror them here so the
@@ -28,4 +28,8 @@
   ;; The facade re-exports the instance lifecycle (`dsp/process!` is
   ;; `omkamra.dsp.instance/process!`), so lint each alias as a `def`: the first
   ;; argument is the interned name, not a value expression.
-  omkamra.dsp/defalias clojure.core/def}}
+  omkamra.dsp/defalias clojure.core/def
+
+  ;; Test helper `(with-site [env opts] body...)` binds `env` exactly like a
+  ;; `let`, so lint it as one.
+  omkamra.dev.deploy-test/with-site clojure.core/let}}

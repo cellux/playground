@@ -166,3 +166,21 @@ label `:content`.
 
 **Remedy:** pass `{:builder-fn next.jdbc.result-set/as-unqualified-maps}` to the
 query, or read the qualified keys deliberately. Do not assume the bare label.
+
+## T13 — Playwright does not report `AudioWorklet.addModule` fetches
+
+**Symptom:** while verifying a page that loads AudioWorklet modules, Playwright's
+`page.on-request` / `page.on-response` handlers never fire for the worklet
+scripts, so a check that "the asset loaded" or "the server returned 200" sees
+nothing — even though the app's audio state advanced and the script really was
+served.
+
+**Cause:** `AudioWorklet.addModule(...)` resolves its module in the worklet
+global scope, which is not part of the page's main network event stream that
+Playwright forwards. The request is made, but the page-level events do not show
+it.
+
+**Remedy:** verify worklet assets through the app's resulting state (for
+example, an audio status that only reaches its next value after every
+`addModule` promise resolves) or through the HTTP server's own access log, not
+through Playwright request/response events.

@@ -1,0 +1,27 @@
+{:site
+ {:title "zengoerc.github.io"
+  :description "Browser apps and experiments built with ClojureScript."
+  :base-url "https://zengoerc.github.io/"
+  :nojekyll? true}
+
+ :repo
+ {:path ".dev/repositories/zengoerc.github.io"
+  :remote "origin"
+  :url "git@github.com:zengoerc/zengoerc.github.io.git"
+  :branch "main"}
+
+ :apps
+ [{:id :piano-trainer
+   :build-id :omkamra.piano-trainer
+   :path "piano-trainer"
+   :title "Piano Trainer"
+   :description "Scale and chord ear/sight training with MIDI and FluidSynth WASM."
+   :module-hash-names true
+   :closure-defines
+   {omkamra.piano-trainer.audio/libfluidsynth-url "./assets/libfluidsynth-2.4.6.js"
+    omkamra.piano-trainer.audio/worklet-url "./assets/js-synthesizer.worklet.js"}
+   :assets
+   [{:from "node_modules/js-synthesizer/externals/libfluidsynth-2.4.6.js"
+     :to "assets/libfluidsynth-2.4.6.js"}
+    {:from "node_modules/js-synthesizer/dist/js-synthesizer.worklet.js"
+     :to "assets/js-synthesizer.worklet.js"}]}]}

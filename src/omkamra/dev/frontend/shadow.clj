@@ -13,7 +13,7 @@
     build-or-namespace
     (keyword (str build-or-namespace))))
 
-(defn- page-module
+(defn page-module
   "The module whose page the on-demand frontend serves, or nil when the build has
   no page module.
 
@@ -52,7 +52,7 @@
           (throw (ex-info "the build has several page modules; name one with :omkamra.dev.frontend/module"
                           {:build-id build-id :candidates candidates})))))))
 
-(defn- module-order
+(defn module-order
   "The page module and its transitive dependencies, dependencies first.
 
   A multi-module browser build needs its base modules loaded before the page
@@ -70,7 +70,13 @@
       (visit module)
       @order)))
 
-(defn- browser-build
+(defn browser-build
+  "Return a compatible browser build descriptor for `build-or-namespace`, or nil.
+
+  A descriptor has `:build-id`, `:namespace`, `:output-dir`, `:asset-path`,
+  `:module`, and `:scripts` (module ids in dependency order). Shared by the
+  development frontend and `omkamra.dev.deploy` so single-module and
+  multi-module builds have one source of truth for script selection."
   [build-or-namespace]
   (let [build-id (build-id build-or-namespace)
         build (get-in (shadow/get-config) [:builds build-id])]
@@ -85,6 +91,10 @@
            :asset-path (str/replace (:asset-path build) #"/$" "")
            :module module
            :scripts (module-order (:modules build) module)})))))
+
+(defn configured-build-ids
+  "Return the set of all registered Shadow build ids, compatible or not." []
+  (set (keys (get-in (shadow/get-config) [:builds]))))
 
 (defn list-builds
   "Return all registered, compatible browser build descriptors." []

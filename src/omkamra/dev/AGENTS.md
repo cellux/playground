@@ -20,6 +20,16 @@ namespaces when necessary.
 - `omkamra.dev.playwright` — drive a real browser through a curated subset of
   spel: launch a headless session, navigate, wait, evaluate JavaScript, inspect
   and interact with elements, and capture a screenshot.
+- `omkamra.dev.deploy` — discover `deploy/<target>/manifest.edn` deploy targets,
+  build registered Shadow browser apps in release mode in-process, assemble
+  subpath-safe static bundles with a landing page, and stage them into a
+  target's Git checkout under `.dev/repositories/`. `deploy-app!` / `deploy-all!`
+  are local by default (build + stage only; no clone, fetch, or push) so they
+  work without Git credentials; `:remote? true` opts into sync and push, and
+  `commit!` / `commit-and-push!` are available directly. A staged target is
+  previewable in a browser on the same port as the rest of the harness:
+  `omkamra.dev.on-demand-http` serves `/deploy/<target>/` and
+  `/deploy/<target>/<app>/` from the target's checkout.
 - `omkamra.dev.tools` — reload namespaces and create persistent aliases.
 
 When using an entrypoint through `clojure_eval`:

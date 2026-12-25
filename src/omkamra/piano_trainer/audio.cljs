@@ -12,8 +12,8 @@
   (:require [clojure.string :as str]
             ["js-synthesizer" :as jss]))
 
-(def libfluidsynth-url "/omkamra/piano-trainer/dev/assets/libfluidsynth")
-(def worklet-url "/omkamra/piano-trainer/dev/assets/worklet")
+(goog-define libfluidsynth-url "/omkamra/piano-trainer/dev/assets/libfluidsynth")
+(goog-define worklet-url "/omkamra/piano-trainer/dev/assets/worklet")
 
 (def prompt-channel 0)
 (def echo-channel 1)

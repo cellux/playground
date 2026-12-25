@@ -2,6 +2,7 @@
   "Implementation of the convention-based Ring and Shadow page server."
   (:require [clojure.string :as str]
             [integrant.core :as ig]
+            [omkamra.dev.deploy.preview :as deploy-preview]
             [omkamra.dev.frontend.shadow :as frontend]
             [omkamra.dev.systems :as systems]
             [org.httpkit.server :as http-kit]))
@@ -80,9 +81,11 @@
   (some-> (endpoint-symbols uri) second first))
 
 (defn- handler
-  "Serve generated CLJS assets, Ring handlers, then registered CLJS pages."
+  "Serve staged deploy previews, generated CLJS assets, Ring handlers, then
+  registered CLJS pages."
   [compiler request]
-  (or (frontend/asset-response compiler (:uri request))
+  (or (deploy-preview/response request)
+      (frontend/asset-response compiler (:uri request))
       (when-let [descriptor (resolve-handler (:uri request))]
         (let [handler-var (:handler-var descriptor)]
           (@handler-var request)))
