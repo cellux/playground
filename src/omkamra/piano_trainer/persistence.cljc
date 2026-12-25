@@ -25,6 +25,8 @@
    :maxMidi 72
    :showTarget true
    :echoInput true
+   :fixedVelocity false
+   :fixedVelocityValue 100
    :midiInputId "all"
    :keyboardBaseOctave 3
    :soundfontMeta nil})
@@ -84,6 +86,14 @@
                       (if (boolean? value) value (:showTarget default-settings)))
         echo-input (let [value (setting raw :echoInput)]
                      (if (boolean? value) value (:echoInput default-settings)))
+        fixed-velocity (let [value (setting raw :fixedVelocity)]
+                         (if (boolean? value) value (:fixedVelocity default-settings)))
+        fixed-velocity-value (let [value (setting raw :fixedVelocityValue)]
+                               (if (and (number? value)
+                                        (integer? value)
+                                        (<= 1 value 127))
+                                 value
+                                 (:fixedVelocityValue default-settings)))
         midi-input-id (let [value (setting raw :midiInputId)]
                         (if (and (string? value) (not (empty? value)))
                           value
@@ -102,6 +112,8 @@
      :maxMidi max-midi
      :showTarget show-target
      :echoInput echo-input
+     :fixedVelocity fixed-velocity
+     :fixedVelocityValue fixed-velocity-value
      :midiInputId midi-input-id
      :keyboardBaseOctave base-octave
      :soundfontMeta (normalize-soundfont-meta (setting raw :soundfontMeta))}))
@@ -119,6 +131,8 @@
      "maxMidi" (:maxMidi settings)
      "showTarget" (:showTarget settings)
      "echoInput" (:echoInput settings)
+     "fixedVelocity" (:fixedVelocity settings)
+     "fixedVelocityValue" (:fixedVelocityValue settings)
      "midiInputId" (:midiInputId settings)
      "keyboardBaseOctave" (:keyboardBaseOctave settings)
      "soundfontMeta" (when meta

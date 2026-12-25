@@ -77,7 +77,7 @@
                 (when-not (contains? @held code)
                   (let [midi (midi-for-offset @base-octave (get tracker-keys code))]
                     (swap! held assoc code midi)
-                    (on-event {:type :note-on :midi midi :velocity 100})))
+                    (on-event {:type :note-on :midi midi :velocity 100 :source :keyboard})))
 
                 :else nil))))
         keyup

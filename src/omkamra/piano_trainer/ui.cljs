@@ -157,6 +157,17 @@
              :checked (:echoInput settings)
              :on {:change (:echo-input actions)}}]
     [:span.field-label "Play my input"]]
+   [:span.field.fixed-velocity
+    [:label.checkbox-line
+     [:input {:type "checkbox"
+              :checked (:fixedVelocity settings)
+              :on {:change (:fixed-velocity actions)}}]
+     [:span.field-label "Fix MIDI velocity"]]
+    [:input.velocity-input
+     {:type "number" :min 1 :max 127
+      :value (:fixedVelocityValue settings)
+      :disabled (not (:fixedVelocity settings))
+      :on {:change (:fixed-velocity-value actions)}}]]
    [:label.field
     [:span.field-label "MIDI input"]
     [:select {:on {:change (:midi-input actions)}}

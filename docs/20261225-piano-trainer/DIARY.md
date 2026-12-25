@@ -85,6 +85,17 @@ still correct). Remedy: enumerate with `inputs.forEach`, recorded as T13 in
 two named devices enumerate, per-device routing works, and a Note On grades
 green.
 
+## 2026-12-25T17:40Z — Fixed MIDI velocity option
+
+Added a `Fix MIDI velocity` checkbox with a neighbouring number input (default
+100) to the control bar. When enabled, Note Ons whose `:source` is `:midi` are
+sent to FluidSynth with the configured velocity (keyboard input keeps its own
+100). This only affects the user's echo; the exercise prompt keeps its own
+velocity. Settings gained `:fixedVelocity` / `:fixedVelocityValue` (validated
+1–127 by `persistence/normalize`), and `midi.cljs` / `keyboard.cljs` now tag
+their messages with `:source`. Verified in Chromium: off → 20, on(100) → 100,
+on(64) → 64, and the value survives a reload.
+
 ## 2026-12-25T17:26Z — HANDOFF
 
 Done and verified as above. Remaining, all environmental or manual:

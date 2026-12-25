@@ -15,6 +15,8 @@
                         :maxMidi 96
                         :showTarget false
                         :echoInput false
+                        :fixedVelocity true
+                        :fixedVelocityValue 64
                         :keyboardBaseOctave 5
                         :soundfontMeta {:name "x.sf2" :size 123 :lastModified 456})]
     (is (= settings (persistence/normalize (persistence/encode settings))))))
@@ -53,6 +55,14 @@
     (is (= 3 (:keyboardBaseOctave (persistence/normalize {:keyboardBaseOctave 99}))))
     (is (= 1 (:keyboardBaseOctave (persistence/normalize {:keyboardBaseOctave 1}))))
     (is (= "all" (:midiInputId (persistence/normalize {:midiInputId 7})))))
+  (testing "fixed MIDI velocity defaults to off / 100 and is range-checked"
+    (is (= false (:fixedVelocity (persistence/normalize {}))))
+    (is (= 100 (:fixedVelocityValue (persistence/normalize {}))))
+    (is (= false (:fixedVelocity (persistence/normalize {:fixedVelocity "yes"}))))
+    (is (= 64 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 64}))))
+    (is (= 127 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 127}))))
+    (is (= 100 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 0}))))
+    (is (= 100 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 200})))))
   (testing "incomplete soundfont metadata is discarded"
     (is (nil? (:soundfontMeta (persistence/normalize {:soundfontMeta {:name "x"}}))))
     (is (= {:name "x" :size 1 :lastModified 2}

@@ -48,7 +48,7 @@
             (when (or (= @selected "all") (= @selected id))
               (when-let [message (parse-message (.-data event))]
                 (when-let [f @on-event-fn]
-                  (f message))))))))
+                  (f (assoc message :source :midi)))))))))
 
 (defn- input-entries
   "The `MIDIAccess.inputs` collection is a WebIDL maplike, so its iterator

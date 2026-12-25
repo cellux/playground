@@ -75,6 +75,16 @@
                     (commit-settings! (assoc s :showTarget (.-checked (.-target event))) false))
      :echo-input (fn [event]
                    (commit-settings! (assoc s :echoInput (.-checked (.-target event))) false))
+     :fixed-velocity (fn [event]
+                       (commit-settings! (assoc s :fixedVelocity
+                                                (.-checked (.-target event)))
+                                         false))
+     :fixed-velocity-value (fn [event]
+                             (let [value (js/parseInt (.-value (.-target event)) 10)]
+                               (when-not (js/isNaN value)
+                                 (commit-settings! (assoc s :fixedVelocityValue
+                                                          (-> value (max 1) (min 127)))
+                                                   false))))
      :midi-input (fn [event]
                    (let [id (.-value (.-target event))]
                      (midi/set-device! id)
@@ -217,7 +227,17 @@
 ;;; Note input
 ;;; ---------------------------------------------------------------------------
 
-(defn- handle-note-event! [{:keys [type midi velocity value]}]
+(defn- note-velocity
+  "Velocity to use for a Note On. When `Fix MIDI velocity` is enabled, MIDI
+  input is overridden with the configured value; everything else keeps its own
+  velocity (the computer keyboard sends 100)."
+  [{:keys [velocity source]}]
+  (let [settings (:settings @app)]
+    (if (and (:fixedVelocity settings) (= :midi source))
+      (:fixedVelocityValue settings)
+      (or velocity 100))))
+
+(defn- handle-note-event! [{:keys [type midi value] :as event}]
   (let [settings (:settings @app)
         echo? (:echoInput settings)
         note-midi midi]
@@ -227,8 +247,10 @@
                  ;; resuming here matches the plan's intent and is harmless.
                  (audio/resume!)
                  (when echo?
-                   (audio/note-on! audio/echo-channel note-midi (or velocity 100)))
-                 (dispatch-session! (session/note-on (:session @app) note-midi (or velocity 100))))
+                   (audio/note-on! audio/echo-channel note-midi (note-velocity event)))
+                 (dispatch-session! (session/note-on (:session @app)
+                                                     note-midi
+                                                     (note-velocity event))))
       :note-off (do
                   (audio/note-off! audio/echo-channel note-midi)
                   (dispatch-session! (session/note-off (:session @app) note-midi)))
@@ -309,6 +331,8 @@
    .status.feedback { font-weight: 600; color: #0f172a; }
    .midi-status { display: inline-flex; align-items: center; gap: 6px; }
    .midi-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+   .checkbox-line { display: flex; align-items: center; gap: 6px; }
+   .velocity-input { width: 4.5em; }
    .staffs { display: flex; gap: 16px; align-items: flex-start; margin-top: 8px; }
    .staff-card { flex: 1 1 0; min-width: 0; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.06); }
    .staff-card-header { display: flex; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid #f1f5f9; font-weight: 600; }
