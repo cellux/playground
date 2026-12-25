@@ -24,7 +24,7 @@
          :session (session/initial-state)
          :exercise nil
          :audio @audio/status
-         :midi {:supported? false :inputs [] :selected "all" :status ""}
+         :midi {:state :unknown :error nil :inputs [] :selected "all"}
          :keyboard-hint ""}))
 
 (defonce runtime
@@ -80,6 +80,7 @@
                      (midi/set-device! id)
                      (swap! app assoc-in [:midi :selected] id)
                      (commit-settings! (assoc s :midiInputId id) false)))
+     :retry-midi (fn [event] (blur! event) (midi/retry!))
      :load-soundfont (fn [event]
                        (let [^js input (.-target event)
                              files (.-files input)]
@@ -306,6 +307,8 @@
    .badge { background: #e2e8f0; border-radius: 999px; padding: 2px 10px; font-size: 12px; }
    .status-strip { display: flex; flex-wrap: wrap; gap: 16px; padding: 8px 0; color: #475569; font-size: 13px; }
    .status.feedback { font-weight: 600; color: #0f172a; }
+   .midi-status { display: inline-flex; align-items: center; gap: 6px; }
+   .midi-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
    .staffs { display: flex; gap: 16px; align-items: flex-start; margin-top: 8px; }
    .staff-card { flex: 1 1 0; min-width: 0; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.06); }
    .staff-card-header { display: flex; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid #f1f5f9; font-weight: 600; }
@@ -379,10 +382,9 @@
                             (midi/set-device! (:midiInputId (:settings @app)))
                             (swap! app assoc-in [:midi :selected] @midi/selected)
                             (render!))
-               :on-status (fn [{:keys [supported? error]}]
-                            (swap! app assoc-in [:midi :supported?] supported?)
-                            (swap! app assoc-in [:midi :status]
-                                   (if supported? "MIDI ready" (or error "Web MIDI unavailable")))
+               :on-status (fn [{:keys [state error]}]
+                            (swap! app assoc-in [:midi :state] (or state :unknown))
+                            (swap! app assoc-in [:midi :error] error)
                             (render!))})
   (start-new-exercise!)
   (-> (audio/init!)

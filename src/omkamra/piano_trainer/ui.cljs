@@ -173,6 +173,38 @@
    [:button {:type "button" :on {:click (:replay actions)}} "Replay"]
    [:button {:type "button" :on {:click (:next actions)}} "Next"]])
 
+(defn- midi-effective-state [{:keys [state inputs]}]
+  (if (and (= state :ready) (seq inputs)) :active state))
+
+(defn- midi-color [state]
+  (case state
+    :active "#15803d"
+    :ready "#d97706"
+    :requesting "#d97706"
+    :pending "#d97706"
+    :denied "#b91c1c"
+    "#94a3b8"))
+
+(defn- midi-label [{:keys [inputs] :as midi}]
+  (let [count (count inputs)]
+    (case (midi-effective-state midi)
+      :active (str "MIDI: " count (if (= 1 count) " device" " devices"))
+      :ready "MIDI: no devices"
+      :requesting "MIDI: requesting access…"
+      :pending "MIDI: waiting for permission"
+      :denied "MIDI: access denied"
+      :unsupported "MIDI: unavailable"
+      "MIDI: unknown")))
+
+(defn- midi-indicator [midi actions]
+  (let [state (midi-effective-state midi)]
+    [:span.status.midi-status
+     {:title (or (:error midi) "")}
+     [:span.midi-dot {:style {:background (midi-color state)}}]
+     [:span (midi-label midi)]
+     (when (contains? #{:denied :pending} state)
+       [:button.link {:type "button" :on {:click (:retry-midi actions)}} "Retry MIDI"])]))
+
 (defn- status-strip [{:keys [audio midi keyboard-hint session show-target exercise actions]}]
   [:div.status-strip
    [:span.status.audio
@@ -180,7 +212,7 @@
       [:button.link {:type "button" :on {:click (:resume-audio actions)}}
        (audio-state-text audio)]
       (audio-state-text audio))]
-   [:span.status (or (:status midi) "")]
+   (midi-indicator midi actions)
    [:span.status keyboard-hint]
    [:span.status.feedback (feedback-text {:session session
                                           :show-target show-target

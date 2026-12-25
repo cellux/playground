@@ -36,21 +36,78 @@ advanced scale 29 steps); tracker keys grade green then auto-advance and red
 then retry. `TimGM6mb.sf2` loads to `:ready`, persists in IndexedDB, restores
 and clears.
 
-## 2026-12-25T16:42Z — HANDOFF
+## 2026-12-25T17:26Z — Fixes from commit 36a55ad reviewed; Firefox MIDI
+
+The `piano trainer` commit (`36a55ad`) is a single import, so its fixes are
+identified by inspection rather than a diff. The substantive ones:
+
+- `storage.cljs`: persist the .sf2 bytes as a `Blob` instead of an inline
+  `ArrayBuffer`, bypassing Chromium's ~128 MB inline IndexedDB value limit
+  (needed for a 148 MB FluidR3); convert a stored `Blob` back to an
+  `ArrayBuffer` on load; `request->promise` now guards double-settling and
+  handles transaction `onerror`/`onabort` rather than swallowing failures.
+- `audio.cljs`: `:loading?` flag, `set-restoring!` and a loading-aware
+  `refresh-status!`; `create-engine!`/`recreate-engine!`; transactional
+  `load-soundfont!` with `:restore-previous` that recreates the engine and
+  reloads the persisted SoundFont when a new load fails (PLAN §6 rollback).
+- `keyboard.cljs` + driver: `:on-octave-change`, so `[` / `]` updates the hint
+  and settings immediately.
+- driver: the file input clears its value after a load (the same file is
+  re-selectable), and restore uses `:restore-previous` / `set-restoring!`.
+- Tests grew to 31 tests / 2814 assertions; all pass.
+
+Also investigated the Firefox Web MIDI report: Firefox 108+ exposes
+`requestMIDIAccess` but gates it behind a per-origin site permission add-on and
+silently denies when no device is connected (MDN, plus a Firefox run reporting
+`SecurityError: WebMIDI requires a site permission add-on to activate`). Added
+the `midi.cljs` request generation/timeout with `request!`/`retry!`, a
+`Retry MIDI` link in `ui.cljs`, and the `:retry-midi` driver action (in the
+working tree, uncommitted at this entry).
+
+## 2026-12-25T17:31Z — Web MIDI status indicator
+
+Replaced the plain MIDI status string with a status pill in the status strip: a
+coloured dot plus a label derived from the state `midi.cljs` now reports
+(`:unsupported`, `:requesting`, `:pending`, `:denied`, `:ready`), promoted to
+`:active` when the device list is non-empty. `:denied` and `:pending` show the
+`Retry MIDI` link; the failure message is the pill's tooltip. The driver stores
+`[:midi :state]`/`[:midi :error]` instead of `:supported?`/`:status`. Verified
+in Chromium: red dot + `MIDI: access denied` + `Retry MIDI`.
+
+## 2026-12-25T17:33Z — MIDI input enumeration fixed (T13)
+
+Symptom: with a real keyboard the status pill showed `MIDI: 2 devices` but
+playing produced nothing. Cause: `MIDIAccess.inputs` is a WebIDL maplike, so
+`Array.from(inputs)` yielded `[id, port]` pairs and `attach-input!` set
+`onmidimessage` on the pair arrays instead of the ports (the device count was
+still correct). Remedy: enumerate with `inputs.forEach`, recorded as T13 in
+`TRAPS.md`. Verified with a stubbed `MIDIAccess` in both Chromium and Firefox:
+two named devices enumerate, per-device routing works, and a Note On grades
+green.
+
+## 2026-12-25T17:26Z — HANDOFF
 
 Done and verified as above. Remaining, all environmental or manual:
 
 1. **Manual MIDI hardware check** (PLAN §11.6): hot-plug, device selector,
    block chords, sustain pedal and echo toggle with a physical keyboard. Web
    MIDI is unavailable in this sandbox, so only the graceful-degradation path
-   was exercised.
+   was exercised. Firefox additionally requires a per-origin site permission
+   add-on and a device connected before the request; the app now reports that
+   after a 5 s timeout and offers `Retry MIDI`. The maplike enumeration bug
+   that made real devices inert is fixed (T13) and validated with a stubbed
+   `MIDIAccess`, but still wants a confirmation with physical hardware. The
+   Firefox `Retry MIDI`/status work (`midi.cljs`, `ui.cljs`,
+   `piano_trainer.cljs`) is uncommitted at this entry.
 2. **148 MB `FluidR3_GM.sf2` spike** (PLAN §6): `/usr/share/soundfonts` is
-   absent here; `TimGM6mb.sf2` (6 MB) loads and persists. Re-run the load/clear
-   check with a large `.sf2` to confirm no WASM OOM.
-3. **Auto-restore UX polish (D8):** after a refresh, status reads
-   `:no-soundfont` until the first gesture resumes the context, at which point
-   the persisted SoundFont loads without re-selecting the file. A future change
-   could surface a pending-restore state instead.
+   absent here; `TimGM6mb.sf2` (6 MB) loads, persists, restores and clears.
+   The SoundFont is now persisted as a Blob, which removes Chromium's ~128 MB
+   inline IndexedDB value limit, but the spike should still be re-run with a
+   real 148 MB `.sf2` to confirm no WASM OOM or IndexedDB quota error.
+3. **Auto-restore (D8):** `restore-soundfont!` now calls
+   `audio/set-restoring!`, so a persisted SoundFont shows a loading/suspended
+   state instead of `:no-soundfont`. It still finishes loading only after the
+   first user gesture, because autoplay policy forbids a silent resume.
 4. **Two-VexFlow-voice draw** uses `Voice.SOFT` mode with `GhostNote` spacers;
    wide/chord exercises were checked visually, but a page-by-page visual pass on
    all 48 scales is not automated.
