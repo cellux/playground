@@ -30,6 +30,7 @@
 (defonce runtime
   (atom {:timers []
          :prompt-timers []
+         :echo-timers {}
          :pending-prompt nil
          :cleanups []
          :exercise-counter 0}))
@@ -54,7 +55,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (declare commit-settings! start-new-exercise! replay! next-exercise!
-         load-soundfont-file! clear-soundfont! blur! dispatch-session!)
+         load-soundfont-file! clear-soundfont! blur! dispatch-session!
+         release-all-echo! silence-all!)
 
 (defn- actions []
   (let [s (:settings @app)]
@@ -74,7 +76,9 @@
      :show-target (fn [event]
                     (commit-settings! (assoc s :showTarget (.-checked (.-target event))) false))
      :echo-input (fn [event]
-                   (commit-settings! (assoc s :echoInput (.-checked (.-target event))) false))
+                   (let [enabled? (.-checked (.-target event))]
+                     (when-not enabled? (release-all-echo!))
+                     (commit-settings! (assoc s :echoInput enabled?) false)))
      :fixed-velocity (fn [event]
                        (commit-settings! (assoc s :fixedVelocity
                                                 (.-checked (.-target event)))
@@ -85,6 +89,13 @@
                                  (commit-settings! (assoc s :fixedVelocityValue
                                                           (-> value (max 1) (min 127)))
                                                    false))))
+     :note-duration (fn [event]
+                      (let [value (js/parseInt (.-value (.-target event)) 10)]
+                        (when-not (js/isNaN value)
+                          (commit-settings! (assoc s :noteDurationMs
+                                                   (-> value (max 100) (min 20000)))
+                                            false))))
+     :all-notes-off (fn [event] (blur! event) (silence-all!))
      :midi-input (fn [event]
                    (let [id (.-value (.-target event))]
                      (midi/set-device! id)
@@ -105,7 +116,7 @@
   {:settings (:settings @app)
    :session (:session @app)
    :exercise (:exercise @app)
-   :audio (:audio @app)
+   :audio (assoc (:audio @app) :context-running? (audio/context-running?))
    :midi (:midi @app)
    :keyboard-hint (or (:keyboard-hint @app) (keyboard/hint))
    :actions (actions)})
@@ -118,12 +129,21 @@
 ;;; Prompt playback
 ;;; ---------------------------------------------------------------------------
 
+(defn- note-duration-ms
+  "The configured ring time shared by echoed and prompt notes."
+  []
+  (:noteDurationMs (:settings @app)))
+
 (defn- play-prompt! [exercise token]
   (let [playback (:playback exercise)
-        total (reduce max 0 (map #(+ (:start-ms %) (:duration-ms %)) playback))]
-    (doseq [{:keys [midi start-ms duration-ms velocity]} playback]
+        duration (note-duration-ms)
+        ;; The prompt busies the session until its last note is released, which
+        ;; now follows the configured duration rather than the exercise's own
+        ;; `:duration-ms`.
+        total (reduce max 0 (map #(+ (:start-ms %) duration) playback))]
+    (doseq [{:keys [midi start-ms velocity]} playback]
       (timeout! :prompt-timers start-ms #(audio/note-on! audio/prompt-channel midi velocity))
-      (timeout! :prompt-timers (+ start-ms duration-ms)
+      (timeout! :prompt-timers (+ start-ms duration)
                 #(audio/note-off! audio/prompt-channel midi)))
     (timeout! :prompt-timers (+ total 40)
               #(dispatch-session! (session/prompt-ended (:session @app) token)))))
@@ -227,6 +247,37 @@
 ;;; Note input
 ;;; ---------------------------------------------------------------------------
 
+(defn- cancel-echo-timer!
+  [midi]
+  (when-let [timer (get (:echo-timers @runtime) midi)]
+    (js/clearTimeout timer)
+    (swap! runtime update :echo-timers dissoc midi)))
+
+(defn- schedule-echo-off!
+  "Release an echoed note after the configured note duration. The device's own
+  Note Off only affects grading, so a note rings for the full duration."
+  [midi]
+  (cancel-echo-timer! midi)
+  (let [timer (js/setTimeout (fn []
+                               (swap! runtime update :echo-timers dissoc midi)
+                               (audio/note-off! audio/echo-channel midi))
+                             (note-duration-ms))]
+    (swap! runtime update :echo-timers assoc midi timer)))
+
+(defn- release-all-echo!
+  "Immediately release every echoed note and cancel its duration timer."
+  []
+  (doseq [[midi timer] (:echo-timers @runtime)]
+    (js/clearTimeout timer)
+    (audio/note-off! audio/echo-channel midi))
+  (swap! runtime assoc :echo-timers {}))
+
+(defn- silence-all!
+  "Panic: release every echoed note and send All Notes Off on all channels."
+  []
+  (release-all-echo!)
+  (audio/all-notes-off-all!))
+
 (defn- note-velocity
   "Velocity to use for a Note On. When `Fix MIDI velocity` is enabled, MIDI
   input is overridden with the configured value; everything else keeps its own
@@ -247,13 +298,15 @@
                  ;; resuming here matches the plan's intent and is harmless.
                  (audio/resume!)
                  (when echo?
-                   (audio/note-on! audio/echo-channel note-midi (note-velocity event)))
+                   (audio/note-on! audio/echo-channel note-midi (note-velocity event))
+                   (schedule-echo-off! note-midi))
                  (dispatch-session! (session/note-on (:session @app)
                                                      note-midi
                                                      (note-velocity event))))
-      :note-off (do
-                  (audio/note-off! audio/echo-channel note-midi)
-                  (dispatch-session! (session/note-off (:session @app) note-midi)))
+      :note-off
+      ;; The note-duration timer owns the audio release, so a device Note Off
+      ;; only updates grading (and the on-screen input).
+      (dispatch-session! (session/note-off (:session @app) note-midi))
       :sustain (when echo?
                  (audio/control-change! audio/echo-channel 64 (or value 0)))
       nil)))
@@ -291,6 +344,7 @@
       (.readAsArrayBuffer reader file))))
 
 (defn- clear-soundfont! []
+  (release-all-echo!)
   (audio/clear-soundfont!)
   (storage/clear-soundfont!)
   (commit-settings! (assoc (:settings @app) :soundfontMeta nil) false))
@@ -333,6 +387,7 @@
    .midi-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
    .checkbox-line { display: flex; align-items: center; gap: 6px; }
    .velocity-input { width: 4.5em; }
+   .duration-input { width: 6em; }
    .staffs { display: flex; gap: 16px; align-items: flex-start; margin-top: 8px; }
    .staff-card { flex: 1 1 0; min-width: 0; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.06); }
    .staff-card-header { display: flex; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid #f1f5f9; font-weight: 600; }
@@ -362,6 +417,12 @@
       (.removeEventListener js/window "pointerdown" resume)
       (.removeEventListener js/window "keydown" resume))))
 
+(defn- add-blur-listener! []
+  (let [release (fn [_event] (release-all-echo!))]
+    (.addEventListener js/window "blur" release)
+    (fn []
+      (.removeEventListener js/window "blur" release))))
+
 (defn- reset-staff-snapshots! []
   (doseq [^js element (js/Array.from (.querySelectorAll js/document ".staff-canvas"))]
     (set! (.-pianoSnapshot element) nil)))
@@ -369,6 +430,9 @@
 (defn- cleanup! []
   (clear-timers! :prompt-timers)
   (clear-timers! :timers)
+  (doseq [timer (vals (:echo-timers @runtime))]
+    (js/clearTimeout timer))
+  (swap! runtime assoc :echo-timers {})
   (swap! runtime assoc :pending-prompt nil)
   (audio/stop-prompt!)
   (doseq [cleanup (:cleanups @runtime)]
@@ -398,10 +462,13 @@
                                                   (assoc (:settings @app)
                                                          :keyboardBaseOctave octave)
                                                   false))})
-          (add-gesture-listener!)])
+          (add-gesture-listener!)
+          (add-blur-listener!)])
   (midi/set-device! (:midiInputId (:settings @app)))
   (midi/init! {:on-event handle-note-event!
                :on-inputs (fn [inputs]
+                            (when (> (count (:inputs (:midi @app))) (count inputs))
+                              (release-all-echo!))
                             (swap! app assoc-in [:midi :inputs] inputs)
                             (midi/set-device! (:midiInputId (:settings @app)))
                             (swap! app assoc-in [:midi :selected] @midi/selected)

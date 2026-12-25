@@ -27,6 +27,7 @@
    :echoInput true
    :fixedVelocity false
    :fixedVelocityValue 100
+   :noteDurationMs 5000
    :midiInputId "all"
    :keyboardBaseOctave 3
    :soundfontMeta nil})
@@ -94,6 +95,12 @@
                                         (<= 1 value 127))
                                  value
                                  (:fixedVelocityValue default-settings)))
+        note-duration-ms (let [value (setting raw :noteDurationMs)]
+                           (if (and (number? value)
+                                    (integer? value)
+                                    (<= 100 value 20000))
+                             value
+                             (:noteDurationMs default-settings)))
         midi-input-id (let [value (setting raw :midiInputId)]
                         (if (and (string? value) (not (empty? value)))
                           value
@@ -114,6 +121,7 @@
      :echoInput echo-input
      :fixedVelocity fixed-velocity
      :fixedVelocityValue fixed-velocity-value
+     :noteDurationMs note-duration-ms
      :midiInputId midi-input-id
      :keyboardBaseOctave base-octave
      :soundfontMeta (normalize-soundfont-meta (setting raw :soundfontMeta))}))
@@ -133,6 +141,7 @@
      "echoInput" (:echoInput settings)
      "fixedVelocity" (:fixedVelocity settings)
      "fixedVelocityValue" (:fixedVelocityValue settings)
+     "noteDurationMs" (:noteDurationMs settings)
      "midiInputId" (:midiInputId settings)
      "keyboardBaseOctave" (:keyboardBaseOctave settings)
      "soundfontMeta" (when meta

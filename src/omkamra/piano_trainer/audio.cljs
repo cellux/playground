@@ -121,10 +121,16 @@
   (-> (resume-context!)
       (.then (fn [_] (refresh-status!)))))
 
+(defn context-running?
+  "Whether the AudioContext is actually running. False means no sound can be
+  heard until a user gesture resumes it (browser autoplay policy)."
+  []
+  (= "running" (context-state)))
+
 (defn ready-for-playback?
   "True when the engine has a SoundFont and the context is running."
   []
-  (and (:sfont-id @engine) (= "running" (context-state))))
+  (and (:sfont-id @engine) (context-running?)))
 
 (defn- install-sfont!
   "Send a cloned copy of `buffer` to `synth` and initialize both piano channels."
@@ -242,3 +248,12 @@
   []
   (all-notes-off! prompt-channel)
   (control-change! prompt-channel 64 0))
+
+(defn all-notes-off-all!
+  "Send MIDI All Notes Off to FluidSynth on every channel, and clear the
+  sustain pedal on both channels so nothing keeps ringing."
+  []
+  (when-let [^js synth (:synth @engine)]
+    (try (.midiAllNotesOff synth) (catch :default _ nil))
+    (try (.midiControl synth prompt-channel 64 0) (catch :default _ nil))
+    (try (.midiControl synth echo-channel 64 0) (catch :default _ nil))))

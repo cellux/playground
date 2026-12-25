@@ -68,3 +68,26 @@ therefore resumes the context (allowed from the file-selection gesture) before
 handing over the bytes. A SoundFont restored from IndexedDB on page load has
 its bytes re-loaded but completes on the first user gesture, because browser
 autoplay policy forbids a silent resume.
+
+## D9 — Echo notes are timer-released, not key-released (superseded by D10)
+
+The user's played notes (channel 1) are held for `:noteDurationMs` (default
+5000 ms) from Note On; the device's Note Off is ignored for audio and only
+affects grading and the on-screen input. This gives a full grand-piano ring but
+means a short tap still rings for the configured duration, so a retrigger
+cancels and reschedules that MIDI number's timer. Echo notes are tracked by
+MIDI number and released early on window blur, MIDI device disconnect, turning
+the echo off, clearing the SoundFont, or the **All notes off** button
+(`audio/all-notes-off-all!`, FluidSynth `midiAllNotesOff` on every channel plus
+`CC 64 = 0`).
+
+## D10 — One configured note duration for echo and prompt
+
+The `:noteDurationMs` setting (default 5000) now governs the release of prompt
+notes (channel 0) as well as echoed notes (channel 1). `play-prompt!` schedules
+each prompt note's Note Off at `start-ms + :noteDurationMs` and keeps the
+session in `:playing-prompt` until the last release; the exercise's own
+`:playback :duration-ms` is retained in the data but no longer drives the
+driver. Consequence: with a long duration, consecutive notes of a multi-step
+exercise (scales, arpeggios) overlap. Input is never blocked — the first user
+Note On still stops the prompt immediately (PLAN §5).

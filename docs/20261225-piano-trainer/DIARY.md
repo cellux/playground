@@ -96,6 +96,41 @@ velocity. Settings gained `:fixedVelocity` / `:fixedVelocityValue` (validated
 their messages with `:source`. Verified in Chromium: off → 20, on(100) → 100,
 on(64) → 64, and the value survives a reload.
 
+## 2026-12-25T18:23Z — Echo note duration, held-note sweep, All notes off
+
+Added a `Note duration (ms)` field (default 5000 = 5 s) that controls how long
+an echoed note rings, and an **All notes off** button. Echo notes are now
+released by a per-MIDI duration timer rather than by the device Note Off (see
+D9), which also gives the trackable "held echo notes" set used to sweep on
+window blur, MIDI disconnect, echo-off and SoundFont clear; the button sends
+FluidSynth `midiAllNotesOff` on all channels and clears sustain. Settings gained
+`:noteDurationMs` (validated 100–20000). Browser-verified with stubbed MIDI:
+default 5000, auto note-off at the configured duration, device Note Off does not
+cut a ringing note, All-notes-off and blur and disconnect all release held echo
+notes. JVM suite 2827 assertions green, clj-kondo/Shadow clean.
+
+## 2026-12-25T18:26Z — Post-reload "Click to enable audio" affordance
+
+Reported: after a reload there is no sound until Replay is pressed. Measured
+with a persisted SoundFont: on reload the AudioContext stays suspended
+(autoplay policy), `:pending-prompt` is retained, and a **neutral click**
+resumes the context and plays the prompt correctly — a MIDI Note On cannot,
+because it is not user activation. The confusing part was the status reading
+`Loading soundfont…` while the real blocker was the gesture. `audio.cljs` now
+exposes `context-running?`, and the status strip shows a clickable `Click to
+enable audio` whenever a SoundFont is loaded but the context is not running.
+Verified: reload → `Click to enable audio`, click → `Audio ready` + prompt
+notes on channel 0.
+
+## 2026-12-25T18:29Z — Prompt notes use the configured duration
+
+The configured `:noteDurationMs` now governs prompt notes (channel 0) too:
+`play-prompt!` schedules each Note Off at `start-ms + :noteDurationMs` and the
+session stays `:playing-prompt` until the last release (D10 supersedes the
+prompt clause of D9). The exercise `:playback :duration-ms` is kept in the data
+but no longer drives playback. Verified with a 300 ms setting: prompt
+on at channel 0, off ~291 ms later.
+
 ## 2026-12-25T17:26Z — HANDOFF
 
 Done and verified as above. Remaining, all environmental or manual:

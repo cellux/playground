@@ -17,6 +17,7 @@
                         :echoInput false
                         :fixedVelocity true
                         :fixedVelocityValue 64
+                        :noteDurationMs 2500
                         :keyboardBaseOctave 5
                         :soundfontMeta {:name "x.sf2" :size 123 :lastModified 456})]
     (is (= settings (persistence/normalize (persistence/encode settings))))))
@@ -63,6 +64,13 @@
     (is (= 127 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 127}))))
     (is (= 100 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 0}))))
     (is (= 100 (:fixedVelocityValue (persistence/normalize {:fixedVelocityValue 200})))))
+  (testing "note duration defaults to 5 s and is range-checked"
+    (is (= 5000 (:noteDurationMs (persistence/normalize {}))))
+    (is (= 2500 (:noteDurationMs (persistence/normalize {:noteDurationMs 2500}))))
+    (is (= 100 (:noteDurationMs (persistence/normalize {:noteDurationMs 100}))))
+    (is (= 20000 (:noteDurationMs (persistence/normalize {:noteDurationMs 20000}))))
+    (is (= 5000 (:noteDurationMs (persistence/normalize {:noteDurationMs 50}))))
+    (is (= 5000 (:noteDurationMs (persistence/normalize {:noteDurationMs 30000})))))
   (testing "incomplete soundfont metadata is discarded"
     (is (nil? (:soundfontMeta (persistence/normalize {:soundfontMeta {:name "x"}}))))
     (is (= {:name "x" :size 1 :lastModified 2}

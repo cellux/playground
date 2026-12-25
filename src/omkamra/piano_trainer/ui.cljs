@@ -42,15 +42,20 @@
   (mapv (fn [midi] [midi (music/note-name (music/midi->spell midi))])
         (range music/min-midi (inc music/max-midi))))
 
-(defn- audio-state-text [{:keys [state error]}]
-  (case state
-    :no-soundfont "No soundfont loaded — click Load soundfont…"
-    :loading-engine "Starting audio engine…"
-    :loading-soundfont "Loading soundfont…"
-    :ready (if error (str "Audio ready — " error) "Audio ready")
-    :suspended "Click to enable audio"
-    :error (str "Audio error: " error)
-    "Audio unavailable"))
+(defn- needs-gesture? [{:keys [name context-running?]}]
+  (and name (not context-running?)))
+
+(defn- audio-state-text [{:keys [state error] :as audio}]
+  (if (needs-gesture? audio)
+    "Click to enable audio"
+    (case state
+      :no-soundfont "No soundfont loaded — click Load soundfont…"
+      :loading-engine "Starting audio engine…"
+      :loading-soundfont "Loading soundfont…"
+      :ready (if error (str "Audio ready — " error) "Audio ready")
+      :suspended "Click to enable audio"
+      :error (str "Audio error: " error)
+      "Audio unavailable")))
 
 (defn- feedback-text [{:keys [session show-target exercise]}]
   (case (:state session)
@@ -169,6 +174,12 @@
       :disabled (not (:fixedVelocity settings))
       :on {:change (:fixed-velocity-value actions)}}]]
    [:label.field
+    [:span.field-label "Note duration (ms)"]
+    [:input.duration-input
+     {:type "number" :min 100 :max 20000 :step 100
+      :value (:noteDurationMs settings)
+      :on {:change (:note-duration actions)}}]]
+   [:label.field
     [:span.field-label "MIDI input"]
     [:select {:on {:change (:midi-input actions)}}
      (option ["all" "All MIDI inputs"] (:selected midi))
@@ -182,7 +193,8 @@
    (when (:name audio)
      [:button {:type "button" :on {:click (:clear-soundfont actions)}} "Clear"])
    [:button {:type "button" :on {:click (:replay actions)}} "Replay"]
-   [:button {:type "button" :on {:click (:next actions)}} "Next"]])
+   [:button {:type "button" :on {:click (:next actions)}} "Next"]
+   [:button {:type "button" :on {:click (:all-notes-off actions)}} "All notes off"]])
 
 (defn- midi-effective-state [{:keys [state inputs]}]
   (if (and (= state :ready) (seq inputs)) :active state))
@@ -219,7 +231,7 @@
 (defn- status-strip [{:keys [audio midi keyboard-hint session show-target exercise actions]}]
   [:div.status-strip
    [:span.status.audio
-    (if (= :suspended (:state audio))
+    (if (or (needs-gesture? audio) (= :suspended (:state audio)))
       [:button.link {:type "button" :on {:click (:resume-audio actions)}}
        (audio-state-text audio)]
       (audio-state-text audio))]
