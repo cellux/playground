@@ -24,7 +24,8 @@
   That is what lets the pool's audio-path operations be total: `note-on!`,
   `note-off!`, and `render!` never throw, never allocate, and never consult a map
   (see `omkamra.dsp.synth.pool`). Anything that can fail is checked once, at
-  pool construction, before audio starts.")
+  pool construction, before audio starts."
+  (:require [omkamra.dsp.error :as error]))
 
 ;; ---------------------------------------------------------------------------
 ;; Vocabulary
@@ -133,7 +134,7 @@
 
 (defn fail
   [message data]
-  (throw (ex-info message (assoc data :dsp/error :invalid-synth))))
+  (error/fail message :invalid-synth data))
 
 (defn- positive-integer?
   [value]

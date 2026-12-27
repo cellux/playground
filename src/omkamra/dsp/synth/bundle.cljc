@@ -119,14 +119,11 @@
          ;; evaluated at all, so a fused process with a sparse patch does not pay
          ;; for every slot it was compiled with. `guard` owns a per-call-site
          ;; latch, so a reset clears it; it is applied only to a voice that
-         ;; actually declares `gate`, which is the control a pool opens.
-         ;; `guard` (M6b) is written for a *module-shaped* voice: it skips a slot by
-         ;; reproducing the sample it would have produced. A process-shaped voice
-         ;; writes a region instead, so guarding it is a different mechanism; until
-         ;; that exists, such a voice is fused without it (an optimisation, not
-         ;; correctness).
+         ;; actually declares `gate`, which is the control a pool opens. A
+         ;; module-shaped voice is skipped by reproducing its sample; a
+         ;; process-shaped (`:void`) one by zeroing its output region, which is
+         ;; what `guard` does when the voice declares `:process :channels` (F2).
          guarded? (and fusion (:guard fusion)
-                       (not= :void (:return-type (value-of resolved)))
                        (some #(= 'gate (:name %)) (:controls abi)))
          voice (if guarded?
                  (comb/guard (value-of resolved))

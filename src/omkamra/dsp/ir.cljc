@@ -8,7 +8,9 @@
   (:require [clojure.string :as str]
             [clojure.walk :as walk]
             [omkamra.dsp.builtins :as builtins]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]
+            [omkamra.dsp.ir.optimize :as optimize]
             [omkamra.dsp.literals :as literals]
             [omkamra.dsp.names :as names]
             [omkamra.dsp.numbers :as numbers]
@@ -51,7 +53,7 @@
 
 (defn- fail
   [message data]
-  (throw (ex-info message (assoc data :dsp/error :invalid-definition))))
+  (error/fail message :invalid-definition data))
 
 (defn- valid-name?
   [x]
@@ -167,7 +169,19 @@
          lower-place-store! reject-constant-store! rebase-slots rebase-records
          record-leaves lower-record-value
          process-buffers process-input? audio-channels-in annotate-buffer-channeling
-         lane-frame-capacity)
+         lane-frame-capacity process-diagnostics)
+
+(defn- callee-diagnostics
+  "The diagnostics of the retained callees, each tagged with its definition.
+
+  The entry's own diagnostics stay untagged; a warning inside a callee has to say
+  *which* callee, because a dynamic index in a library definition is not the same
+  warning as one in the entry, and an IR path inside a callee means nothing
+  without its module. Definitions are sorted so the order is deterministic."
+  [definitions]
+  (vec (mapcat (fn [[id module]]
+                 (mapv #(assoc % :dsp/definition id) (:diagnostics module)))
+               (sort-by (comp str key) definitions))))
 
 (defn- frame-index
   "Lower a source buffer offset to an absolute per-frame index.
@@ -2298,6 +2312,11 @@
                  result-declarations
                  transitions
                  (when return-value [{:op :return :value return-value}]))))
+         ;; `:optimize true` runs here, before the body's effects and diagnostics
+         ;; are derived, so those describe the emitted code (P15).
+         body (if (:optimize options)
+                (optimize/optimize-block body (:precision options))
+                body)
          ir {:op :function
              :name (:name definition)
              :id (or definition-id (:name definition))
@@ -2337,6 +2356,10 @@
              :scratch (vec (:entries @(:scratch env)))
              :precision (:precision options)
              :options (or options {})
+             ;; A function entry can carry a dynamic index or an unbounded loop the
+             ;; same way a process body can (P15); its own body's diagnostics are
+             ;; recorded here, and `lower-unit` adds its callees' beside them.
+             :diagnostics (process-diagnostics body {})
              :body body}]
      (assoc ir :effects (collect-effects body)))))
 
@@ -2408,11 +2431,17 @@
      (fn []
        (let [definitions (:definitions unit)
              lowered (lower-definitions definitions (dependency-order unit) options nil)
-             entry (:entry unit)]
-         (assoc (get lowered entry)
+             entry (:entry unit)
+             entry-ir (get lowered entry)]
+         ;; A function entry's diagnostics are its own body's plus every retained
+         ;; callee's, so a caller reading the entry sees the whole definition's
+         ;; warnings, not only the top module's (P15).
+         (assoc entry-ir
                 :definitions lowered
                 :entry-id entry
-                :graph (:graph unit)))))))
+                :graph (:graph unit)
+                :diagnostics (into (:diagnostics entry-ir)
+                                   (callee-diagnostics (dissoc lowered entry)))))))))
 
 (defn- memory-requirements
   "Summarize frame-relative buffer accesses for ABI validation.
@@ -2844,8 +2873,17 @@
                 (remove nil? state-results))))
          frame-body (annotate-buffer-channeling (block frame-statements)
                                                 per-channel-buffers)
+         ;; `:optimize true` runs before memory, diagnostics, and effects are
+         ;; derived from the frame body, so all three describe what is emitted.
+         frame-body (if (:optimize options)
+                      (optimize/optimize-block frame-body (:precision options))
+                      frame-body)
          memory (memory-requirements buffers frame-body (:precision options))
-         diagnostics (process-diagnostics frame-body memory)
+         ;; The entry's own warnings, then every retained callee's, tagged with
+         ;; the callee they came from: the same warnings a backend sees in the
+         ;; callees' bodies, but attributed (P15).
+         diagnostics (into (process-diagnostics frame-body memory)
+                           (callee-diagnostics modules))
          ;; A callee may publish a special of its own (M6, seam 4): a voice's
          ;; `:activity` finish signal lives in the call partition the fused slot
          ;; resets. The partition covers its whole subtree, so the entry records
@@ -3252,6 +3290,28 @@
         (keep (fn [[id definition]] (when (:inline definition) id)))
         (:definitions lowered)))
 
+(defn- small-definition-ids
+  "Definitions small enough to copy rather than call under `:optimize true`.
+
+  Measured on the lowered body, so the threshold is IR nodes, not source lines
+  (P15). Inlining is the one optimization that must go through `inline-calls`,
+  which knows how to rebase a callee's state into the call site's partition.
+
+  A definition that owns a *region* is excluded. A process-shaped callee writes
+  into a buffer region the caller binds with `with-buffers`; copying its body
+  would give the copy its own region, and the caller would read the wrong one.
+  The bitwise differential caught exactly this on the catalog's `region-buffers`
+  cases, so a region-owning callee stays a call."
+  [lowered]
+  (into #{}
+        (keep (fn [[id definition]]
+                (when (and (empty? (:buffers definition))
+                           (empty? (:region-slots definition))
+                           (<= (optimize/node-count (:body definition))
+                               optimize/inline-node-threshold))
+                  id)))
+        (:definitions lowered)))
+
 (defn prepare-for-target
   "Prepare lowered IR for an entry, compiling the calls a target needs (D47).
 
@@ -3267,19 +3327,34 @@
   arrays — a function is a pure scalar expression — so there is no arena for a
   callee's partition to live in. D19's partitions exist on the process path.
 
+  `optimize?` adds the small callees (P15): a definition whose body is under
+  `optimize/inline-node-threshold` is copied into its call sites too, which trades
+  a call for a body. Inlining never changes the entry's own call sites, so the
+  call partitions the fused kernels count are untouched.
+
   This is the last thing the compiler does before a target sees the IR, and it is
   the *compiler's* step rather than the JVM entry point's: a backend emits from
   prepared IR whatever world it is running in."
-  [calls? entry lowered]
-  (if-not calls?
-    lowered
-    (if (= :process entry)
-      (inline-calls lowered (into (uncallable-definition-ids lowered)
-                                  (requested-inline-ids lowered)))
-      (inline-calls lowered))))
+  ([calls? entry lowered] (prepare-for-target calls? entry lowered false))
+  ([calls? entry lowered optimize?]
+   (if-not calls?
+     lowered
+     (if (= :process entry)
+       (inline-calls lowered
+                     (cond-> (into (uncallable-definition-ids lowered)
+                                   (requested-inline-ids lowered))
+                       optimize? (into (small-definition-ids lowered))))
+       (inline-calls lowered)))))
 
 (defn validate-runtime-policy!
-  "Validate effect annotations and return static real-time policy metadata."
+  "Validate effect annotations and return static real-time policy metadata.
+
+  Two of the flags are *structural*: the closed IR grammar has no allocation,
+  lock, reflection, or I/O instruction, so a backend cannot produce them and they
+  are constant. The other two are *derived* from the IR — an unbounded `while`
+  and a dynamic array/state/buffer index — because the grammar admits both and
+  only the definition says whether one is there. They are warnings by default (a
+  delay line's `(mod …)`) and what `:strict-safety?` refuses."
   [ir]
   (let [maps (filter map? (tree-seq coll? seq ir))
         unknown (into #{} (mapcat #(remove effect-types (or (:effects %) #{})) maps))]
@@ -3287,11 +3362,25 @@
       (throw (ex-info "DSP IR contains unknown effects"
                       {:dsp/error :invalid-ir
                        :unknown-effects unknown})))
-    {:allocations? false
-     :locks? false
-     :reflection? false
-     :io? false
-     :effects (:effects ir)}))
+    (let [dynamic-node?
+          (fn [node]
+            (let [index (:element-index node)]
+              (and (contains? #{:array-load :array-store :state-load :state-store}
+                              (:op node))
+                   (some? index)
+                   (not= :const (:op index)))))
+          dynamic-buffer?
+          (fn [entry]
+            (and (map? entry) (boolean (:dynamic-index? entry))))]
+      {:allocations? false
+       :locks? false
+       :reflection? false
+       :io? false
+       :unbounded-loops? (boolean (some #(and (= :while (:op %)) (nil? (:bound %)))
+                                        maps))
+       :dynamic-indices? (boolean (or (some dynamic-node? maps)
+                                      (some dynamic-buffer? (vals (:memory ir)))))
+       :effects (:effects ir)})))
 
 ;; ---------------------------------------------------------------------------
 ;; Canonical form (P13c, D77)

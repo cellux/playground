@@ -151,7 +151,36 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   modulation/sequencer/schedule.
 - **Verification:** `PLAN.md` §6 acceptance, including bitwise `:optimize true`
   differential and `ThreadMXBean` 0-bytes/step.
-- **Status:** **open**.
+- **Status:** **partial**. Done: `comb/guard` for `:void` process-shaped voices —
+  `guard` binds the region the callee writes with `with-buffers`, forwards its
+  channels, and zeroes every channel when the slot is skipped; `synth/bundle`
+  no longer lifts the gate off `:void` voices. Also done: `:strict-safety?` and
+  the derived `:realtime` flags — `validate-runtime-policy!` now separates the
+  constant structural flags from `:unbounded-loops?`/`:dynamic-indices?`, and the
+  option turns either into `:dsp/error :unsafe-audio-path` before target
+  dispatch. Also done: the debug-dump API — `compiler/stages` exposes the
+  pipeline's steps, and `omkamra.dsp.debug/dump` (re-exported as `dsp/dump`)
+  returns them as pure data for all four targets. Also done: the unified
+  `:dsp/error` envelope and boundary — `omkamra.dsp.error` owns the closed kind
+  taxonomy, every stage builds its error data through `error/fail`, and the
+  target dispatch runs under a `:backend-error` boundary; SCI read/eval failures
+  are `:sci-error`. Also done: `process-diagnostics` over `:function` entries and
+  retained callees (a callee's warning carries `:dsp/definition`), and the
+  host-adapter guarantees documented in `hosts/*`/`worklet_adapters/*`. Also
+  done: conservative `:optimize true` — `omkamra.dsp.ir.optimize` folds exact
+  constants (int/boolean, float `+ - *` narrowed to the kernel precision first,
+  plus `abs`/`floor`/`ceil`/`trunc`), eliminates constant branches and
+  constant-false loops and dead locals without ever dropping a call, propagates
+  local copies, binds a repeated subexpression once (stateless CSE, inside one
+  statement and only when it calls nothing), dedups identical declarations whose
+  initializer is calls-free and load-free, and inlines callees under a 24-IR-node
+  threshold (excluding region-owning ones). Guarded by a bitwise differential on
+  JVM/interpreter/JS/Wasm, structural tests on hand-built IR for each refusal, and
+  a catalog benchmark that is both a size test (JS −5.0%, WAT −1.5%) and the
+  measurement of what the option buys per host — **size everywhere, time where
+  nothing re-optimizes the code** (the interpreter shows −10…−17%; the JVM's
+  ratios are ~1.000 because C2 re-derives the same rewrites — `D114`).
+  Open: the zero-allocation modulation/sequencer/schedule host paths.
 
 ## C6 — H1 worklet runtime owning a voice pool (`PLAN.md` §5)
 

@@ -21,6 +21,12 @@
 ;; `{frame, name, value}` events, the adapter buffers them in a preallocated
 ;; typed array and, for a mono kernel, renders each block in sub-blocks split at
 ;; the event frames, applying each control value at its exact frame.
+;;
+;; The audio path's contract (P15): `process()` allocates nothing per callback
+;; -- no `subarray`, no closure, no map -- and takes no lock and does no I/O,
+;; because it runs on the audio thread. The closed IR grammar gives the kernel
+;; the same guarantee, so the adapter's whole job on the hot path is to pass the
+;; callback's own arrays through and stay inside it.
 
 (defn required
   "`value`, or a thrown error naming a missing piece of ABI metadata.

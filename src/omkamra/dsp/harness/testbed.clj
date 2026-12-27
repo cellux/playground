@@ -54,6 +54,11 @@
   [request]
   (keyword (or (request-parameter request "wasm-math") "polynomial")))
 
+(defn- requested-optimize
+  "Whether this request asks for a second, optimized compile (P15)."
+  [request]
+  (= "true" (request-parameter request "optimize")))
+
 (defn- javascript-response
   [body]
   {:status 200
@@ -66,20 +71,22 @@
   (if (catalog/function-case? case) :function :process))
 
 (defn- js-source
-  [case precision]
+  [case precision optimize]
   (let [{:keys [source]} (dsp/compile (conformance/case-definition case)
                                       {:target :js
                                        :entry (js-entry case)
-                                       :precision precision})]
+                                       :precision precision
+                                       :optimize optimize})]
     (javascript-response source)))
 
 (defn source
   [request]
-  (js-source (requested-case request) (requested-precision request)))
+  (js-source (requested-case request) (requested-precision request)
+             (requested-optimize request)))
 
 (defn source-f64
   [request]
-  (js-source (requested-case request) :f64))
+  (js-source (requested-case request) :f64 (requested-optimize request)))
 
 (defn plan
   "Serve the target-neutral conformance plan for a case and precision.
@@ -175,31 +182,35 @@
      :body (pr-str payload)}))
 
 (defn- wasm-artifact
-  ([case precision] (wasm-artifact case precision :polynomial))
-  ([case precision wasm-math]
+  ([case precision] (wasm-artifact case precision :polynomial false))
+  ([case precision wasm-math] (wasm-artifact case precision wasm-math false))
+  ([case precision wasm-math optimize]
    (dsp/compile (conformance/case-definition case)
                 {:target :wasm
                  :entry :process
                  :precision precision
-                 :wasm-math wasm-math})))
+                 :wasm-math wasm-math
+                 :optimize optimize})))
 
 (defn wasm-source
   [request]
   (let [{:keys [wat]} (wasm-artifact (requested-case request)
                                      (requested-precision request)
-                                     (requested-wasm-math request))]
+                                     (requested-wasm-math request)
+                                     (requested-optimize request))]
     {:status 200
      :headers {"content-type" "application/wat; charset=utf-8"
                "cache-control" "no-store"}
      :body wat}))
 
 (defn- wasm-metadata-response
-  ([case precision] (wasm-metadata-response case precision :polynomial))
-  ([case precision wasm-math]
+  ([case precision] (wasm-metadata-response case precision :polynomial false))
+  ([case precision wasm-math] (wasm-metadata-response case precision wasm-math false))
+  ([case precision wasm-math optimize]
    ;; The artifact's `:memory` is the canonical layout (`:regions`); the page
    ;; reads region offsets from it, so the old wrapping `:metadata` map is gone
    ;; (P14).
-   (let [{:keys [memory]} (wasm-artifact case precision wasm-math)]
+   (let [{:keys [memory]} (wasm-artifact case precision wasm-math optimize)]
      {:status 200
       :headers {"content-type" "application/json; charset=utf-8"
                 "cache-control" "no-store"}
@@ -209,11 +220,13 @@
   [request]
   (wasm-metadata-response (requested-case request)
                           (requested-precision request)
-                          (requested-wasm-math request)))
+                          (requested-wasm-math request)
+                          (requested-optimize request)))
 
 (defn wasm-source-f64
   [request]
-  (let [{:keys [wat]} (wasm-artifact (requested-case request) :f64)]
+  (let [{:keys [wat]} (wasm-artifact (requested-case request) :f64 :polynomial
+                                     (requested-optimize request))]
     {:status 200
      :headers {"content-type" "application/wat; charset=utf-8"
                "cache-control" "no-store"}
@@ -221,7 +234,8 @@
 
 (defn wasm-metadata-f64
   [request]
-  (wasm-metadata-response (requested-case request) :f64))
+  (wasm-metadata-response (requested-case request) :f64 :polynomial
+                          (requested-optimize request)))
 
 (defn- bounded-loop-artifact
   [_precision]

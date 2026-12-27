@@ -18,6 +18,7 @@
             [omkamra.dsp.harness.equivalence :as equivalence]
             [omkamra.dsp.harness.formatting :as formatting]
             [omkamra.dsp.hosts.browser :as browser-host]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.instrument.program :as inst-program]
             [omkamra.dsp.kernels.interpreter :as interpreter-kernels]
             [omkamra.dsp.kernels.js :as js-kernels]
@@ -25,6 +26,7 @@
             [omkamra.dsp.targets.interpreter :as interpreter]
             [omkamra.dsp.reference :as reference]
             [omkamra.dsp.schedule :as schedule]
+            [omkamra.dsp.source :as source]
             [omkamra.dsp.synth.pool :as pool]
             ["wabt" :default wabt]))
 
@@ -300,38 +302,138 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- acceptance-query
-  [c precision]
-  (str "?case=" (name (:id c)) "&precision=" (name precision)
-       (when *wasm-math* (str "&wasm-math=" (name *wasm-math*)))))
+  ([c precision] (acceptance-query c precision false))
+  ([c precision optimize?]
+   (str "?case=" (name (:id c)) "&precision=" (name precision)
+        (when *wasm-math* (str "&wasm-math=" (name *wasm-math*)))
+        ;; A second compile of the same case with the optimizer on (P15). The
+        ;; endpoints read this and compile accordingly; the plan is the same.
+        (when optimize? "&optimize=true"))))
+
+(defn- js-process-outputs
+  "Import a JS source string and run the plan, returning the raw outputs."
+  [source plan precision]
+  (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
+        url (js/URL.createObjectURL blob)]
+    (-> (dynamic-import url)
+        (.then
+         (clojure.core/fn [module]
+           (replay-process plan (js-process-runner module precision plan))))
+        (.finally #(js/URL.revokeObjectURL url)))))
 
 (defn- run-process-case-on-js
-  [c precision]
-  (let [query (acceptance-query c precision)
+  [c precision optimize?]
+  (let [query (acceptance-query c precision optimize?)
         source-url (str "/omkamra/dsp/harness/testbed/source" query)
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)]
     (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
         (.then
-         (fn [[source plan]]
-           (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-                 url (js/URL.createObjectURL blob)]
-             (-> (dynamic-import url)
-                 (.then
-                  (fn [module]
-                    (let [expected (interpreter-process-outputs plan)
-                          actual (replay-process plan
-                                                 (js-process-runner module precision plan))]
-                      (require! (results-match? :js precision actual expected)
-                                (str (:id c) " " (name precision)
-                                     " JavaScript mismatch: "
-                                     (describe-mismatch :js precision actual expected)))
-                      {:target :js :passed? true})))
-                 (.finally #(js/URL.revokeObjectURL url)))))))))
+         (clojure.core/fn [[source plan]]
+           (-> (js-process-outputs source plan precision)
+               (.then
+                (clojure.core/fn [actual]
+                  (let [expected (interpreter-process-outputs plan)]
+                    (require! (results-match? :js precision actual expected)
+                              (str (:id c) " " (name precision)
+                                   " JavaScript mismatch: "
+                                   (describe-mismatch :js precision actual expected)))
+                    {:target :js :passed? true})))))))))
 
 (declare compile-wasm)
 
+(defn- wasm-process-outputs
+  "Instantiate a Wasm module and run its plan, returning the raw outputs.
+
+  The outputs are returned uncompared, because there are two callers with two
+  different standards: the conformance check compares them with the interpreter
+  under the documented Wasm tolerance (D14), while the optimizer differential
+  compares two runs of the same case bit for bit."
+  [wat metadata plan precision]
+  (-> (compile-wasm wat)
+      (.then
+       (clojure.core/fn [bytes]
+         (-> (js/WebAssembly.instantiate bytes)
+             (.then
+              (clojure.core/fn [result]
+                (let [exports (.-exports (.-instance result))
+                      memory (gobj/get exports "memory")
+                      reset (gobj/get exports "reset")
+                      process (gobj/get exports "process")
+                      layout metadata
+                      input-offset (region-offset layout :input)
+                      output-offset (region-offset layout :output)
+                      lanes-offset (region-offset layout :lanes)
+                      width (if (= :f64 precision) 8 4)
+                      channels (long (or (:channels plan) 1))
+                      controls (decode-values (:controls plan))
+                      ;; Lane bases are element offsets, so a byte position
+                      ;; scales them by the element width.
+                      lane-view (fn [byte-offset frames]
+                                  (if (= :f64 precision)
+                                    (js/Float64Array. (.-buffer memory) byte-offset (max 1 frames))
+                                    (js/Float32Array. (.-buffer memory) byte-offset (max 1 frames))))
+                      ;; One audio port per channel, a `:channel-stride`-byte
+                      ;; slice apart: the module's own declaration, not a guess.
+                      channel-stride (long (:channel-stride layout))
+                      input-view (partial lane-view input-offset)
+                      output-view (partial lane-view output-offset)
+                      input-view-at (fn [channel frames]
+                                      (lane-view (+ input-offset
+                                                    (* (long channel) channel-stride))
+                                                 frames))
+                      output-view-at (fn [channel frames]
+                                       (lane-view (+ output-offset
+                                                     (* (long channel) channel-stride))
+                                                  frames))
+                      write-lanes! (fn [lanes frames]
+                                     (when (seq (:lane-layout plan))
+                                       (let [values (lane-values-by-name precision lanes)]
+                                         (doseq [{:keys [name offset]} (:lane-layout plan)
+                                                 :let [supplied (lane-value-for values name)]
+                                                 :when supplied]
+                                           (.set (lane-view (+ lanes-offset
+                                                               (* (long offset) width))
+                                                            frames)
+                                                 (.subarray supplied 0
+                                                            (min (.-length supplied)
+                                                                 frames)))))))]
+                  (.call reset nil)
+                  (reduce
+                   (fn [outputs {:keys [op input frames lanes]}]
+                     (case op
+                       "reset" (do (.call reset nil) outputs)
+                       "process"
+                       (let [samples (when input (decode-values input))]
+                         (when samples
+                           (if (= 1 channels)
+                             (.set (input-view frames)
+                                   (real-array precision samples))
+                             (doseq [channel (range channels)]
+                               (.set (input-view-at channel frames)
+                                     (real-array precision samples)))))
+                         (write-lanes! lanes frames)
+                         (.apply process nil
+                                 (to-array (concat (when samples [input-offset])
+                                                   [output-offset frames
+                                                    catalog/sample-rate]
+                                                   controls
+                                                   (when (seq (:lane-layout plan))
+                                                     [lanes-offset]))))
+                         (conj outputs
+                               (cond
+                                 (zero? frames)
+                                 (if (= 1 channels) [] (vec (repeat channels [])))
+                                 (= 1 channels)
+                                 (vec (output-view frames))
+                                 :else
+                                 (mapv (fn [channel]
+                                         (vec (output-view-at channel frames)))
+                                       (range channels)))))))
+                   [] (:invocations plan))))))))))
+
 (defn- run-process-case-on-wasm
-  [c precision]
-  (let [query (acceptance-query c precision)
+  [c precision optimize?]
+  (let [query (acceptance-query c precision optimize?)
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)
         wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)
         ;; The linear-memory layout is the module's, so read it from the module
@@ -340,105 +442,26 @@
     (-> (js/Promise.all #js [(fetch-json plan-url) (response-text wat-url)
                              (fetch-json metadata-url)])
         (.then
-         (fn [[plan wat metadata]]
-           (-> (compile-wasm wat)
+         (clojure.core/fn [[plan wat metadata]]
+           (-> (wasm-process-outputs wat metadata plan precision)
                (.then
-                (fn [bytes]
-                  (-> (js/WebAssembly.instantiate bytes)
-                      (.then
-                       (fn [result]
-                         (let [exports (.-exports (.-instance result))
-                               memory (gobj/get exports "memory")
-                               reset (gobj/get exports "reset")
-                               process (gobj/get exports "process")
-                               layout metadata
-                               input-offset (region-offset layout :input)
-                               output-offset (region-offset layout :output)
-                               lanes-offset (region-offset layout :lanes)
-                               width (if (= :f64 precision) 8 4)
-                               channels (long (or (:channels plan) 1))
-                               expected (interpreter-process-outputs plan)
-                               controls (decode-values (:controls plan))
-                               ;; Lane bases are element offsets, so a byte
-                               ;; position scales them by the element width.
-                               lane-view (fn [byte-offset frames]
-                                           (if (= :f64 precision)
-                                             (js/Float64Array. (.-buffer memory) byte-offset (max 1 frames))
-                                             (js/Float32Array. (.-buffer memory) byte-offset (max 1 frames))))
-                               ;; One audio port per channel, a `:channel-stride`-byte
-                               ;; slice apart: the module's own declaration, not a
-                               ;; guess (P12 made this ABI-declared layout).
-                               channel-stride (long (:channel-stride layout))
-                               input-view (partial lane-view input-offset)
-                               output-view (partial lane-view output-offset)
-                               input-view-at (fn [channel frames]
-                                               (lane-view (+ input-offset
-                                                             (* (long channel) channel-stride))
-                                                          frames))
-                               output-view-at (fn [channel frames]
-                                                (lane-view (+ output-offset
-                                                              (* (long channel) channel-stride))
-                                                           frames))
-                               write-lanes! (fn [lanes frames]
-                                              (when (seq (:lane-layout plan))
-                                                (let [values (lane-values-by-name precision lanes)]
-                                                  (doseq [{:keys [name offset]} (:lane-layout plan)
-                                                          :let [supplied (lane-value-for values name)]
-                                                          :when supplied]
-                                                    (.set (lane-view (+ lanes-offset (* (long offset) width))
-                                                                     frames)
-                                                          (.subarray supplied 0
-                                                                     (min (.-length supplied)
-                                                                          frames)))))))
-                               actual (do
-                                        (.call reset nil)
-                                        (reduce
-                                         (fn [outputs {:keys [op input frames lanes]}]
-                                           (case op
-                                             "reset" (do (.call reset nil) outputs)
-                                             "process"
-                                             (let [samples (when input (decode-values input))]
-                                               (when samples
-                                                 (if (= 1 channels)
-                                                   (.set (input-view frames)
-                                                         (real-array precision samples))
-                                                   (doseq [channel (range channels)]
-                                                     (.set (input-view-at channel frames)
-                                                           (real-array precision samples)))))
-                                               (write-lanes! lanes frames)
-                                               (.apply process nil
-                                                       (to-array (concat (when samples [input-offset])
-                                                                         [output-offset frames
-                                                                          catalog/sample-rate]
-                                                                         controls
-                                                                         (when (seq (:lane-layout plan))
-                                                                           [lanes-offset]))))
-                                               (conj outputs
-                                                     (cond
-                                                       (zero? frames)
-                                                       (if (= 1 channels) [] (vec (repeat channels [])))
-                                                       (= 1 channels)
-                                                       (vec (output-view frames))
-                                                       :else
-                                                       (mapv (fn [channel]
-                                                               (vec (output-view-at channel frames)))
-                                                             (range channels)))))))
-                                         [] (:invocations plan)))]
-                           (require! (results-match? :wasm precision actual expected)
-                                     (str (:id c) " " (name precision)
-                                          " Wasm mismatch: "
-                                          (describe-mismatch :wasm precision actual expected)))
-                           {:target :wasm :passed? true}))))))))))))
+                (clojure.core/fn [actual]
+                  (let [expected (interpreter-process-outputs plan)]
+                    (require! (results-match? :wasm precision actual expected)
+                              (str (:id c) " " (name precision)
+                                   " Wasm mismatch: "
+                                   (describe-mismatch :wasm precision actual expected)))
+                    {:target :wasm :passed? true})))))))))
 
 (defn- run-process-case!
-  [c precision]
+  [c precision optimize?]
   (-> (js/Promise.all
-       #js [(-> (run-process-case-on-js c precision)
+       #js [(-> (run-process-case-on-js c precision optimize?)
                 (.catch (fn [error]
                           {:target :js :passed? false
                            :detail (str (:id c) " | " (or (.-message error) (str error))
                                         " | " (or (.-stack error) ""))})))
-            (-> (run-process-case-on-wasm c precision)
+            (-> (run-process-case-on-wasm c precision optimize?)
                 (.catch (fn [error]
                           {:target :wasm :passed? false
                            :detail (str (:id c) " | " (or (.-message error) (str error))
@@ -461,48 +484,54 @@
                   :failures failures
                   :detail (or (:detail js) (:detail wasm))})))))
 
+(defn- js-function-outputs
+  "Import a JS function module and apply it to every vector in the plan."
+  [source plan]
+  (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
+        url (js/URL.createObjectURL blob)]
+    (-> (dynamic-import url)
+        (.then
+         (clojure.core/fn [module]
+           (let [invoke (gobj/get module "invoke")]
+             (mapv (fn [args] (apply invoke (decode-values args)))
+                   (:vectors plan)))))
+        (.finally #(js/URL.revokeObjectURL url)))))
+
 (defn- run-function-case!
-  [c precision]
-  (let [query (acceptance-query c precision)
+  [c precision optimize?]
+  (let [query (acceptance-query c precision optimize?)
         source-url (str "/omkamra/dsp/harness/testbed/source" query)
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)]
     (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
         (.then
-         (fn [[source plan]]
-           (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-                 url (js/URL.createObjectURL blob)]
-             (-> (dynamic-import url)
-                 (.then
-                  (fn [module]
-                    (let [invoke (gobj/get module "invoke")
-                          ir (plan-ir plan)
-                          expected (interpreter-function-values ir (:vectors plan))
-                          actual (mapv (fn [args] (apply invoke (decode-values args)))
-                                       (:vectors plan))]
-                      (require! (results-match? :js precision actual expected)
-                                (str (:id c) " " (name precision)
-                                     " function mismatch"))
-                      {:target :js :passed? true})))
-                 (.finally #(js/URL.revokeObjectURL url)))))))))
+         (clojure.core/fn [[source plan]]
+           (-> (js-function-outputs source plan)
+               (.then
+                (clojure.core/fn [actual]
+                  (let [expected (interpreter-function-values (plan-ir plan) (:vectors plan))]
+                    (require! (results-match? :js precision actual expected)
+                              (str (:id c) " " (name precision)
+                                   " function mismatch"))
+                    {:target :js :passed? true})))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Matrices
 ;; ---------------------------------------------------------------------------
 
 (defn- run-process-matrix-precision!
-  [precision cases]
+  [precision cases optimize?]
   (letfn [(run [remaining results]
             (if-let [c (first remaining)]
-              (-> (run-process-case! c precision)
+              (-> (run-process-case! c precision optimize?)
                   (.then #(run (next remaining) (conj results %))))
               (js/Promise.resolve results)))]
     (run cases [])))
 
 (defn- run-function-matrix-precision!
-  [precision cases]
+  [precision cases optimize?]
   (letfn [(run [remaining results]
             (if-let [c (first remaining)]
-              (-> (run-function-case! c precision)
+              (-> (run-function-case! c precision optimize?)
                   (.then (fn [result]
                            (run (next remaining)
                                 (conj results
@@ -539,22 +568,26 @@
                   cases)}))
 
 (defn- run-process-matrix!
-  [cases]
-  (-> (run-process-matrix-precision! :f32 cases)
-      (.then (fn [f32]
-               (-> (run-process-matrix-precision! :f64 cases)
-                   (.then (fn [f64]
-                            [(matrix-result "shared process matrix f32" [:js :wasm] f32)
-                             (matrix-result "shared process matrix f64" [:js :wasm] f64)])))))))
+  ([cases] (run-process-matrix! cases false))
+  ([cases optimize?]
+   (let [label (if optimize? "optimized process matrix" "shared process matrix")]
+     (-> (run-process-matrix-precision! :f32 cases optimize?)
+         (.then (fn [f32]
+                  (-> (run-process-matrix-precision! :f64 cases optimize?)
+                      (.then (fn [f64]
+                               [(matrix-result (str label " f32") [:js :wasm] f32)
+                                (matrix-result (str label " f64") [:js :wasm] f64)])))))))))
 
 (defn- run-function-matrix!
-  [cases]
-  (-> (run-function-matrix-precision! :f32 cases)
-      (.then (fn [f32]
-               (-> (run-function-matrix-precision! :f64 cases)
-                   (.then (fn [f64]
-                            [(matrix-result "shared function matrix f32" [:js] f32)
-                             (matrix-result "shared function matrix f64" [:js] f64)])))))))
+  ([cases] (run-function-matrix! cases false))
+  ([cases optimize?]
+   (let [label (if optimize? "optimized function matrix" "shared function matrix")]
+     (-> (run-function-matrix-precision! :f32 cases optimize?)
+         (.then (fn [f32]
+                  (-> (run-function-matrix-precision! :f64 cases optimize?)
+                      (.then (fn [f64]
+                               [(matrix-result (str label " f32") [:js] f32)
+                                (matrix-result (str label " f64") [:js] f64)])))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; DOM
@@ -925,7 +958,7 @@
   (let [c (catalog/case-by-id :sin)
         name "Wasm sin lookup table f32"]
     (-> (binding [*wasm-math* :table]
-          (run-process-case-on-wasm c :f32))
+          (run-process-case-on-wasm c :f32 false))
         (.then (fn [_]
                  {:name name
                   :passed? true
@@ -3349,6 +3382,151 @@
                    (or (get-in abi [:channels :count]) 1)
                    kernel)))))))))
 
+(defn- source-error-classification-test
+  "A source read error and a source eval error both arrive as `:sci-error` (P15).
+
+  The browser half of the JVM's `tests/error.clj`: a page never sees a raw SCI
+  exception it would have to know SCI to interpret, only the canonical envelope."
+  []
+  (let [name "source error classification"]
+    (-> (js/Promise.resolve nil)
+        (.then
+         (clojure.core/fn []
+           (let [classified (fn [text]
+                              (try
+                                (source/evaluate text {:definition 'oops})
+                                nil
+                                (catch :default error (ex-data error))))
+                 read (classified "(dsp/defn oops [s]")
+                 evaluated (classified "(ns user) (never-defined 1 2)")]
+             (require! (= :sci-error (:dsp/error read))
+                       (str "a read failure was not a :sci-error: " (pr-str read)))
+             (require! (= :sci-error (:dsp/error evaluated))
+                       (str "an eval failure was not a :sci-error: "
+                            (pr-str evaluated)))
+             (require! (error/classified? read)
+                       "the read failure was not on the canonical envelope")
+             (require! (string? (:dsp/source read))
+                       "the read failure did not carry its source")
+             {:name name
+              :passed? true
+              :detail (str "a source read error and a source eval error both "
+                           "arrive as :sci-error")})))
+        (.catch (clojure.core/fn [error]
+                  {:name name
+                   :passed? false
+                   :detail (or (.-message error) (str error))})))))
+
+(defn- bitwise-equal?
+  "True when two outputs have the same bits.
+
+  Exact -- the sign of zero is compared, and NaN equals NaN -- which is the
+  standard `:optimize true` promises: never different numbers."
+  [a b]
+  (if (and (sequential? a) (sequential? b))
+    (and (= (count a) (count b))
+         (every? true? (map bitwise-equal? a b)))
+    (matches-value? a b)))
+
+(defn- optimize-process-case!
+  "Run one process case with and without the optimizer and compare the kernels'
+  own outputs, bit for bit, on JavaScript and Wasm both."
+  [c precision]
+  (let [plain (acceptance-query c precision false)
+        optimized (acceptance-query c precision true)
+        url (fn [endpoint query] (str "/omkamra/dsp/harness/testbed/" endpoint query))]
+    (-> (js/Promise.all
+         #js [(response-text (url "source" plain))
+              (response-text (url "source" optimized))
+              (response-text (url "wasm-source" plain))
+              (response-text (url "wasm-source" optimized))
+              (fetch-json (url "wasm-metadata" plain))
+              (fetch-json (url "wasm-metadata" optimized))
+              (fetch-json (url "plan" plain))])
+        (.then
+         (clojure.core/fn [[js-a-src js-b-src wat-a wat-b meta-a meta-b plan]]
+           (-> (js/Promise.all
+                #js [(js/Promise.all #js [(js-process-outputs js-a-src plan precision)
+                                          (js-process-outputs js-b-src plan precision)])
+                     (js/Promise.all #js [(wasm-process-outputs wat-a meta-a plan precision)
+                                          (wasm-process-outputs wat-b meta-b plan precision)])])
+               (.then
+                (clojure.core/fn [[[js-a js-b] [wasm-a wasm-b]]]
+                  (let [js? (bitwise-equal? js-a js-b)
+                        wasm? (bitwise-equal? wasm-a wasm-b)]
+                    {:case (:id c)
+                     :precision precision
+                     :javascript js?
+                     :wasm wasm?
+                     :passed? (and js? wasm?)
+                     :detail (when-not (and js? wasm?)
+                               (str (:id c) " " (name precision)
+                                    " optimized differs from unoptimized"))})))))))))
+
+(defn- optimize-function-case!
+  "Run one function case both ways and compare the JS module's outputs, bitwise."
+  [c precision]
+  (let [plain (acceptance-query c precision false)
+        optimized (acceptance-query c precision true)
+        url (fn [endpoint query] (str "/omkamra/dsp/harness/testbed/" endpoint query))]
+    (-> (js/Promise.all
+         #js [(response-text (url "source" plain))
+              (response-text (url "source" optimized))
+              (fetch-json (url "plan" plain))])
+        (.then
+         (clojure.core/fn [[a b plan]]
+           (-> (js/Promise.all #js [(js-function-outputs a plan)
+                                    (js-function-outputs b plan)])
+               (.then
+                (clojure.core/fn [[x y]]
+                  (let [ok (bitwise-equal? x y)]
+                    {:case (:id c)
+                     :precision precision
+                     :javascript ok
+                     :passed? ok
+                     :detail (when-not ok
+                               (str (:id c) " " (name precision)
+                                    " optimized function differs"))})))))))))
+
+(defn- run-optimize-matrix!
+  [cases runner label targets]
+  (letfn [(at [precision]
+            (letfn [(run [remaining results]
+                      (if-let [c (first remaining)]
+                        (-> (runner c precision)
+                            (.then #(run (next remaining) (conj results %))))
+                        (js/Promise.resolve results)))]
+              (run (filterv #(some #{precision} (:precisions %)) cases) [])))]
+    (-> (at :f32)
+        (.then
+         (clojure.core/fn [f32]
+           (-> (at :f64)
+               (.then
+                (clojure.core/fn [f64]
+                  [(matrix-result (str label " f32") targets f32)
+                   (matrix-result (str label " f64") targets f64)]))))))))
+
+(defn- optimize-differential-test
+  "Compile every shared case a second time with `:optimize true` and compare the
+  two kernels' own outputs, bit for bit (P15).
+
+  Not against the interpreter: the plain and optimized kernels are compared with
+  each other, because that is the claim. The unoptimized matrices already showed
+  the plain kernels match the reference, so a bitwise match here is the whole
+  contract, on JavaScript and Wasm, at both precisions."
+  []
+  (let [process (filterv process-case? catalog/cases)
+        functions (filterv catalog/function-case? catalog/all-cases)]
+    (-> (run-optimize-matrix! process optimize-process-case!
+                              "optimized process matrix" [:js :wasm])
+        (.then
+         (clojure.core/fn [process-results]
+           (-> (run-optimize-matrix! functions optimize-function-case!
+                                     "optimized function matrix" [:js])
+               (.then
+                (clojure.core/fn [function-results]
+                  (into process-results function-results)))))))))
+
 (defn- run-suite!
   ([summary results-list] (run-suite! summary results-list nil))
   ([summary results-list selection]
@@ -3387,6 +3565,11 @@
                    ;; macros (P13d).
                    (when (selected? selection "source equivalence")
                      (fn [] (-> (equivalence/source-check!) (.then (fn [r] [r])))))
+                   (when (selected? selection "source error classification")
+                     (fn [] (-> (source-error-classification-test)
+                                (.then (clojure.core/fn [r] [r])))))
+                   (when (selected? selection "optimized")
+                     (fn [] (optimize-differential-test)))
                    ;; The reference instrument: the large, real case. The page
                    ;; compiles its *own* capture of the voice — the one Shadow
                    ;; compiled from `dsp/defn` — and the bus definition the JVM

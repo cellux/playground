@@ -135,6 +135,37 @@
     (symbol (str "omkamra.dsp.generated." fragment "__"
                  (swap! class-counter inc)))))
 
+(def ^:private class-cache
+  "Clojure's static `DynamicClassLoader/classCache`, reached reflectively.
+
+  `DynamicClassLoader.defineClass` registers every class it defines there, keyed
+  by name and held through a `SoftReference`, so a class Clojure `eval`ed can be
+  found again by name. A DSP kernel is never looked up by name — the compiler
+  holds its `Class` object — and `class-name` is unique per compile, so leaving
+  the entry in place makes the map grow once per compile for the life of the JVM
+  (DECISIONS.md D113). `[field map]`, or nil when the private field is not
+  there."
+  (delay
+    (try
+      (let [field (.getDeclaredField clojure.lang.DynamicClassLoader "classCache")]
+        (.setAccessible field true)
+        [field (.get field nil)])
+      (catch Throwable _ nil))))
+
+(defn- define-class
+  "`insn/define`, then drop the class from Clojure's in-memory class cache.
+
+  The class is returned and used directly — never resolved by name — so the
+  lookup entry is unneeded, and removing it is what lets a long compile session
+  release its generated kernels (DECISIONS.md D113)."
+  [type]
+  (let [class (insn/define type)]
+    (when-let [[_ cache] @class-cache]
+      (try
+        (.remove ^java.util.Map cache (.getName class))
+        (catch Throwable _ nil)))
+    class))
+
 (defn- next-label
   [labels prefix]
   (keyword (str prefix "-" (swap! labels inc))))
@@ -1207,7 +1238,7 @@
                            :name :invoke
                            :desc descriptor
                            :emit instructions}]}
-          class (insn/define type)
+          class (define-class type)
           method (invoke-method class ir)]
       {:class class :class-name (.getName class) :method method
        :bytes (insn/get-bytes type)
@@ -1300,7 +1331,7 @@
                                          (real-array-class)
                                          (real-array-class) :void]
                                   :emit (vec (concat control-initializers loops [[:return]]))})}
-            class (insn/define type)
+            class (define-class type)
             kernel (.newInstance ^Class class)
             real-array (if (f64?) double-array float-array)
             controls-state {:float (real-array (:float-count control-layout))

@@ -45,6 +45,7 @@
             :channels 1
             :checks :development
             :optimize false
+            :strict-safety? false
             :loop-bound nil
             :frame-capacity 1024
             :float->int :saturating}

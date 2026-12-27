@@ -66,7 +66,8 @@
             :name 'gain
             :params [:float :float]
             :return-type :float
-            :effects #{}}
+            :effects #{}
+            :diagnostics []}
            (:abi artifact)))
     (is (= (float 6.0) (dsp/invoke artifact 2.0 3.0)))))
 

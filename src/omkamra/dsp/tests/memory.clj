@@ -1,11 +1,10 @@
 (ns omkamra.dsp.tests.memory
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
-            #_{:clj-kondo/ignore [:unused-namespace]}
             [omkamra.dsp.library.delay :as delay]
-            #_{:clj-kondo/ignore [:unused-referred-var]}
-            [omkamra.dsp.harness.fixtures :refer [constant-shape-write gain shifted-buffer struct-pole]]))
+            [omkamra.dsp.harness.fixtures
+             :refer [constant-shape-write gain shifted-buffer struct-pole sum-count]]))
 
 (deftest fixed-size-state-tables-work-across-backends
   (let [definition {:dsp/kind :function
@@ -501,3 +500,72 @@
          #"frame-access requirement"
          (dsp/invoke artifact (float-array [1.0 2.0])
                      (float-array [0.0 0.0]) 2 1.0)))))
+
+(deftest strict-safety-refuses-what-diagnostics-warn-about
+  ;; §6 P15: `:strict-safety?` turns the two IR-derived real-time flags -- a
+  ;; dynamic index and an unbounded loop -- into a refusal with `:dsp/error
+  ;; :unsafe-audio-path`. Default mode stays permissive, because a delay line's
+  ;; `(mod …)` is a legitimate dynamic index; the library delay is therefore the
+  ;; negative control: it must compile by default and be refused only when asked.
+  (let [base {:dsp/kind :function
+              :name 'scratch-bounds
+              :params [{:name 'sample :type :float}]
+              :process {:input :sample}
+              :return-type :float
+              :body ['(let [buf (array :float 2)] (aget buf 0))]}
+        dynamic (assoc base
+                       :params [{:name 'sample :type :float} {:name 'i :type :int}]
+                       :process {:input :sample :controls [{:name 'i :type :int}]}
+                       :body ['(let [buf (array :float 2)] (aget buf i))])]
+    (testing "a static index is safe in both modes"
+      (is (some? (dsp/compile base {:entry :process :strict-safety? true}))))
+    (testing "a dynamic index warns by default and is refused under strict safety"
+      (let [artifact (dsp/compile dynamic {:entry :process})]
+        (is (true? (get-in artifact [:realtime :dynamic-indices?])))
+        (is (some #(= :dynamic-array-index (:dsp/warning %))
+                  (:diagnostics (:abi artifact)))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"not safe for a real-time audio path"
+                            (dsp/compile dynamic
+                                         {:entry :process :strict-safety? true}))))
+    (testing "an unbounded loop is the other derived flag"
+      (is (true? (get-in (dsp/compile #'sum-count) [:realtime :unbounded-loops?])))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"not safe for a real-time audio path"
+                            (dsp/compile #'sum-count {:strict-safety? true}))))
+    (testing "the library delay line is exactly the legitimate dynamic index"
+      (is (true? (get-in (dsp/compile #'delay/feedback-delay {:entry :process})
+                         [:realtime :dynamic-indices?])))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"not safe for a real-time audio path"
+                            (dsp/compile #'delay/feedback-delay
+                                         {:entry :process :strict-safety? true}))))))
+
+(deftest diagnostics-cover-function-entries-and-retained-callees
+  ;; §6 P15: `process-diagnostics` runs over a `:function` entry's own body and
+  ;; over the retained callees a definition calls, so an entry's diagnostics
+  ;; describe the whole definition -- and a callee's warning says which callee.
+  (let [spin {:dsp/kind :function
+              :name 'spin
+              :params [{:name 'sample :type :float}]
+              :return-type :float
+              :body ['(let [x sample]
+                        (while (< x 1.0) (set! x (+ x 0.1)))
+                        x)]}]
+    (testing "a function entry carries its own body's warnings"
+      (let [artifact (dsp/compile spin {:target :interpreter})]
+        (is (= [{:dsp/warning :unbounded-loop
+                 :dsp/path [:frame-body :statements 1]}]
+               (:diagnostics (:abi artifact))))
+        (is (true? (get-in artifact [:realtime :unbounded-loops?])))))
+    (testing "an entry with nothing to warn about says so, rather than omitting"
+      (is (= [] (:diagnostics (:abi (dsp/compile gain {:target :interpreter}))))))
+    (testing "a retained callee's warning is attributed to the callee"
+      (let [outer (assoc spin :name 'outer :body ['(spin sample)])
+            artifact (dsp/compile outer {:target :js :entry :process
+                                         :definitions {'spin spin}})]
+        (is (= [{:dsp/warning :unbounded-loop
+                 :dsp/path [:frame-body :statements 1]
+                 :dsp/definition 'spin}]
+               (:diagnostics (:abi artifact))))
+        (is (true? (get-in artifact [:realtime :unbounded-loops?])))))))

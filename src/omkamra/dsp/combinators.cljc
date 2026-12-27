@@ -110,8 +110,39 @@
      (let [params (graph/parameter-symbols voice)
            live (names/fresh "live")
            open (list 'or live (list '> gate (literals/float-literal 0.0)))
-           body (list 'if open (graph/definition-call voice params)
-                      (literals/float-literal 0.0))]
+           call (graph/definition-call voice params)
+           ;; A process-shaped voice writes its own `:output` *region*, not a
+           ;; return value, so there is no value to select between (F2, D57). It
+           ;; is called through `with-buffers` to bind the region it writes, then
+           ;; those channels are forwarded to this wrapper's own `:output`; a
+           ;; closed slot must *zero* every channel, or a reset slot's last block
+           ;; leaks into `poly`'s sum. A module-shaped voice keeps the scalar
+           ;; select.
+           process? (= :void (:return-type voice))
+           channels (when process? (get-in voice [:process :channels]))
+           _ (when (and process? (not (and (integer? channels) (pos? channels))))
+               (throw (ex-info
+                       (str "a guarded process-shaped voice must declare"
+                            " :process :channels")
+                       {:voice (graph/definition-id voice)})))
+           then-branch
+           (if process?
+             (list* 'do
+                    (list 'with-buffers :guarded call)
+                    (mapv (fn [channel]
+                            (list 'buffer-store :output channel 0
+                                  (list 'buffer-load :guarded channel 0)))
+                          (range channels)))
+             call)
+           else-branch
+           (if process?
+             (list* 'do
+                    (mapv (fn [channel]
+                            (list 'buffer-store :output channel 0
+                                  (literals/float-literal 0.0)))
+                          (range channels)))
+             (literals/float-literal 0.0))
+           body (list 'if open then-branch else-branch)]
        (assoc (graph/derived-definition voice body)
               :state [{:name live :type :boolean :init false :next open}])))))
 

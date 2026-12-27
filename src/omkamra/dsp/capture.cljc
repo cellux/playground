@@ -15,6 +15,7 @@
   what keeps a ClojureScript-compiled capture usable from an SCI macro whose
   expansion is Clojure."
   (:require [clojure.string :as str]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.source-reader :as source-reader]))
 
 (defn valid-definition-name?
@@ -44,12 +45,12 @@
 
 (defn fail
   [message source form path data]
-  (throw (ex-info message
-                  (merge {:dsp/error :invalid-definition
-                          :dsp/source source
-                          :dsp/path path
-                          :dsp/form form}
-                         data))))
+  (error/fail message
+              :invalid-definition
+              (merge {:dsp/source source
+                      :dsp/path path
+                      :dsp/form form}
+                     data)))
 
 (defn reference-symbols
   "Every symbol that appears in head position of a form, as a set.

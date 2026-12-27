@@ -23,7 +23,8 @@
   ;; the macro side's, so excluding those here would name vars that do not exist
   ;; (clj-kondo's "unresolved excluded var").
   (:refer-clojure :exclude [reset!])
-  (:require [omkamra.dsp.instance :as instance]
+  (:require [omkamra.dsp.debug :as debug]
+            [omkamra.dsp.instance :as instance]
             [omkamra.dsp.library-registry :as library]
             [omkamra.dsp.registry :as registry]
             [omkamra.dsp.source :as source]))
@@ -68,6 +69,7 @@
 ;; a browser names the same vocabulary as the JVM. A JS or Wasm kernel's own
 ;; entry points are asynchronous and are driven by `omkamra.dsp.hosts.browser`
 ;; instead; these serve `:interpreter` artifacts and their instances.
+(def dump debug/dump)
 (def process-instance? instance/process-instance?)
 (def create-instance instance/create-instance)
 (def destroy! instance/destroy!)

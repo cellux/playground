@@ -774,6 +774,26 @@
    :max-block-frames 128
    :voice {:definition #'browser-stereo-voice}})
 
+(dsp/defn gated-process-voice
+  "A process-shaped (`:void`) generator writing two output channels, with the
+  `gate` control a pool opens: the fixture for a *fused* process-shaped voice,
+  whose slots `guard` may now skip (M6b, F2). It declares `:process :channels`,
+  which a fusable process-shaped voice must, so `poly` can lay out its region."
+  [gate]
+  {:process {:input false :channels 2 :controls [{:name gate}]}
+   :return-type :void}
+  (let [sample (omkamra.dsp.library.oscillator/sine-oscillator 440.0)]
+    (buffer-store :output 0 0 sample)
+    (buffer-store :output 1 0 sample)))
+
+(def gated-process-description
+  "A synth description over `gated-process-voice`: process-shaped, gated, and
+  fusable, so `:fusion` exercises the process-shaped guard (M6b)."
+  {:id :gated-process
+   :capacity 2
+   :max-block-frames 128
+   :voice {:definition #'gated-process-voice}})
+
 (dsp/defn fused-browser-voice
   "A *module-shaped* voice for the browser fused arms (M6c): it returns a signal
   rather than writing the caller's buffers, so `poly` can stack it, and it has

@@ -12,7 +12,9 @@
             [omkamra.dsp.tests.combinators]
             [omkamra.dsp.tests.composition]
             [omkamra.dsp.tests.conformance]
+            [omkamra.dsp.tests.debug]
             [omkamra.dsp.tests.descriptor]
+            [omkamra.dsp.tests.error]
             [omkamra.dsp.tests.equivalence]
             [omkamra.dsp.tests.harness]
             [omkamra.dsp.tests.interpreter]
@@ -25,6 +27,7 @@
             [omkamra.dsp.tests.memory]
             [omkamra.dsp.tests.modulation]
             [omkamra.dsp.tests.numbers]
+            [omkamra.dsp.tests.optimize]
             [omkamra.dsp.tests.process]
             [omkamra.dsp.tests.reference]
             [omkamra.dsp.tests.sequencer]
@@ -35,6 +38,8 @@
 (def test-namespaces
   "The namespaces `run-jvm` runs, in the order a failure is worth reading."
   '[omkamra.dsp.tests.descriptor
+    omkamra.dsp.tests.debug
+    omkamra.dsp.tests.error
     omkamra.dsp.tests.equivalence
     omkamra.dsp.tests.linker
     omkamra.dsp.tests.ir
@@ -49,6 +54,7 @@
     omkamra.dsp.tests.library
     omkamra.dsp.tests.literals
     omkamra.dsp.tests.numbers
+    omkamra.dsp.tests.optimize
     omkamra.dsp.tests.conformance
     omkamra.dsp.tests.automation
     omkamra.dsp.tests.modulation

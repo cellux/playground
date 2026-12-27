@@ -7,6 +7,7 @@
   forms for portable IR lowering."
   (:require [omkamra.dsp.builtins :as builtins]
             [omkamra.dsp.descriptor :as descriptor]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]))
 
 (def ^:private language-forms
@@ -22,7 +23,7 @@
 
 (defn- fail
   [message data]
-  (throw (ex-info message (merge {:dsp/error :invalid-definition} data))))
+  (error/fail message :invalid-definition data))
 
 (defn- definition-id
   [{:keys [name source]}]
@@ -388,7 +389,8 @@
                    (throw (ex-info "DSP dependencies contain a cycle"
                                    (merge (source-data definition [:body] nil)
                                           {:dsp/error :cyclic-dependency
-                                           :dsp/cycle cycle}))))
+                                           :dsp/cycle cycle
+                                           :dependency-path cycle}))))
                  :else
                  (do
                    (swap! visiting conj id)

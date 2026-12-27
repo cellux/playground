@@ -20,6 +20,7 @@
   (:require [clojure.string :as str]
             [omkamra.dsp.capture :as capture]
             [omkamra.dsp.combinators]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.readers :as readers]
             [omkamra.dsp.registry :as registry]
             [omkamra.dsp.source-reader :as source-reader]
@@ -157,11 +158,16 @@
                                   (swap! captured conj descriptor)
                                   descriptor)}})
                   :readers {'dsp/float readers/float-literal}})]
-    (sci/eval-string* context bootstrap)
-    ;; A source without its own `ns` form lands in `user`, not in the bootstrap's
-    ;; last namespace.
-    (sci/eval-string* context "(ns user)")
-    (sci/eval-string* context (annotated-source source))
+    ;; A read, eval, or macro failure in the source is `:sci-error`, never a raw
+    ;; exception the caller has to know SCI to interpret.
+    (error/boundary :sci-error
+                    {:dsp/source source}
+                    (fn []
+                      (sci/eval-string* context bootstrap)
+                      ;; A source without its own `ns` form lands in `user`, not in
+                      ;; the bootstrap's last namespace.
+                      (sci/eval-string* context "(ns user)")
+                      (sci/eval-string* context (annotated-source source))))
     (let [definitions @captured
           value (or (some (fn [candidate]
                             (when (= definition (registry/definition-id candidate))
@@ -178,8 +184,9 @@
                         (throw (ex-info (str "the source did not define " definition
                                              "; the capture saw "
                                              (pr-str (mapv registry/definition-id definitions)))
-                                        {:definition definition
-                                         :captured (mapv registry/definition-id definitions)}
+                                        (error/envelope :invalid-definition
+                                                        {:dsp/definition definition
+                                                         :captured (mapv registry/definition-id definitions)})
                                         error)))))]
       {:definition value
        :definitions (into {} (map (juxt registry/definition-id identity)) definitions)})))

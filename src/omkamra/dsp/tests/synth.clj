@@ -1563,6 +1563,19 @@
       (is (= (:fusion (:runtime guarded)) (:fusion (:runtime bare)))
           "but nothing about the runtime configuration"))))
 
+(deftest a-fused-process-shaped-voice-is-guarded
+  ;; M6b for a process-shaped (`:void`) voice. The guard used to be skipped for
+  ;; it, because a skipped slot zeroes a *region* rather than replacing a value;
+  ;; now the gate applies, so `:guard false` really is the bare one.
+  (let [description fixtures/gated-process-description
+        options {:target :jvm :precision :f32 :containment :off}
+        guarded (host/compile-synth description (assoc options :fusion {:slots 2}))
+        bare (host/compile-synth description (assoc options
+                                                    :fusion {:slots 2 :guard false}))]
+    (is (not= (alength ^bytes (:bytes (:artifact guarded)))
+              (alength ^bytes (:bytes (:artifact bare))))
+        "guarding a process-shaped voice changes the compiled artifact")))
+
 (deftest a-fused-pool-frees-a-released-slot-from-its-own-activity
   ;; M6 seam 4: a fused slot publishes the voice's `:activity` from its call
   ;; partition, so the pool frees a finished voice exactly as it does for a plain

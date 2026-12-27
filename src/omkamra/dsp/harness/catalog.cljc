@@ -532,6 +532,11 @@
     (binary-float-case :max '(max sample c) -0.5)
     (binary-float-case :copysign '(copysign sample c) -1.0)
     (clamp-case :clamp -0.5 0.5)
+    ;; Two structurally identical subexpressions, which is what stateless CSE
+    ;; binds once (P15). The plain kernel computes it twice; the optimized one
+    ;; must return the same bits either way.
+    (unary-float-case :repeated-subexpression
+                      '(+ (* sample #dsp/float 0.5) (* sample #dsp/float 0.5)))
     ;; P2 deliverable 5: reusable DSP library functions called from a process.
     (process-case {:id :library-clip
                    :body '(omkamra.dsp.library.math/clip sample lo hi)

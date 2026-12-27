@@ -6,6 +6,7 @@
   reports source-aware errors before IR lowering begins."
   (:require [clojure.string :as str]
             [omkamra.dsp.capabilities :as capabilities]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.literals :as literals]
             [malli.core :as m]
             [malli.error :as me]
@@ -30,6 +31,7 @@
    :channels 1
    :checks :development
    :optimize false
+   :strict-safety? false
    :loop-bound nil
    :frame-capacity default-frame-capacity
    :wasm-math :polynomial
@@ -41,16 +43,11 @@
 
 (def ^:private source-keys #{:namespace :file :line :column})
 
-(defn- error-data
-  [source path data]
-  (merge {:dsp/error :invalid-definition
-          :dsp/source source
-          :dsp/path path}
-         data))
-
 (defn- fail
   ([message source path data]
-   (throw (ex-info message (error-data source path data))))
+   (error/fail message
+               :invalid-definition
+               (merge {:dsp/source source :dsp/path path} data)))
   ([message source data]
    (fail message source nil data)))
 
@@ -207,6 +204,10 @@
    [:channels {:optional true} int?]
    [:checks {:optional true} [:enum :development :none]]
    [:optimize {:optional true} boolean?]
+   ;; Reject an unbounded loop or a dynamic array/state index at compile time
+   ;; with `:dsp/error :unsafe-audio-path`. Off by default: such an index is a
+   ;; warning, because a delay line's `(mod …)` is legitimate.
+   [:strict-safety? {:optional true} boolean?]
    [:loop-bound {:optional true} [:or nil? int?]]
    ;; The longest block a host may render, in frames. A backend sizes every
    ;; per-frame region it allocates as a multiple of it, and a backend that
@@ -920,12 +921,13 @@
   ;; unsupported *option* rather than an invalid shape (\u00a72).
   (when (and (contains? options :float->int)
              (not (contains? #{:saturating :native} (:float->int options))))
-    (fail "DSP compiler :float->int must be :saturating or :native"
-          source (conj path :float->int)
-          {:dsp/error :unsupported-option
-           :option :float->int
-           :value (:float->int options)
-           :supported #{:saturating :native}}))
+    (error/fail "DSP compiler :float->int must be :saturating or :native"
+                :unsupported-option
+                {:dsp/source source
+                 :dsp/path (conj path :float->int)
+                 :option :float->int
+                 :expected #{:saturating :native}
+                 :actual (:float->int options)}))
   options)
 
 (defn normalize-options

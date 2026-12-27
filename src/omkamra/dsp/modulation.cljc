@@ -22,12 +22,13 @@
   The plan is generator-independent: the instrument reducer walks it over host
   arrays, the kernel reducer emits it as straight-line DSP. Both share the one
   route schema and the one ordering."
-  (:require [omkamra.dsp.graph :as graph]
+  (:require [omkamra.dsp.error :as error]
+            [omkamra.dsp.graph :as graph]
             [omkamra.dsp.synth.pool :as pool]))
 
 (defn fail
   [message data]
-  (throw (ex-info message (assoc data :dsp/error :invalid-matrix))))
+  (error/fail message :invalid-matrix data))
 
 (defn name*
   "A route name's canonical form: a keyword, namespaced if the spelling was."

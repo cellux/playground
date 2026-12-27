@@ -20,6 +20,7 @@
   (:refer-clojure :exclude [compile])
   (:require [omkamra.dsp.capabilities :as capabilities]
             [omkamra.dsp.descriptor :as descriptor]
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.ir :as ir]
             [omkamra.dsp.linker :as linker]
             [omkamra.dsp.targets.capability :as capability]
@@ -68,7 +69,11 @@
    :name (:name ir)
    :params (mapv :type (:params ir))
    :return-type (:return-type ir)
-   :effects (:effects ir)})
+   :effects (:effects ir)
+   ;; A function entry can be unsafe the same way a process can, so its ABI
+   ;; carries the same structured warnings (`process-diagnostics` over its body
+   ;; and its retained callees).
+   :diagnostics (vec (:diagnostics ir))})
 
 (defn process-abi
   [ir]
@@ -389,8 +394,30 @@
   [entry lowered]
   (when (and (= :function entry)
              (or (seq (:state lowered)) (seq (:scratch lowered))))
-    (throw (ex-info "stateful or local-array DSP definitions require the :process entry"
-                    {:name (:name lowered)}))))
+    (error/fail "stateful or local-array DSP definitions require the :process entry"
+                :invalid-definition
+                {:entry entry
+                 :dsp/definition (:name lowered)
+                 :expected :process
+                 :actual entry})))
+
+(defn- check-strict-safety!
+  "Refuse an IR unsafe for a real-time audio path when `:strict-safety?` is set.
+
+  An unbounded loop and a dynamic array/state/buffer index are warnings by
+  default (a delay line's `(mod …)` is legitimate); this is the caller asking for
+  them to be errors, and the one option that turns a `:diagnostics` entry into a
+  refusal."
+  [entry lowered options]
+  (when (:strict-safety? options)
+    (let [{:keys [unbounded-loops? dynamic-indices?]} (ir/validate-runtime-policy! lowered)]
+      (when (or unbounded-loops? dynamic-indices?)
+        (throw (ex-info "DSP definition is not safe for a real-time audio path"
+                        {:dsp/error :unsafe-audio-path
+                         :dsp/entry entry
+                         :dsp/definition (:name lowered)
+                         :unbounded-loops? unbounded-loops?
+                         :dynamic-indices? dynamic-indices?}))))))
 
 (defmethod compile-target :default
   [target {:keys [entry lowered abi options]}]
@@ -399,9 +426,77 @@
       :interpreter (interpreter/compile-artifact base)
       :js (js-backend/compile-artifact base)
       :wasm (wasm-backend/compile-artifact base)
-      (throw (ex-info "unsupported DSP compilation target"
-                      {:target target
-                       :supported capabilities/target-set})))))
+      (error/fail "unsupported DSP compilation target"
+                  :unsupported-capability
+                  {:target target
+                   :expected capabilities/target-set}))))
+
+(defn stages
+  "Run the portable pipeline and return every stage it passes through.
+
+  `compile` is this function's `:artifact`; a debugger or a dump wants the steps
+  before it. Returns `{:target :entry :options :channels :unit :descriptor
+  :lowered :abi :artifact}`: the effective options, the linked unit, the entry
+  definition it normalizes to, the portable IR the target receives (after
+  `prepare-for-target`), the ABI, and the artifact `compile` returns."
+  [definition compile-options]
+  (let [unit (if (linked-unit? definition)
+               definition
+               (linker/link definition))
+        entry-definition (get-in unit [:definitions (:entry unit)])
+        {:keys [target entry options channels lowering-options]}
+        (resolve-options entry-definition compile-options)]
+    (when-not (contains? #{:f32 :f64} (:precision options))
+      (error/fail "DSP precision must be :f32 or :f64"
+                  :unsupported-option
+                  {:option :precision
+                   :precision (:precision options)
+                   :target target
+                   :expected #{:f32 :f64}
+                   :actual (:precision options)}))
+    (check-capabilities! target entry (:precision options) options)
+    (let [lowered (case entry
+                    :function (ir/lower-unit unit {:options lowering-options})
+                    :process (ir/lower-process unit {:channels channels
+                                                     :options lowering-options})
+                    (error/fail "unsupported DSP compilation entry"
+                                :unsupported-option
+                                {:option :entry
+                                 :entry entry
+                                 :target target
+                                 :expected #{:function :process}
+                                 :actual entry}))
+          lowered (ir/prepare-for-target (capability/calls? target) entry lowered
+                                         (boolean (:optimize options)))
+          _ (check-strict-safety! entry lowered options)
+          abi (if (= :function entry)
+                (function-abi lowered)
+                (process-abi lowered))]
+      ;; Run the entry check before dispatch so it covers *every* target,
+      ;; including the JVM backend registered from `dsp.clj` (CURRENT_STATUS
+      ;; bug 8). A code-generating target otherwise fails deep inside bytecode
+      ;; emission instead of here.
+      (check-function-entry! entry lowered)
+      {:target target
+       :entry entry
+       :options options
+       :channels channels
+       :unit unit
+       :descriptor entry-definition
+       :lowered lowered
+       :abi abi
+       ;; The backend boundary: a target's own errors are its own business, but
+       ;; whatever it throws arrives as one canonical `:backend-error`, so a
+       ;; caller never has to know which host exception escaped which emitter.
+       :artifact (error/boundary :backend-error
+                                 {:target target
+                                  :entry entry
+                                  :precision (:precision options)
+                                  :dsp/definition (:name lowered)}
+                                 #(compile-target target {:entry entry
+                                                          :lowered lowered
+                                                          :abi abi
+                                                          :options options}))})))
 
 (defn compile
   "Compile a DSP descriptor or linked unit for a target.
@@ -412,36 +507,4 @@
   registered it — `:jvm`; see `compile-target`."
   ([definition] (compile definition {}))
   ([definition compile-options]
-   (let [unit (if (linked-unit? definition)
-                definition
-                (linker/link definition))
-         entry-definition (get-in unit [:definitions (:entry unit)])
-         {:keys [target entry options channels lowering-options]}
-         (resolve-options entry-definition compile-options)]
-     (when-not (contains? #{:f32 :f64} (:precision options))
-       (throw (ex-info "DSP precision must be :f32 or :f64"
-                       {:dsp/error :unsupported-option
-                        :option :precision
-                        :precision (:precision options)
-                        :target target})))
-     (check-capabilities! target entry (:precision options) options)
-     (let [lowered (case entry
-                     :function (ir/lower-unit unit {:options lowering-options})
-                     :process (ir/lower-process unit {:channels channels
-                                                      :options lowering-options})
-                     (throw (ex-info "unsupported DSP compilation entry"
-                                     {:entry entry
-                                      :supported #{:function :process}})))
-           lowered (ir/prepare-for-target (capability/calls? target) entry lowered)
-           abi (if (= :function entry)
-                 (function-abi lowered)
-                 (process-abi lowered))]
-       ;; Run the entry check before dispatch so it covers *every* target,
-       ;; including the JVM backend registered from `dsp.clj` (CURRENT_STATUS
-       ;; bug 8). A code-generating target otherwise fails deep inside bytecode
-       ;; emission instead of here.
-       (check-function-entry! entry lowered)
-       (compile-target target {:entry entry
-                               :lowered lowered
-                               :abi abi
-                               :options options})))))
+   (:artifact (stages definition compile-options))))

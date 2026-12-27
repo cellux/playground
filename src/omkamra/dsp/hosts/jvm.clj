@@ -11,7 +11,16 @@
   The bundle is not built here: `omkamra.dsp.synth.bundle` compiles a description
   to an artifact and its runtime configuration, `.cljc`, so either world can do
   it. What this namespace adds is the world's own kernel — `compile-synth` puts
-  the two together, and `synth-pool` makes the live pool."
+  the two together, and `synth-pool` makes the live pool.
+
+  **The audio path's contract.** The closed IR grammar has no allocation, lock,
+  reflection, or I/O instruction, and no target can emit one, so the four
+  structural `:realtime` flags are constant. What a host adds on top is held to
+  the same bar: the pool's render loop allocates nothing of its own — it writes
+  into the instance's own state region — no lock or I/O is possible on the audio
+  thread, and no reflective call is made. The one residual cost is the JVM
+  `Kernel` protocol's call overhead, which is deliberately a separately measured
+  bound rather than folded into the guarantee."
   (:require [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.kernels.interpreter :as interpreter-kernels]
             [omkamra.dsp.kernels.jvm :as jvm-kernels]

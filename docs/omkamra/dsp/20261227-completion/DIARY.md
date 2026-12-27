@@ -358,34 +358,383 @@ with the compiler in the bundle — and play it. (The existing *instrument host*
 checks consume a program the JVM compiled; these are the ones that compile it
 where they run.)
 
+## 2026-12-27T12:45Z — P15 slice: `comb/guard` for process-shaped (`:void`) voices
+
+JVM suite **301 / 2,712 / 0 / 0**; browser suite **59/59**; `clj-kondo`/`cljfmt`
+clean.
+
+`guard` (M6b) was written for a *module-shaped* voice: a skipped slot reproduces
+the sample the voice would have produced, which is a value select. A
+process-shaped (`:void`) voice writes a region instead, so `synth/bundle.cljc`
+lifted the gate off it and such a voice was fused *without* guarding — an
+optimisation lost, not correctness (its own comment said so).
+
+- `combinators.cljc` `guard` handles `:return-type :void`: the call is bound with
+  `with-buffers` (the region the callee writes, F2/D57), those channels are
+  forwarded to the wrapper's own `:output`, and the `else` branch **zeroes every
+  channel** — a skipped slot must contribute nothing, not leak its last block
+  into `poly`'s sum. A `:void` voice must declare `:process :channels`, as `poly`
+  already requires for fusing one; a voice that does not is refused.
+- `synth/bundle.cljc` drops the `(not= :void …)` clause from `guarded?`.
+- New fixtures `gated-process-voice` / `gated-process-description`.
+
+Tests: `a-guard-skips-a-process-shaped-slot-that-has-never-been-gated` (the plain
+voice advances with the gate shut; the guarded one zeroes both channels),
+`a-guarded-process-voice-matches-the-unguarded-one` (open, and through the
+release tail), `a-process-shaped-guard-compiles-on-every-target`
+(interpreter/JVM/JS/Wasm), `a-process-shaped-guard-needs-declared-channels`, and
+`a-fused-process-shaped-voice-is-guarded` (pins the bundle gate lift: `:guard
+false` really is the bare artifact).
+
+## 2026-12-27T13:10Z — P15 slice: `:strict-safety?` and the derived `:realtime` flags
+
+JVM suite **302 / 2,720 / 0 / 0**; browser suite **59/59**; `clj-kondo`/`cljfmt`
+clean.
+
+`ir/validate-runtime-policy!` now distinguishes what the closed IR grammar
+*guarantees* — `:allocations?`, `:locks?`, `:reflection?`, `:io?` are all
+constant, because no instruction can allocate, lock, reflect, or do I/O — from
+the two flags *derived* from the IR: `:unbounded-loops?` (a `while` with no
+`:bound`) and `:dynamic-indices?` (an array/state load/store with a non-constant
+index, or a buffer whose access is dynamic). Both join `:effects` in `:realtime`.
+
+New closed compile option **`:strict-safety?`** (default `false`): with it set,
+`compiler/compile` refuses an IR carrying either flag with `:dsp/error
+:unsafe-audio-path`, before target dispatch — so the check holds for both entries
+and every backend. Default mode is unchanged: the two remain `:diagnostics`
+warnings, because a delay line's `(mod …)` is a legitimate dynamic index.
+
+Test: `strict-safety-refuses-what-diagnostics-warn-about` — a static index
+compiles under strict; a dynamic index warns by default (structured
+`:diagnostics`) and is refused under strict; `sum-count`'s unbounded `while` is
+the other flag; the library delay line is the negative control (it compiles by
+default with `:dynamic-indices? true`, and is refused only when asked).
+`descriptor.clj`'s effective-options assertion gained the new default.
+
+## 2026-12-27T14:00Z — P15 slice: the compilation dump (`omkamra.dsp.debug` / `dsp/dump`)
+
+JVM suite **305 / 2,760 / 0 / 0**; browser suite **59/59**; `clj-kondo`/`cljfmt`
+clean.
+
+- `compiler/compile` is now `(:artifact (compiler/stages …))`. `stages` returns
+  the effective options, the linked unit, the normalized entry definition, the
+  portable IR the target received (after `prepare-for-target`), the ABI, and the
+  artifact — the same pipeline, with its steps exposed. `compile`'s behaviour is
+  unchanged.
+- New `omkamra.dsp.debug/dump` (`.cljc`) returns each stage as **pure data**:
+  `:descriptor`, `:unit`, `:ir` (canonical, D77/D78) and `:ir-text`,
+  `:diagnostics`, `:realtime`, `:abi`, and `:target-output` — the emitted
+  JavaScript or WAT, the Wasm memory/exports layout, the interpreter IR, or the
+  JVM class name. Callables and host classes are dropped, and the whole map
+  round-trips through EDN, so a dump can cross the JVM/browser boundary.
+- `dsp/dump` re-exports it on both faces (`defalias` on the JVM, a `def` on the
+  CLJS side).
+
+Test: `omkamra.dsp.tests.debug` (registered in the suite) — every stage for all
+four targets, the exact key set, each target's own output, an EDN round-trip, and
+that the safety flags and their `:diagnostics` warnings are visible together.
+
+## 2026-12-27T16:00Z — P15 slice: the unified `:dsp/error` envelope and boundary
+
+JVM suite **311 / 2,807 / 0 / 0**; browser suite **60/60**; `clj-kondo`/`cljfmt`
+clean.
+
+- New `omkamra.dsp.error`: the closed `kinds` taxonomy (`:sci-error`,
+  `:invalid-definition`, `:cyclic-dependency`, `:unsupported-capability`,
+  `:unsupported-option`, `:invalid-ir`, `:unsafe-audio-path`, `:backend-error`,
+  plus the three domains outside compilation), `classified?`/`kind`, `envelope`
+  (drops absent keys, kind authoritative), `fail`, and `boundary`.
+- **`boundary` is the guarantee.** It runs a stage's entry, passes a classified
+  error through untouched, and wraps anything else in the stage's kind with the
+  original as the cause — so a caller never has to know which host exception
+  escaped which emitter.
+- **One builder.** `descriptor`, `capture`, `linker`, `ir`, `event`,
+  `modulation`, and `synth` now build their `:dsp/error` data through
+  `error/fail` instead of assembling the map by hand.
+- The compiler's four unclassified throws are classified: a stateful `:function`
+  entry is `:invalid-definition`; an unsupported `:entry` and a bad `:precision`
+  are `:unsupported-option`; an unknown `:target` is `:unsupported-capability`.
+  The target dispatch itself runs under
+  `(error/boundary :backend-error …)`, so `:backend-error` is what a backend
+  failure is, on every target including the JVM's.
+- **SCI**: a read/eval/macro failure is `:sci-error` with the source and SCI's
+  own `:line`/`:column`/`:phase`; a source that simply does not define the
+  requested name is `:invalid-definition`, not a read failure.
+- Linker cycles keep `:dsp/cycle` and now also carry the canonical
+  `:dependency-path`; option failures carry `:expected`/`:actual`.
+
+Tests: `omkamra.dsp.tests.error` (registered in the suite) drives one failure per
+stage kind and pins the taxonomy, the context each stage adds, the boundary's
+three behaviours, and the envelope's key-dropping; browser check **"source error
+classification"** is the SCI half in the page.
+
+## 2026-12-27T18:00Z — P15 slice: diagnostics over function entries and retained callees
+
+JVM suite **312 / 2,812 / 0 / 0**; browser suite **60/60**; `clj-kondo`/`cljfmt`
+clean.
+
+- `process-diagnostics` now runs over a `:function` entry's **own body** — recorded
+  on the function IR and carried in `function-abi`'s `:diagnostics`, mirroring
+  `process-abi` — and over every **retained callee**, for both a `:function` and a
+  `:process` entry. A `:function` entry that had a dynamic index or an unbounded
+  loop was previously silent where a process entry warned.
+- A callee's diagnostic is tagged with the callee it came from
+  (`:dsp/definition`), and its IR path is the callee's own; the entry's own
+  diagnostics stay untagged. `callee-diagnostics` sorts the definitions so the
+  order is deterministic.
+- The `:realtime` flags already walked the whole IR (so they always covered
+  retained callees); this makes the explanatory `:diagnostics` cover the same
+  ground as the flags they accompany.
+- **Host-adapter guarantees documented** (P15): the four structural flags are
+  constant because the closed IR grammar has no allocation/lock/reflection/I/O
+  instruction; `hosts/jvm`, `hosts/browser`, and both `worklet_adapters` now say
+  so in their docstrings, and the JVM `Kernel` protocol's call overhead is named
+  as the one separately measured residual bound.
+
+R5: with `function-abi`'s `:diagnostics` removed, the new tests (and
+`interpreter-vertical-slice`) fail; with the callee aggregation replaced by `[]`,
+the callee-attribution test fails. Both violations were restored.
+
+## 2026-12-27T20:00Z — P15 slice: conservative `:optimize true` (part 1)
+
+JVM suite **316 / 2,870 / 0 / 0**; browser suite **64/64**; `clj-kondo`/`cljfmt`
+clean (and the redundant clj-kondo ignore in `tests/memory.clj` is gone).
+
+- New `omkamra.dsp.ir.optimize`: bit-exact constant folding (integer and boolean,
+  and float `+ - *` with operands narrowed to the kernel precision *first* — the
+  exact sum/product of two f32 values fits a double, so one narrowing is the
+  native result), unreachable-branch elimination on a constant `:if`, and
+  dead-local elimination. Float `/`, `:convert` (`float->int`), and the
+  transcendentals are never folded — double rounding, a policy-dependent
+  instruction, and Wasm's emulations respectively — and nothing is ever
+  reassociated.
+- **Call-partition safety**: a branch whose *discarded* side holds a call is kept
+  whole, and a `:declare` whose initializer can call is never removed, so the
+  four fused kernels' `(= slots (count (:call-partitions abi)))` still holds.
+- Wired where the passes belong: `ir/lower*` and `ir/lower-process*` optimize the
+  body **before** memory requirements, diagnostics, and effects are derived from
+  it, so those describe the emitted code. `:optimize false` (the default) is a
+  no-op.
+- Browser harness: the testbed's `source`/`wasm-source`/`wasm-metadata`
+  endpoints take `&optimize=true`, and the Wasm runner was split so its outputs
+  can be compared directly (the conformance check still uses the documented Wasm
+  tolerance; the differential uses exact comparison). New checks compile each
+  shared case twice and compare the two kernels **bit for bit**: "optimized
+  process matrix" (JS + Wasm, both precisions, the whole catalog) and "optimized
+  function matrix" (JS).
+
+Tests: `omkamra.dsp.tests.optimize` — bitwise on JVM and interpreter at both
+precisions, covering `-0.0`, NaN, 32-bit wrap, `INT_MIN / -1`, masked shifts, a
+constant branch, a dead local; that the optimizer demonstrably changes the body;
+and the call-partition invariant.
+
+R5: breaking integer subtraction folding fails 4 JVM assertions; breaking
+dead-local elimination makes the page's optimized kernel reference an undefined
+local and the browser check fail. Both violations were restored.
+
+**Deferred** (still P15): size-limited inlining (it interacts with the call
+partitions), stateless CSE, bounded-loop simplification, and folding `:builtin`
+(`abs`/`min`/`max`/`floor`/`ceil`/`trunc`). The bitwise differential that now
+guards the option is in place to catch a bad one.
+
+## 2026-12-27T22:00Z — P15 slice: `:optimize true`, part 2 (builtins, copies, loops, inlining, size)
+
+JVM suite **317 / 2,885 / 0 / 0**; browser suite **64/64**; `clj-kondo`/`cljfmt`
+clean.
+
+- **Builtin folding** for `abs`, `floor`, `ceil`, `trunc` — the four that are
+  IEEE-defined for every input and identical on the JVM and in a page.
+  `min`/`max` are left alone (their NaN behaviour rests on the host `Math` call)
+  and `round` because Java and JavaScript disagree about a half.
+- **Local copy propagation**: a local declared as a copy of another local (or a
+  constant) has its reads replaced by the source, and the declaration removed.
+  Only `:local`/`:const` sources — duplicating an arbitrary expression would
+  break D13's once-only binding — and only when neither name is ever assigned.
+  Chains resolve in one step.
+- **Bounded-loop simplification**: a `while` whose condition folds to a constant
+  false is unreachable code and is removed, unless its body holds a call.
+- **Size-limited inlining**: a callee whose lowered body is at or under
+  `optimize/inline-node-threshold` (24 IR nodes) is copied into its call sites
+  under `:optimize true`, through the existing `inline-calls` (so state is
+  rebased correctly). The **bitwise differential caught a real bug here**: the
+  catalog's `region-buffers` cases broke on JS and Wasm, because a process-shaped
+  callee writes a region the caller binds with `with-buffers`, and copying its
+  body gives the copy its own region. Region-owning definitions are now excluded.
+- **Size evidence on the catalog** (every shared process case, emitted text,
+  f32): JavaScript **172,539 → 163,944 bytes (−5.0%)**, Wasm/WAT
+  **676,174 → 665,805 (−1.5%)**. `optimize-reduces-emitted-size-on-catalog-fixtures`
+  pins the reduction so a pass that stopped firing would be visible.
+
+Remaining optimizer passes (noted, not forgotten): stateless CSE, identical
+inlined-body dedup, and a *runtime* (not only size) benchmark.
+
+## 2026-12-27T23:00Z — P15: the JVM target no longer retains its generated kernels
+
+JVM suite **317 / 2,885 / 0 / 0**; browser suite **64/64**; lint/format clean.
+
+A long session's heap was climbing by about one class per `:jvm` compile. The
+cause is Clojure's **static** `DynamicClassLoader/classCache`: `defineClass`
+registers every class it defines there, keyed by name and held through a
+`SoftReference`, so a class Clojure `eval`ed can be resolved again by name. `insn/define` goes through that method and `class-name` appends a
+globally unique counter, so every `:jvm` compile added an entry under a name that
+could never be reused — 6,703 in the session, and the class behind each one only
+freed by soft-reference clearing (memory pressure).
+
+`omkamra.dsp.targets.jvm/define-class` now wraps `insn/define` and removes the
+just-defined class's entry: a kernel is returned and used directly, never looked
+up by name, so the entry is pure overhead. Verified: 200 compiles leave the cache
+size unchanged and zero DSP keys; the 6,703 pre-fix entries purged. Recorded as
+**`DECISIONS.md` D113** (the reloader's own class churn is the same mechanism and
+is soft, not hard, retention — a restart reclaims it).
+
+## 2026-12-27T23:40Z — P15: the remaining `:optimize true` passes, and what they buy
+
+JVM suite **326 / 2,909 / 0 / 0**; lint/format clean.
+
+Two passes complete the plan's optimizer list (`omkamra.dsp.ir.optimize`):
+
+- **stateless CSE.** The portable IR nests expressions rather than binding every
+  subexpression, so a duplicate is a *nested node*, not a second declaration.
+  The pass therefore works inside one statement: it binds each outermost repeated
+  subexpression once, before the statement, and reads it where it recurred. It
+  refuses any statement that calls anything — with no call in the statement,
+  nothing can write between two reads, which is the only reason looking at memory
+  loads at all is sound — never hoists a `:while` condition (evaluated once per
+  iteration), and never rewrites a branch from a condition's candidate.
+- **identical declaration dedup.** The stricter, cross-statement half: an
+  initializer built only from calls-free, load-free nodes holds the same value at
+  every later statement of the block, so a second, identical declaration reads the
+  first. A declaration inside a branch joins nothing, since it dominates nothing.
+
+Both are size-neutral by construction (`node-count > hoist-node-threshold` = 3,
+and never a `:const`/`:local` root), so no case can grow. The first draft did not
+have that floor and *grew* the `:delay-line-*` family by 28 bytes each, deduping
+`if_result = 0` into `= earlier`; per-case measurement is what found the rule.
+
+Sizes over the shared process catalog (97 cases, f32): JavaScript 172,539 →
+**163,877** and WAT 676,174 → **665,745**; the passes move those by −67/−60 over
+the previous optimizer, and **no case grows**.
+
+**The runtime half is host-dependent, and that is the finding (D114).** On the JVM
+the ratios are 1.000–1.010 — no measurable change — while the artifacts shrink
+(`:feedback-delay` 1769 → 1532 bytes). C2 does the same GVN, constant folding, and
+dead-code elimination on the emitted bytecode, so it re-derives what the IR passes
+removed; the two paths reach the same machine code and the optimized one arrives
+with less code. The control is the **interpreter**, which has no optimizing tier:
+there the same passes give `:repeated-subexpression` 0.831 (−17%),
+`:feedback-delay` 0.904 (−10%), `:biquad-multimode` 0.988. So the passes are not
+dead code — they are work a host with an optimizing compiler does for itself.
+
+`harness/bench` gained `optimize-row`/`optimize!`/`optimize-report`, which compile
+one catalog case both ways, check the two kernels agree bit for bit, and time them
+round-robin. It takes a `:target`, because the JVM's 1.000 is only half the story.
+The suite's gate stays the bitwise differential: a timing assertion would encode
+one host's JIT behaviour as a contract.
+
+Tests: two differential cases, seven structural tests on hand-built IR, and a
+deterministic work-reduction test on the new catalog case
+`:repeated-subexpression` (the plain kernel reads its input twice, the optimized
+kernel once). A shared catalog case means the browser's optimized JS and Wasm
+matrices exercise both passes without a second fixture (the equivalence payload
+count moved 62 → 63). **R5**: breaking the five rules one at a time failed exactly
+its own test (call guard, branch rewrite, loop-condition hoist, load-invariant
+dedup, assigned-local guard), and disabling both passes failed six — including the
+work-reduction test — proving each check can fail.
+
+---
+
+## 2026-12-27T23:55Z — P15: what `:optimize true` is worth on Wasm (D116)
+
+`D114` measured the JVM's C2 re-deriving the IR passes and asked whether Wasm — a
+different tier structure, a different engine family — behaves the same. Measured in
+the browser the suite drives (Chrome 153, Playwright + `--js-flags` to force a
+tier; WAT assembled with the project's own WABT), **with an identical-module
+control beside every real comparison.**
+
+The control is the story. The two sub-microsecond kernels are boundary-dominated
+(~110–140 ns per 128-frame block) and their ratios are the harness's: with the
+*same* module on both sides the second slot is up to **29% slower** (1.271, 1.058),
+and the real pair reproduces it exactly (1.267, 1.053). So there is nothing to
+measure there, and the first pass of these numbers — 1.000 at a shorter round
+length, 0.769 under Liftoff — was measurement, not the passes. Corrected in place,
+because leaving a wrong conclusion in the record is worse than the edit.
+
+What survives is the case with real work, `:feedback-delay`, where the control is
+1.012 (~1% bias):
+
+| configuration | plain ms/block | optimized ms/block | ratio | control |
+|---|---|---|---|---|
+| Chrome 153 default | 0.00155 | 0.00153 | 0.983 | 0.988 |
+| Chrome 153 `--no-wasm-inlining` | 0.00208 | 0.00153 | **0.736** | 1.012 |
+| Chrome 153 `--liftoff-only` | 0.00590 | 0.00360 | **0.610** | — |
+
+**Warmed up the optimizer buys nothing** (0.983): TurboFan re-derives it. **Turn
+V8's Wasm inlining off and a 26% win appears** (0.736), paid entirely by the
+*plain* kernel (0.00155 → 0.00208) while the optimized one does not move — the
+within-module signature of the call elimination `size-limited inlining` does at
+compile time. V8 11.3 (Node 20 / Chrome ~115, two years old) had Wasm→Wasm
+inlining off by default; Chrome 153 has it on. The compiler was ahead of the engine
+here and no longer is. **And Liftoff is where the passes pay**: 0.610, in the window
+that runs from instantiation until the module is hot — the first seconds of a
+worklet, and permanently for a kernel too rare to tier up. That is a product
+window, unlike the interpreter's test throughput.
+
+Recorded as **D116**, with the methodology as its point: a two-arm microbenchmark
+that instantiates both arms in one process has an ordering bias that grows as the
+arm shrinks — state a control or state nothing. Wasm timing stays in the browser,
+since a Node process runs a V8 dozens of majors behind it and would have reported
+the 26% as a present-tense win.
+
 ---
 
 ## HANDOFF
 
-**Done:** Section 1, Section 2, all of P14, bug 19, bug 14, and Section 3 up to
-and including the portable `instrument/program` (the capability table,
-`instance.cljc`, `synth/bundle` explicit `:target`, `hosts/browser.cljs` with the
-worklet API, `kernels/regions.cljc` + `kernels/pool_support.cljc` in all four
-voice and four bus kernels, `targets/common`
-`zero-initializer?`/`mangle`/`abi-flags`, `omkamra.dsp.forms`, lazy SCI in
-`source.cljc`, the Wasm Taylor and `mix-voice!` dedups, the dead
-`expression-operators`/`library-namespaces` removals, and the portable
-`instrument/program` lowering with the browser `compile-instrument!`/
-`build-instrument!` path). The JVM suite (**296/2,690**) and the full browser
-suite (**59/59**) are green; lint/format clean.
+**Done:** Section 1, Section 2, all of P14, bug 19, bug 14, Section 3 up to and
+including the portable `instrument/program`, and the optimizer half of P15
+(`comb/guard` for process-shaped `:void` voices; `:strict-safety?` + the derived
+`:realtime` flags; the `omkamra.dsp.debug` dump API with `compiler/stages`; the
+unified `:dsp/error` envelope and boundary; diagnostics over function entries and
+retained callees plus the host-adapter guarantees; and **all** of conservative
+`:optimize true` — folding (including `abs`/`floor`/`ceil`/`trunc`), branch,
+dead-local and constant-false-loop elimination, local copy propagation,
+size-limited inlining, stateless CSE, and identical-declaration dedup — with its
+bitwise differential on JVM/interpreter/JS/Wasm, its structural tests on
+hand-built IR, and a catalog benchmark that measures size *and* time per host,
+which is how `D114` was found). The JVM suite is **326 / 2,909 / 0 / 0** and the
+full browser suite **64/64**; lint/format clean.
 
 **Next (larger pieces, in order):**
 
-1. **`ir.cljc` decomposition** — split the 3,400-line namespace into
-   `omkamra.dsp.ir.*` (lowering, inlining/target-prep, canonical serialization,
-   diagnostics/policy, optimization) as pure moves, keeping `omkamra.dsp.ir` as
-   a thin facade. This is the last Section 3 item.
-2. **Sections 4–7** — H1 (worklet runtime owning a voice pool), P15 (unified
-   `:dsp/error`, static safety, debug dumps, `:optimize`, `comb/guard`, zero-alloc
-   host modulation), P16 (three-target nREPL suites + EDN perf/alloc budgets + the
-   CDP worklet-isolate zero-alloc check).
-3. **Section 3 leftovers worth folding into P16:** consolidate `library_registry`
+1. **P15 remainder** — the zero-allocation modulation/sequencer/schedule host
+   paths, with `ThreadMXBean` 0-bytes/step assertions. Everything else in P15 is
+   done.
+2. **`ir.cljc` decomposition** — the last Section 3 item; split the 3,400-line
+   namespace into `omkamra.dsp.ir.*` (lowering, inlining/target-prep, canonical
+   serialization, diagnostics/policy) as pure moves, keeping `omkamra.dsp.ir` as
+   a thin facade. `omkamra.dsp.ir.optimize` already exists as the first piece.
+3. **H1 (C4)** — the worklet runtime owning a voice pool (5a spike, 5b mono,
+   5c stereo), then **P16** (three-target nREPL suites, EDN budgets, the CDP
+   worklet-isolate zero-alloc check).
+4. **Section 3 leftovers worth folding into P16:** consolidate `library_registry`
    so the 9 library namespaces are listed once; reuse `capture/source-of` and the
    alias/refer helpers in `sci.cljc`'s bootstrap string; the remaining dead-code
    removals (`channel-slot`, `$channel`, the unused `channels` param in
    `targets/js.cljc`).
+
+**Where the optimizer's value is:** `:optimize true` buys *size* on every target
+(JS −5.0%, WAT −1.5% over the shared process catalog) and *time* only where no
+optimizing tier re-derives the rewrites (`D114`, `D116`):
+
+- JVM: ratios ~1.000 — C2 does the same GVN, folding, and dead-code elimination on
+  the emitted bytecode.
+- Wasm, warmed up: ~0.98 on the one case with real work (`:feedback-delay`) — the
+  passes are re-derived there too. But **0.61–0.74 where the engine cannot**:
+  `--liftoff-only`, and `--no-wasm-inlining`, which reproduces V8 11.3. Compiler-side
+  inlining's Wasm value collapsed when V8 enabled Wasm→Wasm inlining by default
+  (V8 11.3 had it off; Chrome 153 has it on). The sub-microsecond cases are
+  boundary-dominated and unmeasurable by this harness — see the control in `D116`.
+- Interpreter: −10…−17%, but that is test throughput, not shipped audio.
+
+So: do not read a JVM or warmed-up Wasm ratio near 1.0 as the option doing
+nothing, do not add a timing assertion — the bitwise differential is the contract —
+and **measure Wasm in the browser, never through Node**.

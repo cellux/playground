@@ -293,3 +293,89 @@
   (let [voice (dsp/fn [frequency] {:process {:input false}} frequency)]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"gate control"
                           (comb/guard voice)))))
+
+;; A process-shaped (`:void`) voice writes a *region* rather than returning a
+;; sample, so `guard` cannot select between two values: it calls the voice through
+;; `with-buffers` to bind the region it writes, forwards those channels to its own
+;; `:output`, and zeroes every channel when the slot is skipped (F2, M6b).
+(dsp/defn free-running-process-voice
+  "A process-shaped (`:void`) generator writing two output channels, so a skipped
+  call site is visible in the samples it leaves: the plain voice keeps advancing
+  its oscillator where the guarded one, skipped, leaves zeros (M6b)."
+  [gate]
+  {:process {:input false :channels 2 :controls [{:name gate}]}
+   :return-type :void}
+  (let [sample (omkamra.dsp.library.oscillator/sine-oscillator 440.0)]
+    (buffer-store :output 0 0 sample)
+    (buffer-store :output 1 0 sample)))
+
+(defn- one-slot-process-artifact [voice target]
+  (dsp/compile (dsp/link (comb/poly voice {:count 1 :per-slot [:gate]}))
+               {:target target :precision :f32 :entry :process}))
+
+(defn- block->vecs [block]
+  (mapv (fn [channel] (vec (aget ^objects block channel))) (range 2)))
+
+(defn- run-process-gates [artifact gates]
+  ;; Each gate's whole block, vectorized, so a sequence of gates can be compared
+  ;; block by block. The output array is reused, so the copy is the block.
+  (let [output (make-array Float/TYPE 2 8)]
+    (mapv (fn [gate]
+            (dsp/process! artifact {:output output :frames (int 8)
+                                    :sample-rate 48000.0 :controls [gate]})
+            (block->vecs output))
+          gates)))
+
+(deftest a-guard-skips-a-process-shaped-slot-that-has-never-been-gated
+  ;; The unguarded voice is the negative twin: it advances with the gate shut,
+  ;; where the guarded one is not evaluated at all -- and a skipped slot must
+  ;; zero *every* channel, or its region leaks stale samples into the mix.
+  (doseq [target [:interpreter :jvm]]
+    (let [plain (one-slot-process-artifact (deref #'free-running-process-voice)
+                                           target)
+          guarded (one-slot-process-artifact
+                   (comb/guard (deref #'free-running-process-voice)) target)
+          [plain-block] (run-process-gates plain [0.0])
+          [guarded-block] (run-process-gates guarded [0.0])]
+      (is (pos? (peak (first plain-block)))
+          (str (name target) ": the plain process advances even with its gate shut"))
+      (doseq [channel (range 2)]
+        (is (every? zero? (nth guarded-block channel))
+            (str (name target) ": a skipped process slot zeroes channel "
+                 channel))))))
+
+(deftest a-guarded-process-voice-matches-the-unguarded-one
+  ;; An open slot forwards what the plain voice wrote; a slot that has sounded
+  ;; keeps rendering through its release tail, because closing the gate does not
+  ;; clear the latch. Fresh artifacts per scenario, so the two runs start from
+  ;; the same state.
+  (doseq [target [:interpreter :jvm]]
+    (let [make (fn [voice] (one-slot-process-artifact voice target))
+          voice (deref #'free-running-process-voice)]
+      (is (= (run-process-gates (make voice) [1.0])
+             (run-process-gates (make (comb/guard voice)) [1.0]))
+          (str (name target) ": an open guarded process renders the plain voice"))
+      (let [gates (concat (repeat 3 1.0) (repeat 8 0.0))
+            plain (run-process-gates (make voice) gates)
+            guarded (run-process-gates (make (comb/guard voice)) gates)]
+        (is (= plain guarded)
+            (str (name target)
+                 ": closing the gate does not clear the latch, so the tail is identical"))
+        (is (pos? (peak (first (last guarded))))
+            (str (name target) ": the guarded slot still renders after the gate closes"))))))
+
+(deftest a-process-shaped-guard-compiles-on-every-target
+  ;; The `:void` `if` shape -- a region-writing call in one branch, zeroed
+  ;; channels in the other -- must lower and emit on all four backends.
+  (doseq [target [:interpreter :jvm :js :wasm]]
+    (let [artifact (one-slot-process-artifact
+                    (comb/guard (deref #'free-running-process-voice)) target)]
+      (is (= :process (:entry artifact)) (str (name target) ": entry"))
+      (is (= target (:target artifact)) (str (name target) ": target")))))
+
+(deftest a-process-shaped-guard-needs-declared-channels
+  (let [voice (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
+                              :return-type :void}
+                (buffer-store :output 0 0 gate))]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":process :channels"
+                          (comb/guard voice)))))

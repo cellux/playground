@@ -49,6 +49,8 @@
             [criterium.core :as criterium]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.combinators :as comb]
+            [omkamra.dsp.harness.catalog :as catalog]
+            [omkamra.dsp.harness.conformance :as conformance]
             [omkamra.dsp.harness.fixtures :as fixtures]
             [omkamra.dsp.hosts.jvm :as hosts]
             [omkamra.dsp.synth.bundle :as bundle]
@@ -452,4 +454,126 @@
   ([] (realistic-sweep! {}))
   ([{:keys [voices] :or {voices [1 2 4 8 16 32]} :as options}]
    (mapv (fn [count] (realistic-row count options)) voices)))
+
+;; ---------------------------------------------------------------------------
+;; The optimizer: the same audio for less work
+;; ---------------------------------------------------------------------------
+;;
+;; `:optimize true` promises audio that is bitwise equal to the unoptimized
+;; kernel's, so the only question a benchmark can answer is what it buys. Each row
+;; compiles one shared catalog case twice, checks that the two kernels produce the
+;; same block, and then times them round-robin.
+;;
+;; A row is a *measurement*, not an assertion: which pass helps how much is a
+;; property of the case, and the suite's job is the bitwise differential. Size is
+;; beside the time because the two passes are chosen to be size-neutral: stateless
+;; CSE only binds an expression larger than the declaration that replaces it, and
+;; identical-declaration dedup only replaces an initializer larger than a name.
+;;
+;; **A JVM ratio near 1.0 is the expected result, not a bug.** HotSpot's C2 does
+;; common-subexpression elimination, constant folding, and dead-code elimination
+;; on the emitted bytecode, so it re-derives what the IR passes removed: a
+;; redundant load of the same array at the same index, with no store between, is
+;; eliminated there too. The two paths reach the same machine code, and the
+;; optimized one reaches it with less code — which is what the byte sizes beside
+;; the times are for. Measure the interpreter for the other half: it has no
+;; optimizing tier, so nothing can undo the work, and the same passes show up as
+;; 10–17% on a case whose real work they remove. That contrast is the finding, so
+;; a harness that only ran the JVM would report the option as doing nothing.
+
+(defn- case-block-context
+  "A ready process context for one catalog case: the case's own controls, one
+  block of its own input samples, and an output buffer — all allocated once,
+  outside the timed loop."
+  [artifact case precision]
+  (let [frames (int block-frames)
+        audio (if (= :f64 precision) double-array float-array)
+        ir (or (:process-ir artifact) (:ir artifact))
+        input? (boolean (some #(= :input (:direction %)) (:buffers ir)))]
+    (cond-> {:output (audio frames)
+             :frames frames
+             :sample-rate sample-rate
+             :controls (vec (:controls case))}
+      input?
+      (assoc :input (let [values (catalog/input-samples precision case 0 frames)]
+                      (if (= :f64 precision)
+                        (double-array values)
+                        (float-array values)))))))
+
+(defn optimize-row
+  "Time one catalog case compiled with and without `:optimize true`.
+
+  Options: `:target` (default `:jvm`) and `:precision` (default `:f32`).
+  Returns the two kernels' milliseconds per 128 frame block, the ratio, the
+  artifact sizes a target publishes, and whether they produced the same block at
+  all. The interpreter is worth measuring too: it has no optimizing tier, so it
+  is the one host where removing work at the IR level *cannot* be re-done later.
+
+  Sizes are nil where a target publishes none (a JVM artifact carries `:bytes`, the
+  interpreter carries an IR).
+
+  Wasm is not measured here: its artifact is a WAT the page assembles, and its
+  numbers must come from the *browser* — a Node process runs a V8 dozens of
+  versions behind the Chromium the suite drives, and V8's Wasm inlining default
+  has differed between them (DECISIONS.md D116). To isolate a tier
+  mechanism, drive Chromium with `--js-flags=--liftoff-only` or
+  `--no-wasm-inlining` rather than falling back to Node."
+  ([id] (optimize-row id {}))
+  ([id {:keys [target precision] :or {target :jvm precision :f32}}]
+   (let [case (catalog/case-by-id id)
+         definition (conformance/case-definition case)
+         compile-case (fn [optimize]
+                        (dsp/compile definition {:target target :entry :process
+                                                 :precision precision
+                                                 :optimize optimize}))
+         plain (compile-case false)
+         optimized (compile-case true)
+         plain-context (case-block-context plain case precision)
+         optimized-context (case-block-context optimized case precision)
+         ;; Compared before the benchmark runs, and copied, because the timed
+         ;; calls overwrite these very buffers.
+         plain-block (audio-copy precision (run-block plain plain-context))
+         optimized-block (audio-copy precision (run-block optimized optimized-context))
+         [plain-stats optimized-stats]
+         (criterium/benchmark-round-robin*
+          [{:f (fn [] (dsp/process! plain plain-context)) :expr-string "plain"}
+           {:f (fn [] (dsp/process! optimized optimized-context)) :expr-string "optimized"}]
+          criterium-options)
+         plain-ms (ms (:mean plain-stats))
+         optimized-ms (ms (:mean optimized-stats))]
+     {:case id
+      :target target
+      :precision precision
+      :plain-ms plain-ms
+      :plain-sd (sd-ms (:sample-variance plain-stats))
+      :optimized-ms optimized-ms
+      :optimized-sd (sd-ms (:sample-variance optimized-stats))
+      :ratio (if (pos? plain-ms) (/ optimized-ms plain-ms) nil)
+      :plain-bytes (some-> (:bytes plain) alength)
+      :optimized-bytes (some-> (:bytes optimized) alength)
+      :same-block? (same-block? precision plain-block optimized-block)})))
+
+(def ^:private optimize-cases
+  "The cases worth timing: the one written to be optimized, and three whose real
+  work dominates a kernel call."
+  [:repeated-subexpression :gain :biquad-multimode :slew-limit])
+
+(defn optimize!
+  "`optimize-row` for each case id (default `optimize-cases`), in order."
+  ([] (optimize! optimize-cases))
+  ([ids] (mapv (fn [id] (optimize-row id {:target :jvm :precision :f32})) ids)))
+
+(defn optimize-report
+  "Render `optimize!`'s rows as a markdown table."
+  [rows]
+  (str "| case | plain ms/block | optimized ms/block | ratio | plain bytes | optimized bytes | same block |\n"
+       "|---|---|---|---|---|---|---|\n"
+       (str/join
+        "\n"
+        (map (fn [{:keys [case plain-ms plain-sd optimized-ms optimized-sd ratio
+                          plain-bytes optimized-bytes same-block?]}]
+               (format "| %s | %.4f ± %.4f | %.4f ± %.4f | %.3f | %d | %d | %s |"
+                       (name case) plain-ms plain-sd optimized-ms optimized-sd ratio
+                       plain-bytes optimized-bytes same-block?))
+             rows))))
 

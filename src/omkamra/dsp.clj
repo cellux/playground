@@ -10,6 +10,7 @@
   (:refer-clojure :exclude [compile defn defstruct fn reset!])
   (:require [omkamra.dsp.capture :as capture]
             [omkamra.dsp.compiler :as compiler]
+            [omkamra.dsp.debug :as debug]
             [omkamra.dsp.instance :as instance]
             [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.readers]
@@ -261,6 +262,7 @@
             (:arglists source) (assoc :arglists (list 'quote (:arglists source))))]
     `(def ~(with-meta name m) ~target)))
 
+(defalias dump debug/dump)
 (defalias process-instance? instance/process-instance?)
 (defalias create-instance instance/create-instance)
 (defalias destroy! instance/destroy!)

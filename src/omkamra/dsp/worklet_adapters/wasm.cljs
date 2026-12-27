@@ -8,6 +8,12 @@
 ;; `globalThis.__omkamraDspWasmProcessor`, supplies `static get
 ;; parameterDescriptors()`, and calls `registerProcessor`. The assembled module
 ;; bytes arrive in `processorOptions.wasmBytes`, so this module imports nothing.
+;;
+;; The audio path's contract (P15): `process()` allocates nothing per callback
+;; -- no `subarray`, no closure, no map -- and takes no lock and does no I/O,
+;; because it runs on the audio thread. The closed IR grammar gives the kernel
+;; the same guarantee, so the adapter's whole job on the hot path is to pass the
+;; callback's own arrays through and stay inside it.
 
 ;; Public because the class body is opaque to clj-kondo: it is called only from
 ;; the processor's constructor.

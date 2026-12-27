@@ -31,6 +31,7 @@
   indices are `AtomicLong`s and the slots an `AtomicReferenceArray`, so a
   published event is visible to the consumer without a lock; in JavaScript the
   runtime is single-threaded and the same code is trivially correct."
+  (:require [omkamra.dsp.error :as error])
   #?(:clj (:import (java.util.concurrent.atomic AtomicLong AtomicReferenceArray))))
 
 ;; ---------------------------------------------------------------------------
@@ -121,7 +122,7 @@
 
 (defn- fail
   [message data]
-  (throw (ex-info message (assoc data :dsp/error :invalid-event))))
+  (error/fail message :invalid-event data))
 
 (defn validate-event
   "Validate one event against the v1 vocabulary and return it.

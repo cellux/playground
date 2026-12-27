@@ -17,7 +17,16 @@
 
   The kernels themselves are `omkamra.dsp.kernels.js` and
   `omkamra.dsp.kernels.wasm`; the interpreter kernel is the portable oracle
-  (`omkamra.dsp.kernels.interpreter`) and is resolved synchronously."
+  (`omkamra.dsp.kernels.interpreter`) and is resolved synchronously.
+
+  **The audio path's contract.** The closed IR grammar has no allocation, lock,
+  reflection, or I/O instruction, and no target can emit one, so the four
+  structural `:realtime` flags are constant. A browser host can only add what its
+  own wrapper does, and the wrapper does nothing on the callback: the kernels
+  write into the instance's own typed arrays, and the worklet adapter renders
+  sub-blocks into per-channel scratch buffers (D103) rather than slicing. A
+  callback runs on the audio thread, so allocation, locks, and I/O are forbidden
+  there, not merely avoided."
   (:require [goog.object :as gobj]
             [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.instrument.program :as instrument-program]
