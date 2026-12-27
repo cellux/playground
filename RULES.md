@@ -55,10 +55,16 @@ Detection is based on file content, not modification time. A named reload skips
 detection for the named roots. A helper compiled before a reload still calls the
 old Var, so re-evaluate REPL helpers afterward.
 
-A bulk rewrite, checkout, or corrupted baseline can produce `:status :refused`.
-Restart the development JVM for a fresh baseline. There is deliberately no
-option to reload everything: once the baseline no longer describes the tree, a
-wholesale unload/reload would be a guess and could stop half-complete.
+A bulk rewrite, checkout, or corrupted baseline can produce `:status :refused`,
+because detection cannot tell a replaced baseline from an edit that changed most
+of the tree at once. Restart the development JVM for a fresh baseline. There is
+deliberately no option to reload everything: once the baseline no longer
+describes the tree, a wholesale unload/reload would be a guess and could stop
+half-complete.
+
+The refusal keys on how much of the tree **changed** at once, never on how many
+namespaces depend on what changed, so a one-file edit to a widely used namespace
+still reloads its dependents normally.
 
 ## R4 — Lint and format the paths you changed
 

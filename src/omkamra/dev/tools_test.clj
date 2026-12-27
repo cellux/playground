@@ -555,11 +555,13 @@
     (is (wholesale-reload? big big)
         "and so is rebuilding a large one")
     (is (wholesale-reload? big (set (take half big)))
-        "half of a large scope is enough")
+        "half of a large session changed at once is a whole-tree reload")
     (is (not (wholesale-reload? big (set (take (dec half) big))))
         "just under half is an edit")
     (is (wholesale-reload? big (conj big 'fixture.gone))
-        "a closure larger than the scope counts too, as mass deletion produces")
+        "more changed than the session has counts too, as mass deletion produces")
+    (is (not (wholesale-reload? big #{'fixture.foundation}))
+        "one widely used namespace is an edit, however many depend on it")
     (is (not (wholesale-reload? big #{}))
         "a reload with nothing to do is not wholesale")))
 
@@ -607,4 +609,42 @@
           "and it refreshes what it was told to")
       (finally
         (apply forget! namespaces)
+        (delete-tree! directory)))))
+
+(deftest a-widely-used-namespace-still-cascades-in-a-large-session
+  ;; The guard must key on how much of the tree *changed*, not on how many
+  ;; namespaces depend on what changed. A foundation everything requires has the
+  ;; whole session as its closure, and refusing that would make an ordinary
+  ;; one-file edit un-reloadable -- the opposite of what the guard is for.
+  (let [directory (temp-directory)
+        dependents (range 1 wholesale-reload-floor)
+        files (mapv #(io/file directory (str "fixture_fan_" % ".clj")) dependents)
+        namespaces (mapv #(symbol (str "fixture.fan-" %)) dependents)
+        foundation (io/file directory "fixture_fan_0.clj")
+        write-all! (fn []
+                     (write-file! foundation "(ns fixture.fan-0)\n(def value 0)\n")
+                     (doseq [[file index] (map vector files dependents)]
+                       (write-file! file
+                                    (str "(ns fixture.fan-" index
+                                         " (:require [fixture.fan-0 :as f0]))\n"
+                                         "(def value f0/value)\n"))))]
+    (try
+      (write-all!)
+      (load-fixture! 'fixture.fan-0 foundation)
+      (doseq [[namespace file] (map vector namespaces files)]
+        (load-fixture! namespace file))
+      (is (= :unchanged (:status (tools/reload {:dirs [directory]}))))
+      ;; Change only the foundation. Its closure is the whole session; the change
+      ;; is one file.
+      (write-file! foundation "(ns fixture.fan-0)\n(def value 100)\n")
+      (let [result (tools/reload)]
+        (is (= :reloaded (:status result))
+            "a one-file edit reloads, whatever its closure")
+        (is (= ['fixture.fan-0] (:changed result)))
+        (is (= wholesale-reload-floor (count (:reloaded result)))
+            "the cascade really is the whole session, and it happens")
+        (is (= 100 (fixture-var 'fixture.fan-1 'value))
+            "and the dependent recomputed against the new value"))
+      (finally
+        (apply forget! 'fixture.fan-0 namespaces)
         (delete-tree! directory)))))

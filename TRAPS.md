@@ -113,6 +113,12 @@ readers. Use a portable source location such as namespace, line, and column.
 
 ## T9 — `tools/reload` refuses a whole-session reload after a large change
 
+**Superseded by T16.** The symptom and remedy below still hold, but the cause was
+wrong: the trap blamed "a run of new namespaces and moved files", while the
+refusals agents actually hit were a *single* changed file whose dependent closure
+was large. The guard now keys on changed namespaces (T16), so that case no longer
+refuses. Kept as written for the history; read T16 for what fires today.
+
 **Symptom:** `(tools/reload)` reports `:status :refused` and "a replaced baseline
 rather than an edit", reloading nothing.
 
@@ -217,3 +223,23 @@ top-level `defn` compiles correctly.
 **Remedy:** keep `defclass` constructors and methods thin: move the logic into a
 top-level `defn` (where the mangler is correct) and call it, rather than calling
 or `str`-interpolating a `defclass`-body `let` local directly.
+
+## T16 — `tools/reload` refuses when most of the tree changed at once
+
+**Symptom:** `(tools/reload)` reports `:status :refused`, a note reading "N of M
+loaded namespaces changed at once, a replaced baseline rather than an edit", and
+reloads nothing. `:changed` names the roots it saw; `:would-reload` the closure it
+did not rebuild.
+
+**Cause:** a content baseline cannot tell a replaced tree from an edit that
+changed most of the tree at once, so a detection-driven reload refuses when at
+least half of the loaded session changed **and** that is at least
+`wholesale-reload-floor` (50) namespaces. A `cljfmt fix` over many files, a branch
+switch, or a run of moved namespaces reaches it. What it measures is the share of
+*changed namespaces*, never the dependent closure: a one-file edit to a
+foundational namespace has the whole session as its closure and still reloads, so
+a large `:would-reload` beside a short `:changed` is not a refusal (that was T9).
+
+**Remedy:** reload the affected namespaces by name (`(tools/reload 'the.ns)`) in
+dependency order, or restart the JVM for a fresh baseline. Do not reach for
+`require :reload-all`; `RULES.md` `R3` has the full procedure.

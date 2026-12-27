@@ -19,7 +19,7 @@
     tool's business, because it has run here.
   * `reload` reports every failure, not just the first, in a compact,
     serializable map. A call with nothing to do says so explicitly.
-  * A detection-driven reload that would rebuild the **whole** live image
+  * A detection-driven reload that finds **most of the tree** changed at once
     refuses and says so, rather than act on a baseline that no longer describes
     the tree. There is deliberately no option that reloads everything: restart
     the dev server for a fresh baseline, or name the namespaces you want.
@@ -58,10 +58,11 @@
 
   Detection can lose the tree — a baseline that no longer describes it, after a
   check-out or a corruption, makes *every* file look changed — so a
-  detection-driven reload that would rebuild the **whole** live image refuses
-  instead: `:status` is `:refused`, `:would-reload` says what it would have
-  done, and `:note` names the way through. A change to a widely used namespace
-  still cascades normally."
+  detection-driven reload that finds **most of the tree** changed at once refuses
+  instead: `:status` is `:refused`, `:would-reload` says what it would have done,
+  and `:note` names the way through. The share is of *changed namespaces*, never
+  of the dependent closure, so a change to a widely used namespace still cascades
+  normally."
   ([] (reloader/reload))
   ([target-or-options] (reloader/reload target-or-options)))
 

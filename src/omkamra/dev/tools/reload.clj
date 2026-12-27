@@ -605,26 +605,33 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- wholesale-reload?
-  "True when a detection-driven reload would rebuild the entire session.
+  "True when a detection-driven reload finds most of the session changed at once.
 
   Detection is content-based, so a baseline that no longer describes the tree — a
   check-out, or anything that corrupted it — makes *every* file look changed, and
   acting on that verdict unloads and rebuilds every namespace in scope that the
   session has run. That is never an incremental edit: it is a reload nobody asked
-  for, of everything the session is made of, through an unload-then-load sequence
-  that a single failure leaves half-done. The remedy is a fresh process rather
+  for, of everything the session is made of. The remedy is a fresh process rather
   than a wider reload, which is why there is no option to ask for one: a baseline
   that no longer describes the tree cannot be trusted to describe the reload
   either.
 
+  The signal is the share of the session the **changed namespaces** cover, never
+  the size of the dependent closure. Those are two different things, and the
+  closure is the wrong one: a single widely-used namespace — a foundation
+  everything requires — legitimately pulls in half the image as dependents, and
+  refusing that would make an ordinary one-file edit un-reloadable, which is the
+  opposite of what this facility is for. A baseline that was replaced shows up as
+  a large share of *roots*, so the same threshold catches it without punishing a
+  deep cascade.
+
   The threshold is a share of the session rather than all of it, so a check-out
   that rewrites most of the tree is caught too, and it is floored because
-  refreshing all of a small session is ordinary — a widely used namespace in a
-  small project really does reach every dependent."
-  [session closure]
+  refreshing all of a small session is ordinary."
+  [session changed]
   (let [total (count session)]
     (and (>= total wholesale-reload-floor)
-         (>= (count closure) (max wholesale-reload-floor
+         (>= (count changed) (max wholesale-reload-floor
                                   (* wholesale-reload-share total))))))
 
 (defn- configure!
@@ -694,10 +701,10 @@
                                                (remove result))
                                          result)]
                           (if (= next result) result (recur next)))))
-        ;; A detection-driven reload that would rebuild the whole session is a
-        ;; baseline that no longer describes the tree, not an edit. An explicit
-        ;; target means the caller has already said what they want.
-        wholesale? (and (nil? explicit) (wholesale-reload? session closure))
+        ;; A detection-driven reload that finds most of the session changed at
+        ;; once is a baseline that no longer describes the tree, not an edit. An
+        ;; explicit target means the caller has already said what they want.
+        wholesale? (and (nil? explicit) (wholesale-reload? session root-set))
         order (if wholesale? [] (topological-sort closure dependencies-of))
         outcome (reduce
                  (fn [result namespace]
@@ -777,10 +784,11 @@
                   (conj (str (count not-loaded) " namespace(s) never loaded in this "
                              "session: `require` them"))
                   wholesale?
-                  (conj (str "the whole session changed (" (count closure) " of "
-                             (count session) "), a replaced baseline rather than an "
-                             "edit. Nothing was reloaded. Restart the dev server for a "
-                             "fresh baseline, or (reload 'some.ns) to mean one"))
+                  (conj (str (count root-set) " of " (count session)
+                             " loaded namespaces changed at once, a replaced "
+                             "baseline rather than an edit. Nothing was reloaded. "
+                             "Restart the dev server for a fresh baseline, or "
+                             "(reload 'some.ns) to mean one"))
                   (and (= :unchanged status) (empty? not-loaded))
                   (conj "nothing changed; name a namespace to reload it")
                   (seq stale)
@@ -848,13 +856,15 @@
 
   Detection can lose the tree: a baseline that no longer describes it, after a
   check-out or a corruption, makes *every* file look changed. A reload driven by
-  detection then refuses rather than rebuild the whole live image, reporting
+  detection then refuses rather than rebuild most of the live image, reporting
   `:status :refused`, what it saw in `:changed`, `:would-reload`, and a note
-  saying what to do about it. There is deliberately **no option that reloads
-  everything**: detection is what decides, and a session whose baseline no longer
-  describes the tree needs a fresh process — restart the dev server — which is
-  the one remedy that cannot half-succeed. Naming namespaces still works, and a
-  change to a widely used namespace still cascades normally.
+  saying what to do about it. What the guard measures is the share of the session
+  the **changed namespaces** cover, never the size of the dependent closure, so a
+  change to a widely used namespace still cascades normally. There is deliberately
+  **no option that reloads everything**: detection is what decides, and a session
+  whose baseline no longer describes the tree needs a fresh process — restart the
+  dev server — which is the one remedy that cannot half-succeed. Naming
+  namespaces still works.
 
   Every failure is reported, not just the first."
   ([] (with-lock (run-reload! nil)))
