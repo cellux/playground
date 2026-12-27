@@ -18,7 +18,8 @@
   `squint` (through the JS emitter) — the rule D77 states as 'the runtime half
   never requires the compiler'."
   (:refer-clojure :exclude [compile])
-  (:require [omkamra.dsp.descriptor :as descriptor]
+  (:require [omkamra.dsp.capabilities :as capabilities]
+            [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.ir :as ir]
             [omkamra.dsp.linker :as linker]
             [omkamra.dsp.targets.capability :as capability]
@@ -273,7 +274,8 @@
                                        :entry entry
                                        :precision precision
                                        :checks (:checks options)
-                                       :wasm-math (:wasm-math options)})]
+                                       :wasm-math (:wasm-math options)
+                                       :float->int (:float->int options)})]
     (when (seq problems)
       (throw (ex-info (capability/describe problems target)
                       {:dsp/error :unsupported-capability
@@ -318,7 +320,16 @@
                          (contains? (:options definition) :checks))
                    (:checks options)
                    (capability/checks-default target))
-          options (assoc options :checks checks)
+          ;; `:wasm-math` is meaningful only where a target declares it. A
+          ;; schema-default `:polynomial` left in the effective options would
+          ;; look like an explicit request on every target, so the capability
+          ;; check could never refuse it. Drop the default where the target
+          ;; serves none; keep an explicit request so it *is* refused.
+          wasm-math-declared? (or (contains? compile-options :wasm-math)
+                                  (contains? (:options definition) :wasm-math))
+          options (cond-> (assoc options :checks checks)
+                    (and (not wasm-math-declared?) (not= :wasm target))
+                    (dissoc :wasm-math))
           ;; An explicit `:channels` (compile option, definition option, or
           ;; `:process`) wins; otherwise nil lets the lowerer *count* the width
           ;; from the body's buffer accesses (D40). `normalize-options` always
@@ -383,7 +394,6 @@
 
 (defmethod compile-target :default
   [target {:keys [entry lowered abi options]}]
-  (check-function-entry! entry lowered)
   (let [base (artifact-base target entry lowered abi options)]
     (case target
       :interpreter (interpreter/compile-artifact base)
@@ -391,7 +401,7 @@
       :wasm (wasm-backend/compile-artifact base)
       (throw (ex-info "unsupported DSP compilation target"
                       {:target target
-                       :supported #{:interpreter :jvm :js :wasm}})))))
+                       :supported capabilities/target-set})))))
 
 (defn compile
   "Compile a DSP descriptor or linked unit for a target.
@@ -422,10 +432,15 @@
                      (throw (ex-info "unsupported DSP compilation entry"
                                      {:entry entry
                                       :supported #{:function :process}})))
-           lowered (ir/prepare-for-target target entry lowered)
+           lowered (ir/prepare-for-target (capability/calls? target) entry lowered)
            abi (if (= :function entry)
                  (function-abi lowered)
                  (process-abi lowered))]
+       ;; Run the entry check before dispatch so it covers *every* target,
+       ;; including the JVM backend registered from `dsp.clj` (CURRENT_STATUS
+       ;; bug 8). A code-generating target otherwise fails deep inside bytecode
+       ;; emission instead of here.
+       (check-function-entry! entry lowered)
        (compile-target target {:entry entry
                                :lowered lowered
                                :abi abi

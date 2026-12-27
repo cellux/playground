@@ -550,6 +550,11 @@
     (int-case :mod-neg '(mod a b) -7 3)
     (int-case :mod-flip '(mod a b) 7 -3)
     (int-case :mod-zero '(mod a b) 5 0)
+    ;; WebAssembly has no integer min/max instruction, so each is a `select`
+    ;; comparing the same operands; these make that shape reachable on every
+    ;; target, where the interpreter is the reference (Bug 14).
+    (int-case :min-int '(min a b) 5 3)
+    (int-case :max-int '(max a b) 5 3)
     ;; P7: a multi-output module projected by one field, so a record return is
     ;; exercised through the ordinary inlining path on every target.
     {:id :stereo-spread

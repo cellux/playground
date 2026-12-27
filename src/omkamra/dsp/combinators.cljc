@@ -12,7 +12,8 @@
   `:dsp/dependencies`, so the result links even when the callee is an anonymous
   `dsp/fn` (D37). The hand-written equivalent is always the structural oracle."
   (:require [omkamra.dsp.graph :as graph]
-            [omkamra.dsp.literals :as literals]))
+            [omkamra.dsp.literals :as literals]
+            [omkamra.dsp.names :as names]))
 
 ;; ---------------------------------------------------------------------------
 ;; Control names and modes
@@ -107,7 +108,7 @@
                         :gate gate
                         :params (graph/parameter-symbols voice)})))
      (let [params (graph/parameter-symbols voice)
-           live (gensym "live")
+           live (names/fresh "live")
            open (list 'or live (list '> gate (literals/float-literal 0.0)))
            body (list 'if open (graph/definition-call voice params)
                       (literals/float-literal 0.0))]
@@ -327,7 +328,7 @@
   therefore a second state instance (D19). The signal is unchanged; the state and
   the code are not duplicated."
   [voice build]
-  (let [shared (gensym "shared")]
+  (let [shared (names/fresh "shared")]
     (graph/derived-definition
      voice
      (list 'let [shared (graph/definition-call voice (graph/parameter-symbols voice))]

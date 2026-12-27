@@ -5596,42 +5596,61 @@ like a regression.
 
 ---
 
+## 2026-12-27T07:49:00+01:00 — MVP milestone closed; continued in `20261227-completion`
+
+The `20261023-mvp` milestone is closed at baseline commit `b0e79fc` (last code
+commit `1f99826`, *P13e dropped*; `b0e79fc` reorganized docs). Completed under
+this set: **P0–P13d** (P13e dropped per D93), **M** (M1–M5), **F** (F0–F5), and
+**H2–H5** (D67, D68, D70, D71), plus settling passes D94–D96.
+
+A full read-only audit of `src/omkamra/dsp` was performed on 2026-12-27 to assess
+remaining work, bugs, real-time safety hazards, domain separation across
+shared/JVM/JS/Wasm/browser layers, and code duplication. All remaining roadmap
+items (**P14**, **H1**, **P15**, **P16**) together with the audit's bug fixes
+and architectural cleanup have been handed off to a new documentation set at
+[`../20261227-completion/`](../20261227-completion/):
+
+- [`../20261227-completion/PLAN.md`](../20261227-completion/PLAN.md) — reviewed
+  completion plan
+- [`../20261227-completion/CURRENT_STATUS.md`](../20261227-completion/CURRENT_STATUS.md)
+  — full audit findings and baseline status snapshot
+- [`../20261227-completion/CURRENT_ARCHITECTURE.md`](../20261227-completion/CURRENT_ARCHITECTURE.md)
+  — human-readable overview of features, layout, and workflows
+- [`../20261227-completion/PHASES.md`](../20261227-completion/PHASES.md),
+  [`DECISIONS.md`](../20261227-completion/DECISIONS.md), and
+  [`DIARY.md`](../20261227-completion/DIARY.md) — tracking scaffolds for the
+  implementing agent
+
+This directory is now archived as the record of the MVP (`D1`–`D96`, diary
+through P13d/D96). No further entries should be added here.
+
+**Verified.** Docs only; no code changed since `1f99826`. Last recorded suite:
+JVM **284 tests / 2 620 assertions / 0 failures**, browser **54/54**, parity
+**211 cases, no gaps**.
+
+---
+
 ## Handoff — current state
 
-The one entry rewritten in place, and always the last. It holds where we are, what
-is next, and what shapes the next decision. Everything durable belongs to the file
-that owns it — `README.md` says which — so this points rather than restates, and a
-bullet that is still true two slices later is in the wrong file.
+The one entry rewritten in place, and always the last.
 
 ### Where we are
 
-**P13 is done** — P13a–P13d implemented and verified, P13e dropped (D93) — and
-three settling passes followed: a target's artifact shape now lives in the target's
-own namespace (D94), the world-independent synth bundle left the JVM assembler
-(D95), and the names now follow the axes — world, target, kernel (D96).
-`dsp/compile` takes a definition or a source string in both worlds; the bus lives
-behind one kernel interface on all four targets; `instrument.program` is `.cljc`; the reference synth
-is a single `.cljc` the page compiles its own capture of; a state region's zeros
-travel as a size (canonical IR 1.77 MB → 40 KB, JS module 3.65 MB → 11 KB);
-`omkamra.dsp` is a facade again — the instance lifecycle lives in
-`omkamra.dsp.instance` and is re-exported. And the round trip works: the browser
-front end recovers a literal's spelling from the source text — a form's own, and
-the children's for a bare number (D92) — so the reference synth's own `.cljc`
-source compiles the same in the page as on the JVM.
-
-Suite: JVM **284 tests / 2 620 assertions / 0 failures**, browser **54/54**,
-parity **211 cases, no gaps**.
+**`20261023-mvp` is closed (2026-12-27).** All MVP history, design decisions
+(`D1`–`D96`), and diary entries through P13d and D96 remain preserved in this
+directory.
 
 ### What's next
 
-1. **P14** (artifact-driven worklet installation), then **H1**, **P15**,
-   **P16** per `PHASES.md`. P13 is complete; P13e is dropped (D93). The browser
-world's assembler — the kernel it builds from a bundle — is still missing (D95);
-P14 is where it belongs.
+Continue all remaining work in
+[`../20261227-completion/`](../20261227-completion/), starting from
+[`../20261227-completion/PLAN.md`](../20261227-completion/PLAN.md) and
+[`../20261227-completion/CURRENT_STATUS.md`](../20261227-completion/CURRENT_STATUS.md).
+The implementing agent should flesh out
+[`../20261227-completion/PHASES.md`](../20261227-completion/PHASES.md) from
+`PLAN.md` and proceed from there.
 
 ### What shapes the next decision
 
-P14's choice is named in `PLAN.md` §Open questions: the artifact's byte transport
-(a data URL, a `Uint8Array` message, or a blob URL) and whether `:wat` ships in
-every artifact — both decided when the artifact becomes what a worklet is
-installed from. Everything else undecided is in `PLAN.md` §Open questions.
+All open questions from this MVP plan have been resolved or carried forward
+into [`../20261227-completion/PLAN.md`](../20261227-completion/PLAN.md).

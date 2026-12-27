@@ -48,7 +48,8 @@
             [omkamra.dsp.library.noise]
             [omkamra.dsp.library.oscillator]
             [omkamra.dsp.library.pitch]
-            [omkamra.dsp.reference :as reference])
+            [omkamra.dsp.reference :as reference]
+            #?(:cljs [omkamra.dsp.hosts.browser :as browser]))
   #?(:clj (:require [omkamra.dsp :as dsp])
      :cljs (:require-macros [omkamra.dsp :as dsp])))
 
@@ -305,7 +306,9 @@
        same voice with no post-mix chain — and compare. `compile-options` selects the
        target, precision, and containment policy."
        ([value]
-        (build-instrument value {}))
+        ;; The reference host is the JVM's own example, so its no-argument form
+        ;; names the JVM. A caller that wants another target passes it.
+        (build-instrument value {:target :jvm}))
        ([value compile-options]
         (let [program (inst-program/compile-instrument value compile-options)
               live (inst-program/instrument-pool
@@ -320,9 +323,46 @@
      (defn reference-synth
        "Build the reference instrument (see `reference-instrument`)."
        ([]
-        (build-instrument reference-instrument {}))
+        (build-instrument reference-instrument {:target :jvm}))
        ([compile-options]
         (build-instrument reference-instrument compile-options)))))
+
+#?(:cljs
+   (do
+     (defn build-instrument!
+       "Build a live reference instrument in the browser, as a `Promise`.
+
+       Where the JVM's `build-instrument` returns the host, this returns a
+       `Promise` of it: a browser imports a JavaScript module and assembles
+       Wasm bytes asynchronously (`omkamra.dsp.hosts.browser`). The lowering and
+       the live host are the same portable `omkamra.dsp.instrument.program`
+       pipeline the JVM runs, so a browser plays the same instrument.
+
+       `compile-options` names an explicit `:target` (`:js` or `:wasm`). This
+       namespace's own `definitions` are merged in, because ClojureScript has no
+       runtime namespace resolution (T7) and the voice must be handed the
+       definitions it reaches."
+       ([value] (build-instrument! value {:target :js}))
+       ([value compile-options]
+        (let [compile-options (update compile-options :definitions
+                                      (clojure.core/fn [supplied]
+                                        (merge definitions supplied)))]
+          (-> (browser/compile-instrument! value compile-options)
+              (.then
+               (clojure.core/fn [program]
+                 (let [live (browser/instrument-pool! program)
+                       live-pool (inst-program/pool-of live)
+                       plan (vec (:control-plan (get-in program [:bundle :runtime])))
+                       matrix (or (:routes value) reference/modulation-matrix)]
+                   (merge live (reference/new-host live-pool plan matrix)))))))))
+
+     (defn reference-synth!
+       "Build the reference instrument (see `reference-instrument`) in the
+       browser, as a `Promise`."
+       ([]
+        (build-instrument! reference-instrument {:target :js}))
+       ([compile-options]
+        (build-instrument! reference-instrument compile-options)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Playing it

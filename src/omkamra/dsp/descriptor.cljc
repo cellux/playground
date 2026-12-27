@@ -5,6 +5,7 @@
   the two source-level descriptor forms into one stable descriptor shape and
   reports source-aware errors before IR lowering begins."
   (:require [clojure.string :as str]
+            [omkamra.dsp.capabilities :as capabilities]
             [omkamra.dsp.literals :as literals]
             [malli.core :as m]
             [malli.error :as me]
@@ -31,7 +32,12 @@
    :optimize false
    :loop-bound nil
    :frame-capacity default-frame-capacity
-   :wasm-math :polynomial})
+   :wasm-math :polynomial
+   ;; How a float is narrowed to an int. `:saturating` is bitwise identical on
+   ;; every execution path, including NaN and the infinities; `:native` emits
+   ;; each target's fastest instruction and leaves non-finite/out-of-range
+   ;; results host-defined (\u00a72).
+   :float->int :saturating})
 
 (def ^:private source-keys #{:namespace :file :line :column})
 
@@ -195,7 +201,7 @@
 
 (def ^:private CompilerOptions
   [:map {:closed true}
-   [:target {:optional true} [:enum :interpreter :jvm :js :wasm]]
+   [:target {:optional true} (into [:enum] capabilities/target-ids)]
    [:entry {:optional true} [:enum :function :process]]
    [:precision {:optional true} [:enum :f32 :f64]]
    [:channels {:optional true} int?]
@@ -210,7 +216,11 @@
    ;; Selects the Wasm transcendental emulation. `:table` uses the f32 sine
    ;; lookup table when one exists; f64 always uses `:polynomial`, because a
    ;; table region is addressed by a byte stride and has no f64 form.
-   [:wasm-math {:optional true} [:enum :polynomial :table]]])
+   [:wasm-math {:optional true} [:enum :polynomial :table]]
+   ;; Deliberately `keyword?`, not `[:enum :saturating :native]`: the schema
+   ;; accepts any keyword and `validate-options` reports an unknown mode as
+   ;; `:unsupported-option` rather than as an invalid shape (\u00a72).
+   [:float->int {:optional true} keyword?]])
 
 (def ^:private SourceMetadata
   [:map {:closed true}
@@ -906,6 +916,16 @@
              (not (pos? (:loop-bound options))))
     (fail "DSP compiler loop-bound must be a positive integer"
           source (conj path :loop-bound) {:loop-bound (:loop-bound options)}))
+  ;; The schema admits any keyword so an unknown mode can be named as an
+  ;; unsupported *option* rather than an invalid shape (\u00a72).
+  (when (and (contains? options :float->int)
+             (not (contains? #{:saturating :native} (:float->int options))))
+    (fail "DSP compiler :float->int must be :saturating or :native"
+          source (conj path :float->int)
+          {:dsp/error :unsupported-option
+           :option :float->int
+           :value (:float->int options)
+           :supported #{:saturating :native}}))
   options)
 
 (defn normalize-options

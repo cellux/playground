@@ -289,7 +289,7 @@
       (is (re-find #"\$lanes" (:wat wasm)))
       (is (= 4096 (get-in wasm [:memory :regions :lanes :bytes]))
           "one lane is one channel stride")
-      (is (= 8192 (get-in wasm [:memory :lanes-offset]))
+      (is (= 8192 (get-in wasm [:memory :regions :lanes :offset]))
           "the lane region follows the input and output ports")))
   (testing "the raw JVM ABI takes the lane region and validates it"
     (let [artifact (dsp/compile #'lane-gain {:target :jvm :entry :process})

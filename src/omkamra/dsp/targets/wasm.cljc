@@ -1,7 +1,7 @@
 (ns omkamra.dsp.targets.wasm
   "Emit WebAssembly text from explicit process IR."
-  (:require [clojure.string :as str]
-            [omkamra.dsp.numbers :as numbers]))
+  (:require [omkamra.dsp.numbers :as numbers]
+            [omkamra.dsp.targets.common :as common]))
 
 (def ^:private page-size 65536)
 ;; One sine period sampled at `table-entry-count` intervals, stored as f32 and
@@ -12,6 +12,10 @@
 (def ^:dynamic *precision* nil)
 (def ^:dynamic *state-layout* nil)
 (def ^:dynamic *wasm-math* :polynomial)
+(def ^:dynamic *float->int*
+  "The narrowing policy: `:saturating` (default) emits the non-trapping
+  `i32.trunc_sat_*`; `:native` emits the trapping `i32.trunc_*` (\u00a72)."
+  :saturating)
 (def ^:dynamic *table-offset* 0)
 (def ^:dynamic *frame-capacity*
   "The declared longest block of the module being emitted, in frames (P12).
@@ -61,11 +65,37 @@
 
 (defn- identifier
   [name]
-  (let [name (str/replace (clojure.core/name name) #"[^A-Za-z0-9_$]" "_")]
-    (if (re-matches #"^[0-9].*" name) (str "_" name) name)))
+  (common/mangle name "A-Za-z0-9_$"))
 
 (defn- local-name [name] (wat-symbol (str "$" (identifier name))))
 (defn- loop-counter-name [index] (wat-symbol (str "$source-loop-count-" index)))
+
+(def ^:dynamic *temps*
+  "Scratch locals the function currently being emitted has asked for.
+
+  Bound to an atom for the duration of one function body and read once, after the
+  body is emitted, to declare the locals it accumulated (Bug 14). A DSP name is
+  mangled to `[A-Za-z0-9_$]`, so a `$dsp-temp-n` symbol cannot collide with one."
+  nil)
+
+(defn- next-temp-local
+  "Declare one scratch `local` of `type` in the function being emitted.
+
+  A duplicated operand is evaluated once into it and read back by name, so a
+  builtin whose expansion uses an operand twice cannot double the emitted code
+  each time it is nested."
+  [type]
+  (when-not *temps*
+    (throw (ex-info "Wasm scratch local requested outside a function body" {})))
+  (let [index (count @*temps*)
+        name (wat-symbol (str "$dsp-temp-" index))]
+    (swap! *temps* conj [name type])
+    name))
+
+(defn- temp-local-forms
+  "The `(local $dsp-temp-N <type>)` declarations for the current function."
+  []
+  (mapv (fn [[name type]] (wat-form "local" name (wat-symbol type))) @*temps*))
 
 (defn- wat-number
   "A constant as a WAT literal at the kernel's width.
@@ -363,9 +393,7 @@
 (defn- mangle-id
   "A WAT-legal fragment for a definition ID, for a function name."
   [id]
-  (-> (str id)
-      (str/replace #"[^A-Za-z0-9_]" "_")
-      (str/replace #"^[0-9]" "_$0")))
+  (common/mangle id "A-Za-z0-9_"))
 
 (defn- callee-name
   "The WAT name of the function emitted for a definition (D47).
@@ -525,36 +553,54 @@
     :convert (case (:operator expression)
                :int->float (wat-form (str (float-type) ".convert_i32_s")
                                      (emit-expression (:value expression)))
-               :float->int (wat-form (str "i32.trunc_" (float-type) "_s")
-                                     (emit-expression (:value expression))))))
+               :float->int (if (= :native *float->int*)
+                             (wat-form (str "i32.trunc_" (float-type) "_s")
+                                       (emit-expression (:value expression)))
+                             ;; Saturating, and never trapping. WABT 1.0.39 and every
+                             ;; modern browser support these instructions (§2).
+                             (wat-form (str "i32.trunc_sat_" (float-type) "_s")
+                                       (emit-expression (:value expression)))))))
 
 (defn- emit-guarded-int-div
   "Emit signed integer division with the D12 guards.
 
   Wasm `i32.div_s` traps both on a zero divisor and on `INT_MIN / -1`, so both
-  are lowered to defined values.  Operands are emitted twice; DSP expressions
-  are pure, so that only repeats reads and inlined pure computation."
+  are lowered to defined values.  Each operand is evaluated once into a scratch
+  local (`local.tee`) and the guard reads it back by name, so nesting cannot
+  double the emitted code (Bug 14)."
   [left right]
-  (wat-form "if" (wat-form "result" (wat-symbol "i32"))
-            (wat-form "i32.eqz" right)
-            (wat-form "then" (wat-form "i32.const" 0))
-            (wat-form "else"
-                      (wat-form "if" (wat-form "result" (wat-symbol "i32"))
-                                (wat-form "i32.and"
-                                          (wat-form "i32.eq" left
-                                                    (wat-form "i32.const" -2147483648))
-                                          (wat-form "i32.eq" right
-                                                    (wat-form "i32.const" -1)))
-                                (wat-form "then" (wat-form "i32.const" -2147483648))
-                                (wat-form "else" (wat-form "i32.div_s" left right))))))
+  (let [left-local (next-temp-local "i32")
+        right-local (next-temp-local "i32")]
+    (wat-form "if" (wat-form "result" (wat-symbol "i32"))
+              (wat-form "i32.eqz" (wat-form "local.tee" right-local right))
+              (wat-form "then" (wat-form "i32.const" 0))
+              (wat-form "else"
+                        (wat-form "if" (wat-form "result" (wat-symbol "i32"))
+                                  (wat-form "i32.and"
+                                            (wat-form "i32.eq"
+                                                      (wat-form "local.tee" left-local left)
+                                                      (wat-form "i32.const" -2147483648))
+                                            (wat-form "i32.eq"
+                                                      (wat-form "local.get" right-local)
+                                                      (wat-form "i32.const" -1)))
+                                  (wat-form "then" (wat-form "i32.const" -2147483648))
+                                  (wat-form "else"
+                                            (wat-form "i32.div_s"
+                                                      (wat-form "local.get" left-local)
+                                                      (wat-form "local.get" right-local))))))))
 
 (defn- emit-guarded-int-rem
-  "Emit signed integer remainder with the D12 zero-divisor guard."
+  "Emit signed integer remainder with the D12 zero-divisor guard.
+
+  The divisor is read by both the guard and the remainder, so it is evaluated
+  once into a scratch local (Bug 14)."
   [left right]
-  (wat-form "if" (wat-form "result" (wat-symbol "i32"))
-            (wat-form "i32.eqz" right)
-            (wat-form "then" (wat-form "i32.const" 0))
-            (wat-form "else" (wat-form "i32.rem_s" left right))))
+  (let [right-local (next-temp-local "i32")]
+    (wat-form "if" (wat-form "result" (wat-symbol "i32"))
+              (wat-form "i32.eqz" (wat-form "local.tee" right-local right))
+              (wat-form "then" (wat-form "i32.const" 0))
+              (wat-form "else"
+                        (wat-form "i32.rem_s" left (wat-form "local.get" right-local))))))
 
 (defmulti emit-builtin
   "Wasm emission for a primitive builtin, dispatched on `[operator type]`."
@@ -581,20 +627,34 @@
 (defmethod emit-builtin [:max :float] [e] (wat-binary (str (float-type) ".max") e))
 
 ;; WebAssembly has no integer min/max instruction, so each is a `select` whose
-;; condition compares the same operands. DSP expressions are pure, so the
-;; duplicate emission is safe; a nested pair grows the tree, which is why the
-;; float path above stays a single instruction.
+;; condition compares the same operands. Each operand is evaluated once into a
+;; scratch local and the comparison reads it back, so a nested pair does not grow
+;; the emitted tree (Bug 14); the float path above is one instruction already.
 (defmethod emit-builtin [:min :int]
   [expression]
-  (let [left (emit-expression (first (:args expression)))
-        right (emit-expression (second (:args expression)))]
-    (wat-form "select" left right (wat-form "i32.lt_s" left right))))
+  (let [left-local (next-temp-local "i32")
+        right-local (next-temp-local "i32")]
+    (wat-form "select"
+              (wat-form "local.tee" left-local
+                        (emit-expression (first (:args expression))))
+              (wat-form "local.tee" right-local
+                        (emit-expression (second (:args expression))))
+              (wat-form "i32.lt_s"
+                        (wat-form "local.get" left-local)
+                        (wat-form "local.get" right-local)))))
 
 (defmethod emit-builtin [:max :int]
   [expression]
-  (let [left (emit-expression (first (:args expression)))
-        right (emit-expression (second (:args expression)))]
-    (wat-form "select" left right (wat-form "i32.gt_s" left right))))
+  (let [left-local (next-temp-local "i32")
+        right-local (next-temp-local "i32")]
+    (wat-form "select"
+              (wat-form "local.tee" left-local
+                        (emit-expression (first (:args expression))))
+              (wat-form "local.tee" right-local
+                        (emit-expression (second (:args expression))))
+              (wat-form "i32.gt_s"
+                        (wat-form "local.get" left-local)
+                        (wat-form "local.get" right-local)))))
 (defmethod emit-builtin [:floor :float] [e] (wat-unary (str (float-type) ".floor") e))
 (defmethod emit-builtin [:ceil :float] [e] (wat-unary (str (float-type) ".ceil") e))
 (defmethod emit-builtin [:trunc :float] [e] (wat-unary (str (float-type) ".trunc") e))
@@ -640,8 +700,8 @@
           (f64-const (last coefficients))
           (reverse (butlast coefficients))))
 
-(defn- taylor-exp-coefficients
-  "`1/n!` for n = 0..degree."
+(defn- taylor-coefficients
+  "Taylor coefficients `1/n!` for n = 0..degree."
   [degree]
   (loop [n 1, factorial 1.0, coefficients [1.0]]
     (if (> n degree)
@@ -673,7 +733,7 @@
         safe (wat-form "select" (f64-const 0.0) clamped nan?)
         k (wat-form "f64.nearest" (f64-mul safe (f64-const log2e)))
         r (wat-form "f64.sub" safe (f64-mul k (f64-const ln2)))
-        poly (f64-horner r (taylor-exp-coefficients 11))
+        poly (f64-horner r (taylor-coefficients 11))
         bits (wat-form "i64.shl"
                        (wat-form "i64.add" (wat-form "i64.trunc_f64_s" k)
                                  (i64-const 1023))
@@ -687,15 +747,6 @@
                                     positive-infinity
                                     (wat-form "f64.eq" x (f64-const numbers/negative-infinity)))]
     (wat-form "select" (f64-const numbers/not-a-number) negative-infinity nan?)))
-
-(defn- taylor-coefficients
-  "Taylor coefficients `1/n!` for n = 0..degree."
-  [degree]
-  (loop [n 1, factorial 1.0, coefficients [1.0]]
-    (if (> n degree)
-      coefficients
-      (let [factorial (* factorial n)]
-        (recur (inc n) factorial (conj coefficients (/ 1.0 factorial)))))))
 
 (defn- alternating-sign
   "Apply `(-1)^k`: `k = (n-1)/2` for an odd sine term, `k = n/2` for an even
@@ -718,6 +769,12 @@
 (def ^:private half-pi 1.5707963267948966)
 (def ^:private two-over-pi 0.6366197723675814)
 
+(def ^:private sin-cos-max-argument
+  "The largest `|x|` the f64 sin/cos quadrant reduction can reduce without
+  trapping: `n = nearest(x*2/pi)` must fit in an i64, so `|x| < 2^63 * pi/2`
+  (~1.449e19). Kept safely below that bound."
+  1.0e19)
+
 (defn- f64-sin-cos
   "Portable f64 sin and cos, sharing one quadrant reduction.
 
@@ -728,9 +785,17 @@
   return for `\u00b1inf` and NaN. Fixed-size; the emulation is `:wasm` only (D14)."
   [x]
   (let [abs-x (wat-form "f64.abs" x)
+        ;; A finite argument this large would overflow the i64 conversion below
+        ;; and trap, so it is treated like a non-finite one and its result is
+        ;; forced to NaN. The argument reduction is only valid up to this bound
+        ;; anyway (CURRENT_STATUS bug 11).
         nonfinite (wat-form "i32.or"
-                            (wat-form "f64.eq" abs-x (f64-const numbers/positive-infinity))
-                            (wat-form "f64.ne" x x))
+                            (wat-form "i32.or"
+                                      (wat-form "f64.eq" abs-x
+                                                (f64-const numbers/positive-infinity))
+                                      (wat-form "f64.ne" x x))
+                            (wat-form "f64.ge" abs-x
+                                      (f64-const sin-cos-max-argument)))
         safe (wat-form "select" (f64-const 0.0) x nonfinite)
         n (wat-form "f64.nearest" (f64-mul safe (f64-const two-over-pi)))
         r (f64-sub safe (f64-mul n (f64-const half-pi)))
@@ -1130,21 +1195,6 @@
                             (if value 1 0)
                             (int value)))))
 
-(defn- zero-initializer?
-  "True when `value` is the bit pattern linear memory already holds for its slot.
-
-  The test is on the *bits*, not on numeric equality: `-0.0` equals `0.0` but is not
-  what a zeroed region contains, and samples are compared bit for bit across the
-  interpreter and every host. A `NaN` and an infinity are non-zero by the same
-  measure, which is what they should be."
-  [type value]
-  (case type
-    ;; Zero with the sign bit clear, which is what a zeroed region holds: a
-    ;; negative zero is a pattern that has to be written (D76).
-    :float (and (zero? value) (not (numbers/negative-zero? value (f64?))))
-    :int (zero? (long value))
-    :boolean (not value)))
-
 (defn- emit-init
   "Emit `$init`: the state region's initial values.
 
@@ -1166,7 +1216,7 @@
                               values (if (= 1 (or size 1)) [init] init)]
                           (keep-indexed
                            (fn [element-index value]
-                             (when-not (zero-initializer? type value)
+                             (when-not (common/zero-initializer? type value (f64?))
                                (wat-form (str (wasm-type type) ".store")
                                          (wat-form "i32.const"
                                                    (+ offset (* element-index element-bytes)))
@@ -1219,50 +1269,54 @@
 
 (defn- emit-process
   [{:keys [channels controls locals frame-body buffers lanes shared]}]
-  (let [;; A generator (`:input false`, D23) has no input buffer, so it takes no
+  (binding [*temps* (atom [])]
+    (let [;; A generator (`:input false`, D23) has no input buffer, so it takes no
         ;; input pointer and the export arity matches the derived indices.
-        input? (boolean (some #(= :input (:direction %)) buffers))
-        params (concat
-                (when input?
-                  [(wat-form "param" (wat-symbol "$input") (wat-symbol "i32"))])
-                [(wat-form "param" (wat-symbol "$output") (wat-symbol "i32"))
-                 (wat-form "param" (wat-symbol "$frames") (wat-symbol "i32"))
-                 (wat-form "param" (wat-symbol "$sampleRate")
-                           (wat-symbol (float-type)))]
-                (map #(wat-form "param" (local-name (:name %))
-                                (wat-symbol (wasm-type (:type %))))
-                     controls)
+          input? (boolean (some #(= :input (:direction %)) buffers))
+          params (concat
+                  (when input?
+                    [(wat-form "param" (wat-symbol "$input") (wat-symbol "i32"))])
+                  [(wat-form "param" (wat-symbol "$output") (wat-symbol "i32"))
+                   (wat-form "param" (wat-symbol "$frames") (wat-symbol "i32"))
+                   (wat-form "param" (wat-symbol "$sampleRate")
+                             (wat-symbol (float-type)))]
+                  (map #(wat-form "param" (local-name (:name %))
+                                  (wat-symbol (wasm-type (:type %))))
+                       controls)
                 ;; The lane region arrives as a byte offset, exactly like the
                 ;; input and output ports, so its accesses need no new
                 ;; addressing: the IR records channel 0 for every lane.
-                (when (seq lanes)
-                  [(wat-form "param" (wat-symbol "$lanes")
-                             (wat-symbol "i32"))])
+                  (when (seq lanes)
+                    [(wat-form "param" (wat-symbol "$lanes")
+                               (wat-symbol "i32"))])
                 ;; The shared region arrives the same way, and for the same
                 ;; reason: its accesses are lane accesses with a different base
                 ;; local.
-                (when (seq shared)
-                  [(wat-form "param" (wat-symbol "$shared")
-                             (wat-symbol "i32"))]))
-        local-forms (concat
-                     (when (> channels 1)
-                       [(wat-form "local" (wat-symbol "$channel")
-                                  (wat-symbol "i32"))])
-                     [(wat-form "local" (wat-symbol "$frame") (wat-symbol "i32"))]
-                     (map #(wat-form "local" (loop-counter-name %)
-                                     (wat-symbol "i32"))
-                          (range 1 (inc (bounded-loop-count frame-body))))
-                     (map #(wat-form "local" (local-name (:name %))
-                                     (wat-symbol (wasm-type (:type %))))
-                          locals))
-        frame-loop (emit-frame-loop frame-body)
-        loop-body
-        [(wat-form "local.set" (wat-symbol "$frame") (wat-form "i32.const" 0))
-         frame-loop]]
-    (apply list
-           (concat [(wat-symbol "func") (wat-symbol "$process")
-                    (wat-form "export" "process")]
-                   params local-forms loop-body [(wat-form "return")]))))
+                  (when (seq shared)
+                    [(wat-form "param" (wat-symbol "$shared")
+                               (wat-symbol "i32"))]))
+        ;; Emit the loop first: a builtin that duplicates an operand asks for a
+        ;; scratch local while the body is being emitted (Bug 14).
+          frame-loop (emit-frame-loop frame-body)
+          local-forms (concat
+                       (when (> channels 1)
+                         [(wat-form "local" (wat-symbol "$channel")
+                                    (wat-symbol "i32"))])
+                       [(wat-form "local" (wat-symbol "$frame") (wat-symbol "i32"))]
+                       (map #(wat-form "local" (loop-counter-name %)
+                                       (wat-symbol "i32"))
+                            (range 1 (inc (bounded-loop-count frame-body))))
+                       (map #(wat-form "local" (local-name (:name %))
+                                       (wat-symbol (wasm-type (:type %))))
+                            locals)
+                       (temp-local-forms))
+          loop-body
+          [(wat-form "local.set" (wat-symbol "$frame") (wat-form "i32.const" 0))
+           frame-loop]]
+      (apply list
+             (concat [(wat-symbol "func") (wat-symbol "$process")
+                      (wat-form "export" "process")]
+                     params local-forms loop-body [(wat-form "return")])))))
 
 (defn- emulated-operators-in
   "Distinct emulated builtins reachable in the IR, for shared function emission."
@@ -1301,28 +1355,30 @@
   :statements [forms] :result expr}` for emulations that need scratch
   locals; without them, reusing a temporary would duplicate its expression."
   [operator]
-  (let [binary? (contains? emulated-binary-operators operator)
-        name (wat-symbol "$x")
-        y-name (wat-symbol "$y")
-        args (if binary?
-               [(wat-form "local.get" name) (wat-form "local.get" y-name)]
-               [(wat-form "local.get" name)])
-        body (emulated-builtin-body operator args)
-        {:keys [locals statements result]} (if (map? body)
-                                             body
-                                             {:locals [] :statements [] :result body})]
-    (apply list
-           (concat [(wat-symbol "func") (emulated-function-name operator)
-                    (wat-form "param" name (wat-symbol "f64"))]
-                   (when binary?
-                     [(wat-form "param" y-name (wat-symbol "f64"))])
-                   [(wat-form "result" (wat-symbol "f64"))]
-                   (map (fn [[local type]]
-                          (wat-form "local" (wat-symbol (str "$" local))
-                                    (wat-symbol type)))
-                        locals)
-                   statements
-                   [result]))))
+  (binding [*temps* (atom [])]
+    (let [binary? (contains? emulated-binary-operators operator)
+          name (wat-symbol "$x")
+          y-name (wat-symbol "$y")
+          args (if binary?
+                 [(wat-form "local.get" name) (wat-form "local.get" y-name)]
+                 [(wat-form "local.get" name)])
+          body (emulated-builtin-body operator args)
+          {:keys [locals statements result]} (if (map? body)
+                                               body
+                                               {:locals [] :statements [] :result body})]
+      (apply list
+             (concat [(wat-symbol "func") (emulated-function-name operator)
+                      (wat-form "param" name (wat-symbol "f64"))]
+                     (when binary?
+                       [(wat-form "param" y-name (wat-symbol "f64"))])
+                     [(wat-form "result" (wat-symbol "f64"))]
+                     (map (fn [[local type]]
+                            (wat-form "local" (wat-symbol (str "$" local))
+                                      (wat-symbol type)))
+                          locals)
+                     (temp-local-forms)
+                     statements
+                     [result])))))
 
 (defn- callee-form
   "Emit one definition as a Wasm function (D47).
@@ -1334,7 +1390,8 @@
   slice of the arena is not a constant."
   [definition name]
   (binding [*callee* (wat-form "local.get" (base-local))
-            *state-layout* (definition-layout definition)]
+            *state-layout* (definition-layout definition)
+            *temps* (atom [])]
     (let [void? (= :void (:return-type definition))
           params (concat
                   [(wat-form "param" (base-local) (wat-symbol "i32"))
@@ -1356,13 +1413,18 @@
                   (map #(wat-form "param" (local-name (:name %))
                                   (wat-symbol (wasm-type (:type %))))
                        (:params definition)))
+          ;; Emit the body first: a builtin that duplicates an operand asks for a
+          ;; scratch local while it is being emitted, and that local has to be
+          ;; declared in the header (Bug 14).
+          body (flatten-forms (emit-statement (:body definition)))
           locals (concat
                   (map #(wat-form "local" (loop-counter-name %)
                                   (wat-symbol "i32"))
                        (range 1 (inc (bounded-loop-count (:body definition)))))
                   (map #(wat-form "local" (local-name (:name %))
                                   (wat-symbol (wasm-type (:type %))))
-                       (:locals definition)))]
+                       (:locals definition))
+                  (temp-local-forms))]
       (apply list
              (concat [(wat-symbol "func") name]
                      params
@@ -1372,7 +1434,7 @@
                        [(wat-form "result"
                                   (wat-symbol (wasm-type (:return-type definition))))])
                      locals
-                     (flatten-forms (emit-statement (:body definition))))))))
+                     body)))))
 
 (defn- callee-table
   "Every callable definition of the module, in dependency order (D47).
@@ -1383,12 +1445,9 @@
   [definitions]
   (into (array-map)
         (map-indexed (fn [index [id definition]]
-                       [id {:name (callee-name id index)
-                            :state-size (:state-size definition)
-                            :frame? (boolean (or (seq (:region-slots definition))
-                                                 (:lane-region? definition)))
-                            :lane? (boolean (:lane-region? definition))
-                            :lane-base? (boolean (:lane-base? definition))}]))
+                       [id (merge {:name (callee-name id index)
+                                   :state-size (:state-size definition)}
+                                  (common/abi-flags definition))]))
         definitions))
 
 (defn emit-module-form
@@ -1426,22 +1485,23 @@
 
 (defn emit-module [ir]
   (binding [*precision* (:precision ir)
-            *wasm-math* (get-in ir [:options :wasm-math] :polynomial)]
+            *wasm-math* (get-in ir [:options :wasm-math] :polynomial)
+            *float->int* (get-in ir [:options :float->int] :saturating)]
     (pr-str (emit-module-form ir))))
 
 (defn lower
   [ir]
   (binding [*precision* (:precision ir)
-            *wasm-math* (get-in ir [:options :wasm-math] :polynomial)]
+            *wasm-math* (get-in ir [:options :wasm-math] :polynomial)
+            *float->int* (get-in ir [:options :float->int] :saturating)]
     (let [memory (memory-layout ir)
           exports [:memory :init :reset :process]]
       {:format :wat
        :source (pr-str (emit-module-form ir))
        :exports exports
-       :memory (assoc memory
-                      :input-offset (get-in memory [:regions :input :offset])
-                      :output-offset (get-in memory [:regions :output :offset])
-                      :lanes-offset (get-in memory [:regions :lanes :offset]))
+       ;; The layout is authoritative through `:regions`; there are no flat
+       ;; `:input-offset`/`:output-offset`/`:lanes-offset` copies beside it (P14).
+       :memory memory
        :abi {:kind :wasm-process
              :exports exports
              :memory memory
@@ -1484,25 +1544,18 @@
   "The Wasm artifact for prepared IR: the WAT, the ABI, and the assembler the
   consumer must use (D73). The shared keys come from the pipeline's
   `artifact-base` (P13c, D77)."
-  [{:keys [ir physical-type] :as base}]
+  [{:keys [ir] :as base}]
   (let [wat-artifact (lower ir)
-        abi (assoc (:abi base) :instance (abi-instance (:abi base)))
-        wasm-abi (assoc (:abi wat-artifact)
-                        :physical-type physical-type
-                        :instance (:instance abi))]
+        abi (assoc (:abi base) :instance (abi-instance (:abi base)))]
+    ;; One ABI, one layout (P14): the redundant `:module` / `:metadata` /
+    ;; `:wasm-abi` copies are gone, and the memory layout lives once, in `:memory`.
     (-> base
         (assoc :abi abi
-               :module {:format :wat
-                        :exports (:exports wat-artifact)
-                        :memory (:memory wat-artifact)
-                        :abi wasm-abi}
                :wat (:source wat-artifact)
+               :exports (:exports wat-artifact)
+               :state-storage :linear-memory
+               :control-storage :parameters
                :memory (:memory wat-artifact)
-               :metadata {:abi wasm-abi
-                          :memory (:memory wat-artifact)
-                          :physical-type physical-type
-                          :exports (:exports wat-artifact)}
-               :wasm-abi wasm-abi
                :binary (assoc assembler
                               :format :wasm
                               :source :wat

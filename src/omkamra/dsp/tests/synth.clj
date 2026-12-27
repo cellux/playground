@@ -1180,6 +1180,30 @@
       (is (= 2 (:containment (pool/pool-stats pool)))
           (str "the counter keeps counting on " target)))))
 
+(deftest a-fused-reset-policy-silences-and-recovers-a-voice
+  ;; The fused JVM kernel used to build its shared `current` map without
+  ;; `:reset!`, so the first containment reset dereferenced nil and threw an
+  ;; NPE on the audio thread (CURRENT_STATUS bug 1). A fused pool must contain
+  ;; exactly like a plain one: silence the block, count the reset, and recover.
+  (let [description (assoc containment-reset-description
+                           :capacity 2 :max-block-frames 64)
+        pool (host/synth-pool (host/compile-synth description
+                                                  {:target :jvm
+                                                   :containment :reset
+                                                   :fusion {:slots 2}}))
+        output (float-array 1)]
+    (pool/note-on! pool 60 1.0)
+    (pool/render! pool output 1 48000.0)
+    (is (= 0.0 (double (aget output 0)))
+        "a non-finite block is silenced in a fused pool")
+    (is (= 1 (:containment (pool/pool-stats pool)))
+        "the containment counter increments in a fused pool")
+    (pool/render! pool output 1 48000.0)
+    (is (= 0.0 (double (aget output 0)))
+        "the fused slot was reset, so the next block fails again")
+    (is (= 2 (:containment (pool/pool-stats pool)))
+        "the counter keeps counting in a fused pool")))
+
 (deftest a-sanitize-policy-does-not-reset
   (doseq [target [:interpreter :jvm]]
     (let [pool (host/synth-pool (host/compile-synth containment-reset-description
@@ -1576,6 +1600,24 @@
         (is (= 1 (:released (stats)))
             (str label ": the release was counted"))))))
 
+(deftest a-synth-bundle-requires-an-explicit-target
+  ;; `synth/bundle` is portable and must not name a world it is not running in.
+  ;; The descriptor's own default is `:interpreter`, so a bundle that fell
+  ;; through to it would silently compile a reference artifact for a caller that
+  ;; meant `:jvm`. JVM callers default it in `omkamra.dsp.hosts.jvm` instead.
+  (testing "omitting :target is an unsupported option, not a silent default"
+    (let [data (try (bundle/synth-bundle fixtures/echo-voice-description
+                                         {:precision :f32 :containment :off})
+                    nil
+                    (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+      (is (= :unsupported-option (:dsp/error data)))
+      (is (= :target (:option data)))
+      (is (= #{:interpreter :jvm :js :wasm} (:supported data)))))
+  (testing "an explicit target still compiles"
+    (is (= :jvm (:target (:artifact (bundle/synth-bundle
+                                     fixtures/echo-voice-description
+                                     {:target :jvm :containment :off})))))))
+
 (deftest a-fused-instrument-renders-what-a-plain-instrument-renders
   ;; F1: the instrument layer hands the bundle's `:fusion` to its kernel. Before
   ;; this, `compile-instrument` accepted `:fusion` and built a fused artifact,
@@ -1677,7 +1719,12 @@
               "the parameter's default fills the region from construction")
           (instrument-program/set-parameter! live 'post-amount 2.5)
           (is (= [2.5 2.5 2.5 2.5] (render 4))
-              "and setting it reaches the bus, not only the voices"))))))
+              "and setting it reaches the bus, not only the voices")
+          ;; `set-bus-control!` used to consult only the positional control names,
+          ;; so a `:shared` bus control was refused (CURRENT_STATUS bug 12).
+          (instrument-program/set-bus-control! live 'post-amount 3.0)
+          (is (= [3.0 3.0 3.0 3.0] (render 4))
+              "set-bus-control! reaches a :shared post-mix control too"))))))
 
 (deftest a-fused-instrument-holds-exactly-its-slots
   ;; F1. A fused artifact *is* `slots` voices, so the pool's capacity has to be the

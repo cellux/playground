@@ -8,10 +8,10 @@
   (:require [clojure.string :as str]
             [clojure.walk :as walk]
             [omkamra.dsp.builtins :as builtins]
+            [omkamra.dsp.forms :as forms]
             [omkamra.dsp.literals :as literals]
             [omkamra.dsp.names :as names]
             [omkamra.dsp.numbers :as numbers]
-            [omkamra.dsp.targets.capability :as capability]
             [omkamra.dsp.descriptor :as descriptor]))
 
 (def ^:private arithmetic-operators
@@ -253,6 +253,7 @@
               :effects #{:read-state}})
     :buffer (:expression binding)
     :array {:op :array-ref :type :array :region :scratch
+            :array-id (:name binding)
             :base (:index binding) :element (:type binding) :size (:size binding)
             :constant false}
     :place {:op :array-ref :type :array :region (:region binding)
@@ -843,17 +844,6 @@
                    :value (:value value)
                    :effects #{:write-memory}}]))))))
 
-(defn- buffer-access-form?
-  "True when a body form is, or contains, a process-buffer access."
-  [form]
-  (cond
-    (seq? form) (or (contains? #{'buffer-load 'buffer-store} (first form))
-                    (some buffer-access-form? form))
-    (vector? form) (some buffer-access-form? form)
-    (map? form) (some buffer-access-form? (vals form))
-    (set? form) (some buffer-access-form? form)
-    :else false))
-
 (defn- lane-access-form?
   "True when a body form reads the lane region: with the `(lane control)`
   accessor, or by naming a control that exists only as a lane, whose name *is*
@@ -1139,6 +1129,9 @@
           (fragment (concat (:statements place) (:statements index))
                     (if (= :scratch (:region ref))
                       {:op :array-load
+                       ;; Name the scratch array so a dynamic-index diagnostic
+                       ;; can point at it (CURRENT_STATUS bug 6).
+                       :array-id (:array-id ref)
                        :index (:base ref)
                        :element-index (:value index)
                        :size (:size ref)
@@ -1187,6 +1180,7 @@
            (concat (:statements place) (:statements index) (:statements value)
                    (if (= :scratch (:region ref))
                      [{:op :array-store
+                       :array-id (:array-id ref)
                        :index (:base ref)
                        :element-index (:value index)
                        :size (:size ref)
@@ -1564,7 +1558,11 @@
           ;; The callee's inlining request travels with the call site (D47), so
           ;; a target that can call still copies what it was asked to copy.
           :inline (boolean (:inline signature))
-          :effects (if partition-base
+          ;; A call site whose callee has no state is stateless: `partition-base`
+          ;; is always an integer (0 for the first site), so testing it for
+          ;; truthiness tagged every stateless call as stateful (CURRENT_STATUS
+          ;; bug 5). The size is what says whether there is state to touch.
+          :effects (if (pos? partition-size)
                      #{:call :read-state :write-state}
                      #{:call})})))))
 
@@ -2161,7 +2159,7 @@
          ;; `:channels`, which would pin a module to one channel.
          module-buffers
          (when (and (:process definition)
-                    (some buffer-access-form? (:body definition)))
+                    (some forms/buffer-access-form? (:body definition)))
            (let [{:keys [max-channel dynamic?]} (audio-channels-in (:body definition))
                  channels (cond
                             (some? (:channels options)) (:channels options)
@@ -3042,6 +3040,12 @@
     :frame-plus (let [offset (inline-value (:offset expr) definitions state)]
                   {:statements (:statements offset)
                    :value (assoc expr :offset (:value offset))})
+    ;; A buffer load's index is an expression like any other and may hold a
+    ;; call; the default branch used to leave it un-inlined (CURRENT_STATUS bug
+    ;; 7), unlike `rebase-expression`.
+    :buffer-load (let [index (inline-value (:index expr) definitions state)]
+                   {:statements (:statements index)
+                    :value (assoc expr :index (:value index))})
     {:statements [] :value expr}))
 
 (defn- inline-call
@@ -3249,13 +3253,15 @@
         (:definitions lowered)))
 
 (defn prepare-for-target
-  "Prepare lowered IR for `target`, compiling `entry` (D47).
+  "Prepare lowered IR for an entry, compiling the calls a target needs (D47).
 
-  A process on a target that emits a call keeps its call sites, copying only the
-  definitions it must: the ones that asked (`^:inline`) plus the ones no method can
-  take. A target that evaluates the call graph rather than emitting from it — the
-  interpreter — is handed the IR as it is: nothing is inlined for a backend that
-  emits no call at all (`targets.capability/calls?`).
+  `calls?` is the target's capability as data (`targets.capability/calls?`),
+  passed in so this front-end namespace never depends on `targets/*`. A process
+  on a target that emits a call keeps its call sites, copying only the
+  definitions it must: the ones that asked (`^:inline`) plus the ones no method
+  can take. A target that evaluates the call graph rather than emitting from it —
+  the interpreter — is handed the IR as it is: nothing is inlined for a backend
+  that emits no call at all.
 
   A **function** entry is inlined even on a calling target: its class has no state
   arrays — a function is a pure scalar expression — so there is no arena for a
@@ -3264,8 +3270,8 @@
   This is the last thing the compiler does before a target sees the IR, and it is
   the *compiler's* step rather than the JVM entry point's: a backend emits from
   prepared IR whatever world it is running in."
-  [target entry lowered]
-  (if-not (capability/calls? target)
+  [calls? entry lowered]
+  (if-not calls?
     lowered
     (if (= :process entry)
       (inline-calls lowered (into (uncallable-definition-ids lowered)
@@ -3379,13 +3385,3 @@
   #?(:clj (binding [*print-namespace-maps* false] (pr-str (canonical-form ir)))
      :cljs (pr-str (canonical-form ir))))
 
-(defn expression-operators
-  []
-  (into (set (keys arithmetic-operators))
-        (concat (keys comparison-operators)
-                (keys logical-operators)
-                (keys bitwise-operators)
-                builtins/operators
-                ['if 'let 'do 'set! 'while 'break 'continue
-                 'buffer-load 'buffer-store 'state-load 'state-store 'store-special
-                 'int->float 'float->int])))

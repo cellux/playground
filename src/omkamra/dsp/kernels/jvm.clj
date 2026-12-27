@@ -9,8 +9,8 @@
   read from maps in the audio path: `control-slots` says where each ABI control
   lives in the physical control arrays, and `special-access` where each declared
   special lives in the state arrays (D39)."
-  (:require [omkamra.dsp.fusion :as fusion]
-            [omkamra.dsp.kernels.mixing :as mixing]
+  (:require [omkamra.dsp.kernels.mixing :as mixing]
+            [omkamra.dsp.kernels.pool-support :as support]
             [omkamra.dsp.kernels.regions :as regions]
             [omkamra.dsp.instance :as instance]
             [omkamra.dsp.instance.jvm :as instance-jvm]
@@ -73,13 +73,8 @@
   instance, because one process call renders all its slots at once."
   [artifact mapping containment]
   (let [containment (mixing/check-containment containment)
-        slots (long (or (:slots mapping) 1))
-        _ (when (and mapping (not= slots (count (:partitions artifact))))
-            (throw (ex-info (str "a fused voice's slot count must be the number of"
-                                 " call sites the process has, or a slot cannot be"
-                                 " reset on its own")
-                            {:slots slots :partitions (count (:partitions artifact))
-                             :mapping mapping})))
+        slots (support/fused-slots mapping)
+        _ (support/check-fusion! (:partitions artifact) mapping slots)
         f64? (= :f64 (:precision artifact))
         channels (long (get-in artifact [:abi :channels :count] 1))
         layout (:control-layout artifact)
@@ -116,42 +111,19 @@
         ;; its own to live and a shared one is written once per voice by the
         ;; pool (M4c). A fused instance renders every slot in one call, so its one
         ;; region holds a slice per slot and the voice's slot says which (F4).
-        lane-stride (long (or (:lane-stride abi) 0))
-        lane-layout (into {}
-                          (map (clojure.core/fn [lane]
-                                 [(clojure.core/name (:name lane))
-                                  (long (:offset lane))]))
-                          (:lanes abi))
-        lane-count (count lane-layout)
-        lane-slots (long (or (:lane-slots abi) 1))
-        lane-region-size (* lane-stride lane-count lane-slots)
+        {:keys [lane-stride lane-layout lane-count lane-region-size
+                shared-stride shared-layout shared-count]}
+        (support/region-shape abi)
         ;; One shared region per *kernel*, i.e. per pool: a broadcast parameter is
         ;; written once and read by every voice (M5). Its slices are the lanes'
         ;; shape, so one stride and one addressing serve both.
-        shared-stride (long (or (:shared-stride abi) 0))
-        shared-layout (into {}
-                            (map (clojure.core/fn [control]
-                                   [(clojure.core/name (:name control))
-                                    (long (:offset control))]))
-                            (:shared abi))
-        shared-count (count shared-layout)
         shared-region (when (pos? shared-count)
                         (numbers/real-array f64? (* shared-stride shared-count)))
-        ;; The base -> fused control table, one row per slot: where each control
-        ;; the pool writes lands in the fused interface. A plain kernel has one
-        ;; identity row, so the write path is the same loop either way (M6).
-        slot-rows
-        (if mapping
-          (let [count (count (:hoisted mapping))]
-            (into-array
-             (map (clojure.core/fn [slot]
-                    (let [row (long-array count)]
-                      (dotimes [position count]
-                        (aset row position
-                              (long (fusion/fused-position mapping slot position))))
-                      row))
-                  (range slots))))
-          (into-array [(long-array (range control-count))]))
+        ;; The base -> fused control table, one row per slot (M6); a plain
+        ;; kernel's single identity row makes the write path the same loop either
+        ;; way. The rows are primitive arrays, resolved once at construction so
+        ;; the audio path never walks a map.
+        slot-rows (into-array (map long-array (support/slot-rows mapping control-count)))
         values-count (alength ^longs (aget ^objects slot-rows 0))
         ;; A plain kernel gives every voice its own instance, so the key is the
         ;; order the voices were created in. A fused one makes `slots` handles
@@ -194,7 +166,11 @@
                :int-controls (:int-controls held)
                :lane-region (:lane-region held)
                :scratch (:scratch held)
-               :reset! (:reset! held)}))))
+               ;; A containment reset silences one voice, which in a fused
+               ;; instance is one slot -- so it resets that partition, not the
+               ;; whole process (M6a), matching the other three fused kernels.
+               :reset! (clojure.core/fn []
+                         ((:reset-partition (:instance held)) slot))}))))
       (instance-key [_ voice] (:instance-key voice))
       (destroy-voice! [_ voice]
         (if (nil? mapping)
@@ -238,22 +214,12 @@
           (when-not lane-offset
             (throw (ex-info "this DSP voice declares no such lane"
                             {:lane lane :lanes (vec (sort (keys lane-layout)))})))
-          ;; A fused instance holds one slice per slot, so a voice's lane is written
-          ;; into the slice its slot *is*; without that, every slot would take
-          ;; turns overwriting one automation (F4). A plain voice has no slot, and
-          ;; its kernel has one slice.
+          ;; A fused instance holds one slice per slot, so a voice's lane is
+          ;; written into the slice its slot *is* (F4); a plain voice has no
+          ;; slot, and its kernel has one slice.
           (let [offset (+ (long lane-offset)
-                          (* (long (or (:slot voice) 0)) lane-stride lane-count))
-                length (min (numbers/value-length values) lane-stride)]
-            (if f64?
-              (let [^doubles target (:lane-region voice)]
-                (dotimes [index length]
-                  (aset target (int (+ offset index))
-                        (double (numbers/value-at values index)))))
-              (let [^floats target (:lane-region voice)]
-                (dotimes [index length]
-                  (aset target (int (+ offset index))
-                        (float (numbers/value-at values index)))))))))
+                          (* (long (or (:slot voice) 0)) lane-stride lane-count))]
+            (regions/write-region! (:lane-region voice) offset lane-stride values f64?))))
       (write-shared! [_ control values]
         (let [key (if (string? control) control (clojure.core/name control))
               offset (get shared-layout key)]
@@ -261,16 +227,7 @@
             (throw (ex-info "this DSP voice declares no such shared control"
                             {:control control
                              :controls (vec (sort (keys shared-layout)))})))
-          (let [length (min (numbers/value-length values) shared-stride)]
-            (if f64?
-              (let [^doubles target shared-region]
-                (dotimes [index length]
-                  (aset target (int (+ offset index))
-                        (double (numbers/value-at values index)))))
-              (let [^floats target shared-region]
-                (dotimes [index length]
-                  (aset target (int (+ offset index))
-                        (float (numbers/value-at values index)))))))))
+          (regions/write-region! shared-region offset shared-stride values f64?)))
       (read-specials! [_ voice target]
         (let [{:keys [^longs float-slot ^longs int-slot count]}
               (if mapping
@@ -358,14 +315,11 @@
         int-count (long (:int-count layout))
         f64? (= :f64 (:precision artifact))
         abi (:abi artifact)
-        lane-stride (long (or (:lane-stride abi) 0))
-        lane-layout (regions/region-layout (:lanes abi))
-        lane-count (count lane-layout)
+        {:keys [lane-stride lane-layout lane-count
+                shared-stride shared-layout shared-count]}
+        (support/region-shape abi)
         lane-region (when (pos? lane-count)
                       (numbers/real-array f64? (* lane-stride lane-count)))
-        shared-stride (long (or (:shared-stride abi) 0))
-        shared-layout (regions/region-layout (:shared abi))
-        shared-count (count shared-layout)
         shared-region (when (pos? shared-count)
                         (numbers/real-array f64? (* shared-stride shared-count)))]
     {:create-bus

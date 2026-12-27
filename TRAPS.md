@@ -184,3 +184,36 @@ it.
 example, an audio status that only reaches its next value after every
 `addModule` promise resolves) or through the HTTP server's own access log, not
 through Playwright request/response events.
+
+## T14 — a stale clj-kondo cache reports phantom arity errors
+
+**Symptom:** `clj-kondo` fails a file that plainly compiles and runs, reporting
+`foo is called with 2 args but expects 1` (or a similar arity mismatch) for
+private functions defined with the arity that is being called. The same file is
+clean under `clj-kondo --cache false`.
+
+**Cause:** clj-kondo's analysis of a namespace is cached under
+`.clj-kondo/.cache`. If the file's arities changed since the cache entry was
+written — for example, after a refactor that moved functions between files or
+altered their signatures — the cached var metadata is used instead of the
+current source, and the arity in the cache no longer matches the call.
+
+**Remedy:** delete `.clj-kondo/.cache` (it is gitignored and regenerated) and
+relint. To confirm the report is phantom before clearing, run the same lint with
+`--cache false`; if that is clean, the cache is stale.
+
+## T15 — Squint mis-names a `defclass`-body `let` local it calls or interpolates
+
+**Symptom:** a `defclass` (Squint) body fails at run time with `X is not defined`
+for a `let` local that plainly exists. The compiled JavaScript binds the suffixed
+name (`kernel_factory118539 = …`) but the use site is the *unmangled* name
+(`kernel_factory()`), so the reference resolves to nothing. The same code in a
+top-level `defn` compiles correctly.
+
+**Cause:** Squint's name mangler does not apply its uniqueness suffix to a
+`defclass`-body `let` local used as a **function call** or interpolated into a
+`str` template; value reads and property access are unaffected.
+
+**Remedy:** keep `defclass` constructors and methods thin: move the logic into a
+top-level `defn` (where the mangler is correct) and call it, rather than calling
+or `str`-interpolating a `defclass`-body `let` local directly.

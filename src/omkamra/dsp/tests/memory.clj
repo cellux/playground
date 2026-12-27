@@ -32,7 +32,7 @@
     (is (str/includes? (:source js) "new Float32Array"))
     ;; The table is indexed inside the arena, at its own state offset.
     (is (str/includes? (:source js) "(0 + "))
-    (is (= :linear-memory (get-in wasm [:wasm-abi :state-storage])))
+    (is (= :linear-memory (:state-storage wasm)))
     (is (= {:alignment 4 :storage :linear-memory :offset 8192 :bytes 16 :count 4}
            (get-in wasm [:memory :regions :state])))
     (is (str/includes? (:wat wasm) "(i32.mul (local.get $slot) (i32.const 4))"))
@@ -108,7 +108,11 @@
          (dsp/compile (assoc-in base [:body 0]
                                 '(let [buf (array :float 2)] (aget buf 4)))
                       {:entry :process})))
-    (is (some #(= :dynamic-array-index (:dsp/warning %))
+    (is (some (fn [warning]
+                (and (= :dynamic-array-index (:dsp/warning warning))
+                     ;; The diagnostic names the scratch array (CURRENT_STATUS
+                     ;; bug 6); `lower-array-load` used to drop its name.
+                     (= 'buf (:array-id warning))))
               (:diagnostics (:abi (dsp/compile dynamic {:entry :process})))))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
@@ -118,7 +122,14 @@
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"require the :process entry"
-         (dsp/compile base {:entry :function})))))
+         (dsp/compile base {:entry :function})))
+    ;; The entry check runs before target dispatch, so the JVM backend reports
+    ;; it as this structured error instead of failing deep inside bytecode
+    ;; emission (CURRENT_STATUS bug 8).
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo
+         #"require the :process entry"
+         (dsp/compile base {:target :jvm :entry :function})))))
 
 (deftest state-records-and-constant-tables
   (let [array-record {:dsp/kind :function

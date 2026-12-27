@@ -1,6 +1,21 @@
 (ns omkamra.dsp.worklet-adapters.wasm
   (:require [squint.defclass :refer [defclass]]))
 
+;; The Wasm base worklet processor (P14).
+;;
+;; A page loads this module with `audioWorklet.addModule`, then loads a
+;; per-artifact registration shim that subclasses
+;; `globalThis.__omkamraDspWasmProcessor`, supplies `static get
+;; parameterDescriptors()`, and calls `registerProcessor`. The assembled module
+;; bytes arrive in `processorOptions.wasmBytes`, so this module imports nothing.
+
+;; Public because the class body is opaque to clj-kondo: it is called only from
+;; the processor's constructor.
+(defn required
+  "`value`, or a thrown error naming a missing piece of ABI metadata."
+  [value message]
+  (if value value (throw (js/Error. message))))
+
 ;; A Wasm kernel is the one host that does not receive its block: `process` takes
 ;; the byte offsets of its input and output regions, and writes channel `c` at
 ;; `offset + c * channel-stride` in its own linear memory. So the adapter calls
@@ -44,19 +59,21 @@
                ;; A node created without processor options must reach the adapter's own
                ;; "invalid metadata" report rather than throw where nothing sees it.
                (let [processor-options (or (.-processorOptions options) #js {})
-                     wasm-bytes (aget processor-options "wasmBytes")
+                     wasm-bytes (required (aget processor-options "wasmBytes")
+                                          "processorOptions.wasmBytes is missing")
                      element-bytes (or (aget processor-options "elementBytes") 4)
                      element-type (or (aget processor-options "elementType") "f32")
                      channels (or (aget processor-options "channels") 1)
                      input-channels (or (aget processor-options "inputChannels") 1)
                      input-offset (or (aget processor-options "inputOffset") 0)
                      output-offset (or (aget processor-options "outputOffset") 0)
-                     channel-stride (or (aget processor-options "channelStride") 4096)
+                     channel-stride (required (aget processor-options "channelStride")
+                                              "processorOptions.channelStride is missing")
                      frame-capacity (or (aget processor-options "frameCapacity") 0)
-                     control-names (or (aget processor-options "controlNames")
-                                       #js ["coefficient"])
-                     control-defaults (or (aget processor-options "controlDefaults")
-                                          #js [0.5])
+                     control-names (required (aget processor-options "controlNames")
+                                             "processorOptions.controlNames is missing")
+                     control-defaults (required (aget processor-options "controlDefaults")
+                                                "processorOptions.controlDefaults is missing")
                      aligned? (and (= 0 (mod input-offset element-bytes))
                                    (= 0 (mod output-offset element-bytes))
                                    (= 0 (mod channel-stride element-bytes)))
@@ -131,8 +148,6 @@
                          #js {:type "error"
                               :message (.-message error)}))))))
   Object
-  (^:static ^:get parameterDescriptors [this]
-                                       (js* "__OMKAMRA_DSP_PARAMETER_DESCRIPTORS__"))
   (process [this inputs outputs parameters]
            (let [input-channels (aget inputs 0)
                  output-channels (aget outputs 0)]
@@ -216,5 +231,6 @@
                          (.fill (aget output-channels (+ channels channel)) 0))
                        true))))))))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
-(registerProcessor "__OMKAMRA_DSP_PROCESSOR_NAME__" DSPWasmProcessor)
+;; The base class is published, not registered: a per-artifact shim subclasses it
+;; with the artifact's `parameterDescriptors` and registers the subclass (P14).
+(aset js/globalThis "__omkamraDspWasmProcessor" DSPWasmProcessor)

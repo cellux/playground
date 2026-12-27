@@ -28,6 +28,7 @@
   `omkamra.dsp.compiler` rather than through the emitter's lower half."
   (:require [omkamra.dsp.harness.diff :as diff]
             [omkamra.dsp.ir :as ir]
+            [omkamra.dsp.targets.capability :as capability]
             ;; Not `js`: ClojureScript reserves that prefix for JavaScript
             ;; globals, so an alias named `js` makes `js/emit-forms` read as a
             ;; global `emit_forms`, and the page fails at run time where the JVM
@@ -67,7 +68,7 @@
   from."
   [unit {:keys [entry channels]} precision]
   (ir/prepare-for-target
-   emitting-target
+   (capability/calls? emitting-target)
    entry
    (if (= entry :function)
      (ir/lower-unit unit {:options {:precision precision}})

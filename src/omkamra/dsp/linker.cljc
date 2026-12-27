@@ -6,7 +6,8 @@
   order, and rewrites ordinary source calls to resolved `(dsp/call id ...)`
   forms for portable IR lowering."
   (:require [omkamra.dsp.builtins :as builtins]
-            [omkamra.dsp.descriptor :as descriptor]))
+            [omkamra.dsp.descriptor :as descriptor]
+            [omkamra.dsp.forms :as forms]))
 
 (def ^:private language-forms
   (into '#{if let do set! while break continue buffer-load buffer-store lane
@@ -273,20 +274,10 @@
   (when-let [[resolved-id value] (resolve-id id)]
     [resolved-id (definition-value resolve-id value {:reference id :value value})]))
 
-(defn- buffer-access?
-  [form]
-  (cond
-    (seq? form) (or (contains? #{'buffer-load 'buffer-store} (first form))
-                    (some buffer-access? form))
-    (vector? form) (some buffer-access? form)
-    (map? form) (some buffer-access? (vals form))
-    (set? form) (some buffer-access? form)
-    :else false))
-
 (defn- definition-buffer-access?
   [definition]
-  (or (some buffer-access? (:body definition))
-      (some #(some buffer-access? [(:next %)]) (:state definition))))
+  (or (some forms/buffer-access-form? (:body definition))
+      (some #(some forms/buffer-access-form? [(:next %)]) (:state definition))))
 
 (defn- resolve-definition
   [definitions definition call resolve-id]

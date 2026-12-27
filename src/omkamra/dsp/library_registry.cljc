@@ -23,18 +23,6 @@
             [omkamra.dsp.library.pitch]
             [omkamra.dsp.registry :as registry]))
 
-(def library-namespaces
-  "The DSP library namespaces, in reference order."
-  '[omkamra.dsp.library.math
-    omkamra.dsp.library.pitch
-    omkamra.dsp.library.oscillator
-    omkamra.dsp.library.noise
-    omkamra.dsp.library.envelope
-    omkamra.dsp.library.filter
-    omkamra.dsp.library.delay
-    omkamra.dsp.library.control
-    omkamra.dsp.library.effect])
-
 (def library-definitions
   "The whole DSP library, as `{qualified-id descriptor}`."
   (into {}

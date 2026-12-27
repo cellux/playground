@@ -22,7 +22,20 @@
   (:require [omkamra.dsp.capture :as capture]
             [omkamra.dsp.compiler :as compiler]
             [omkamra.dsp.linker :as linker]
-            [omkamra.dsp.sci :as sci]))
+            ;; Shape and Shadow need a static require; the JVM resolves SCI on
+            ;; first use, so `:evaluator :native` never loads the interpreter.
+            #?(:cljs [omkamra.dsp.sci :as sci])))
+
+#?(:clj
+   (defn- evaluate-with-sci
+     "Run SCI's evaluator, loading the interpreter the first time a source form
+     is actually evaluated (`:evaluator :native` never reaches here)."
+     [source options]
+     ((requiring-resolve 'omkamra.dsp.sci/evaluate-source) source options))
+   :cljs
+   (defn- evaluate-with-sci
+     [source options]
+     (sci/evaluate-source source options)))
 
 (def front-end-options
   "Options `compile` consumes itself; everything else is a compiler option."
@@ -79,7 +92,7 @@
 
 (defmethod evaluate :sci
   [source options]
-  (sci/evaluate-source source options))
+  (evaluate-with-sci source options))
 
 (defmethod compile :definition
   [definition options]

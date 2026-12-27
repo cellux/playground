@@ -2,7 +2,8 @@
   "Lower explicit typed f32-audio DSP IR to JVM bytecode using insn."
   (:refer-clojure :exclude [compile])
   (:require [clojure.string :as str]
-            [insn.core :as insn]))
+            [insn.core :as insn]
+            [omkamra.dsp.targets.common :as common]))
 
 (definterface DspKernel
   (^void process [^floats input ^floats output ^int frames ^float sample-rate
@@ -371,14 +372,19 @@
 
 (defmethod builtin-instructions [:trunc :float]
   [expression slots labels]
-  (let [x (first (:args expression))]
+  ;; `x` is the magnitude and the sign, so it is evaluated once into a temporary
+  ;; double rather than built and rounded twice; nesting cannot double the
+  ;; instructions each time (Bug 14).
+  (let [x (first (:args expression))
+        slot (next-temp-slot slots)]
     (concat (expression-instructions x slots labels)
             (when-not (f64?) [[:f2d]])
-            [[:invokestatic java.lang.Math "abs" [Double/TYPE Double/TYPE]]
-             [:invokestatic java.lang.Math "floor" [Double/TYPE Double/TYPE]]]
-            (expression-instructions x slots labels)
-            (when-not (f64?) [[:f2d]])
-            [[:invokestatic java.lang.Math "copySign" [Double/TYPE Double/TYPE Double/TYPE]]]
+            [[:dstore slot]
+             [:dload slot]
+             [:invokestatic java.lang.Math "abs" [Double/TYPE Double/TYPE]]
+             [:invokestatic java.lang.Math "floor" [Double/TYPE Double/TYPE]]
+             [:dload slot]
+             [:invokestatic java.lang.Math "copySign" [Double/TYPE Double/TYPE Double/TYPE]]]
             (when-not (f64?) [[:d2f]]))))
 
 (defmethod builtin-instructions [:rem :int]
@@ -1075,11 +1081,9 @@
       [result slot])))
 
 (defn- mangle-id
-  "A JVM-legal fragment for a definition ID, for a method name."
+  "A JVM-legal fragment for a definition ID, for a method name (`$` is legal)."
   [id]
-  (-> (str id)
-      (str/replace #"[^A-Za-z0-9_$]" "_")
-      (str/replace #"^[0-9]" "_$0")))
+  (common/mangle id "A-Za-z0-9_$"))
 
 (defn- callee-descriptor
   "The JVM descriptor of a callee method: the ABI, then the definition's params.
@@ -1093,10 +1097,7 @@
   region holds a slice per voice (F4). A callee that needs neither gets neither
   parameter."
   [definition]
-  (let [frame? (boolean (or (seq (:region-slots definition))
-                            (:lane-region? definition)))
-        lane? (boolean (:lane-region? definition))
-        lane-base? (boolean (:lane-base? definition))]
+  (let [{:keys [frame? lane? lane-base?]} (common/abi-flags definition)]
     (conj (into [(real-array-class) int-array-class :int :int :int (real-type)]
                 (concat (when frame? [:int])
                         (when lane? [(real-array-class)])

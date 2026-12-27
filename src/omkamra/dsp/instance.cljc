@@ -20,8 +20,39 @@
 
   The JVM target's two raw ABIs (`process-checked!`, `process-unchecked!`) are
   deliberately **not** here: they name a target, so they live in
-  `omkamra.dsp.instance.jvm`, and this namespace stays free of one."
+  `omkamra.dsp.instance.jvm`, and this namespace stays free of one.
+
+  This namespace is portable (`.cljc`), but only the `:interpreter` target can
+  use it synchronously in a browser: a JS or Wasm kernel's own entry points are
+  asynchronous, so `omkamra.dsp.hosts.browser` drives those rather than this
+  vocabulary. The region helpers below own the one host difference — a JVM
+  primitive array against a `js/Float64Array`/`js/Float32Array`."
   (:refer-clojure :exclude [reset!]))
+
+(defn- make-region
+  "A fresh f32 or f64 region of `length` in the host's own flat array type."
+  [f64? length]
+  #?(:clj (if f64? (double-array length) (float-array length))
+     :cljs (if f64? (js/Float64Array. length) (js/Float32Array. length))))
+
+#?(:clj
+   (def ^:private real-region-classes
+     "The primitive array classes a real-time JVM host hands in directly.
+
+  Computed once at load, so `real-region?` allocates nothing to ask the
+  question."
+     [(class (double-array 0)) (class (float-array 0))]))
+
+(defn- real-region?
+  "True for a primitive float/double region the host built itself.
+
+  A real-time host writes its regions in place, so the context may carry the
+  region *itself* rather than the named values this adapter would flatten into
+  one. Both are accepted; the difference is who owns the copy."
+  [value]
+  #?(:clj (boolean (some #(instance? % value) real-region-classes))
+     :cljs (or (instance? js/Float64Array value)
+               (instance? js/Float32Array value))))
 
 (defn check-live!
   "Throw when a destroyed instance is used; otherwise return `holder`.
@@ -83,16 +114,6 @@
   (check-live! holder)
   (apply (:invoke holder) args))
 
-(defn- real-region?
-  "True for a primitive float/double array: a region the host built itself.
-
-  A real-time host writes its regions in place, so the context may carry the
-  region *itself* rather than the named values this adapter would flatten into
-  one. Both are accepted; the difference is who owns the copy."
-  [value]
-  (or (instance? (class (double-array 0)) value)
-      (instance? (class (float-array 0)) value)))
-
 (defn- lane-region
   "Flatten a `{:lane-name values}` context map into the ABI's single lane region.
 
@@ -118,9 +139,7 @@
       (let [stride (long (:lane-stride abi))
             supplied (:lanes context)
             f64? (= :f64 (get-in abi [:precision]))
-            region (if f64?
-                     (double-array (* stride (count lanes)))
-                     (float-array (* stride (count lanes))))]
+            region (make-region f64? (* stride (count lanes)))]
         (doseq [{:keys [name offset required?]} lanes]
           ;; The ABI names a lane with a symbol, as it does a control, but accept
           ;; the keyword spelling too: a key that silently missed would publish
@@ -159,9 +178,7 @@
       (let [stride (long (:shared-stride abi))
             supplied (:shared context)
             f64? (= :f64 (get-in abi [:precision]))
-            region (if f64?
-                     (double-array (* stride (count shared)))
-                     (float-array (* stride (count shared))))
+            region (make-region f64? (* stride (count shared)))
             write! (if f64?
                      (fn [target at value]
                        (aset ^doubles target (int at) (double value)))

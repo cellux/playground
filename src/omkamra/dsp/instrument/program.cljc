@@ -9,137 +9,164 @@
   poly kernel, a stereo bus, a fused instrument kernel — without touching the
   source layer.
 
-  **The two halves have different worlds.** The *lowering* is JVM-side: it
-  captures `dsp/defn` definitions and compiles the voice through `synth-bundle`.
-  The *live host* is portable — it holds only primitive arrays and the pool API,
-  and drives the bus through a **bus kernel** — so it runs wherever a voice
-  `Kernel` and a bus kernel are, on the JVM or in the browser."
-  (:require #?(:clj [omkamra.dsp :as dsp])
-            #?(:clj [omkamra.dsp.graph :as graph])
-            #?(:clj [omkamra.dsp.hosts.jvm :as hosts])
-            #?(:clj [omkamra.dsp.synth.bundle :as bundle])
-            #?(:clj [omkamra.dsp.instrument :as instrument])
-            [omkamra.dsp.synth.pool :as pool]))
+  The post-mix chain and its lowering are portable: `bus-input` is captured with
+  the same `dsp/defn` macro on both sides, and the chain is folded through the
+  portable `omkamra.dsp.graph` primitives, so a browser lowers the same
+  definition the JVM does. What differs is where the kernels come from — the JVM
+  builds them from the compiled artifacts, a browser from the served bundle (see
+  `default-voice-kernel`).
 
-#?(:clj
-   (do
-     ;; ---------------------------------------------------------------------
-     ;; The post-mix chain, lowered (JVM: it captures a `dsp/defn` definition)
-     ;; ---------------------------------------------------------------------
+  **The live host** holds only primitive arrays and the pool API, and drives the
+  bus through a **bus kernel**, so it runs wherever a voice `Kernel` and a bus
+  kernel are, on the JVM or in the browser."
+  (:require [omkamra.dsp :as dsp]
+            [omkamra.dsp.graph :as graph]
+            [omkamra.dsp.instrument :as instrument]
+            [omkamra.dsp.synth.bundle :as bundle]
+            [omkamra.dsp.synth.pool :as pool]
+            #?(:clj [omkamra.dsp.hosts.jvm :as hosts]))
+  ;; `dsp/defn` is a macro: the JVM and the ClojureScript runtime share the
+  ;; `omkamra.dsp` name, so ClojureScript names the `.clj` side separately.
+  #?(:cljs (:require-macros [omkamra.dsp :as dsp])))
 
-     (dsp/defn bus-input
-       "The identity mono processor a post-mix chain starts from: the summed
-       voices, one output channel's worth."
-       [sample]
-       {:process {:controls []}}
-       sample)
+;; ---------------------------------------------------------------------
+;; The post-mix chain, lowered (captured with `dsp/defn` on both sides)
+;; ---------------------------------------------------------------------
 
-     (defn- control-declarations
-       "A processor's control declarations, keyed by name.
+(dsp/defn bus-input
+  "The identity mono processor a post-mix chain starts from: the summed
+  voices, one output channel's worth."
+  [sample]
+  {:process {:controls []}}
+  sample)
 
-       A `:process` says what *kind* of control each of its parameters is:
-       whether it is a per-frame lane (`:lane`, `:has-lane`), a shared variable,
-       a `:smooth` / `:slew` value, or carries a `:default`. A derived interface
-       has to carry those across, or a post-mix control silently loses the kind
-       it was declared with."
-       [processor]
-       (into {}
-             (map (fn [control] [(:name control) control]))
-             (get-in processor [:process :controls])))
+(defn- control-declarations
+  "A processor's control declarations, keyed by name.
 
-     (defn- chain-effect
-       "Wrap processor `bus` in processor `effect`, extending the interface with
-       the effect's controls.
+  A `:process` says what *kind* of control each of its parameters is:
+  whether it is a per-frame lane (`:lane`, `:has-lane`), a shared variable,
+  a `:smooth` / `:slew` value, or carries a `:default`. A derived interface
+  has to carry those across, or a post-mix control silently loses the kind
+  it was declared with."
+  [processor]
+  (into {}
+        (map (fn [control] [(:name control) control]))
+        (get-in processor [:process :controls])))
 
-       This is `comb/through` for a *processor*: `bus`'s first parameter is its
-       signal input, kept at the front, and the effect's controls (the symbols in
-       `arguments`) are appended. The body is `(effect (bus …) arguments…)`.
+(defn- chain-effect
+  "Wrap processor `bus` in processor `effect`, extending the interface with
+  the effect's controls.
 
-       Each control keeps the declaration it was written with, whether it came
-       from the accumulated bus or from the effect just wrapped. The declaration
-       has to reach the *entry* process: the derived body calls the effect, and
-       the effect evaluates its own controls, but the region a lane or a shared
-       control is read from belongs to the entry, so this is where the compiler
-       looks for it."
-       [bus effect arguments]
-       (let [bus-params (vec (graph/parameter-symbols bus))
-             effect-params (vec (rest (graph/parameter-symbols effect)))
-             ;; The source layer normalizes already; this keeps a hand-built value
-             ;; honest too, and it is idempotent.
-             arguments (mapv graph/normalize-control-argument arguments)]
-         (when (empty? bus-params)
-           (throw (ex-info "a post-mix chain needs a signal input" {:bus bus})))
-         (when-not (= (count effect-params) (count arguments))
-           (throw (ex-info "a post-mix effect's arguments do not match its parameters"
-                           {:effect (graph/definition-id effect)
-                            :parameters effect-params
-                            :arguments arguments})))
-         (let [added (vec (remove (set bus-params) (filter symbol? arguments)))
-               params (into bus-params added)
-               ;; The effect's declaration wins for a name it introduces; the
-               ;; bus's stands for a control an earlier stage contributed. The
-               ;; effect names its controls by its own *parameters*, while the
-               ;; chain names them by the arguments, so the two are paired
-               ;; positionally.
-               effect-declarations (control-declarations effect)
-               argument-declarations
-               (into {}
-                     (keep (fn [[parameter argument]]
-                             (when (symbol? argument)
-                               [(graph/normalize-control-name argument)
-                                (get effect-declarations parameter)]))
-                           (map vector effect-params arguments)))
-               declarations (merge (control-declarations bus)
-                                   argument-declarations)]
-           (graph/derived-definition
-            bus
-            (apply list (graph/definition-id effect)
-                   (graph/definition-call bus bus-params)
-                   arguments)
-            {:params params
-             :controls (mapv (fn [control]
-                               (merge (get declarations control) {:name control}))
-                             (vec (rest params)))}))))
+  This is `comb/through` for a *processor*: `bus`'s first parameter is its
+  signal input, kept at the front, and the effect's controls (the symbols in
+  `arguments`) are appended. The body is `(effect (bus …) arguments…)`.
 
-     (defn lower-bus
-       "Fold the instrument's post-mix chain into one mono processor definition,
-       or nil when there is no chain."
-       [value]
-       (let [effects (instrument/effects value)]
-         (when (seq effects)
-           (reduce (fn [bus {:keys [effect arguments]}]
-                     (chain-effect bus effect arguments))
-                   bus-input
-                   effects))))
+  Each control keeps the declaration it was written with, whether it came
+  from the accumulated bus or from the effect just wrapped. The declaration
+  has to reach the *entry* process: the derived body calls the effect, and
+  the effect evaluates its own controls, but the region a lane or a shared
+  control is read from belongs to the entry, so this is where the compiler
+  looks for it."
+  [bus effect arguments]
+  (let [bus-params (vec (graph/parameter-symbols bus))
+        effect-params (vec (rest (graph/parameter-symbols effect)))
+        ;; The source layer normalizes already; this keeps a hand-built value
+        ;; honest too, and it is idempotent.
+        arguments (mapv graph/normalize-control-argument arguments)]
+    (when (empty? bus-params)
+      (throw (ex-info "a post-mix chain needs a signal input" {:bus bus})))
+    (when-not (= (count effect-params) (count arguments))
+      (throw (ex-info "a post-mix effect's arguments do not match its parameters"
+                      {:effect (graph/definition-id effect)
+                       :parameters effect-params
+                       :arguments arguments})))
+    (let [added (vec (remove (set bus-params) (filter symbol? arguments)))
+          params (into bus-params added)
+          ;; The effect's declaration wins for a name it introduces; the
+          ;; bus's stands for a control an earlier stage contributed. The
+          ;; effect names its controls by its own *parameters*, while the
+          ;; chain names them by the arguments, so the two are paired
+          ;; positionally.
+          effect-declarations (control-declarations effect)
+          argument-declarations
+          (into {}
+                (keep (fn [[parameter argument]]
+                        (when (symbol? argument)
+                          [(graph/normalize-control-name argument)
+                           (get effect-declarations parameter)]))
+                      (map vector effect-params arguments)))
+          declarations (merge (control-declarations bus)
+                              argument-declarations)]
+      (graph/derived-definition
+       bus
+       (apply list (graph/definition-id effect)
+              (graph/definition-call bus bus-params)
+              arguments)
+       {:params params
+        :controls (mapv (fn [control]
+                          (merge (get declarations control) {:name control}))
+                        (vec (rest params)))}))))
 
-     ;; -------------------------------------------------------------------
-     ;; Lowering to a program
-     ;; -------------------------------------------------------------------
+(defn lower-bus
+  "Fold the instrument's post-mix chain into one mono processor definition,
+  or nil when there is no chain."
+  [value]
+  (let [effects (instrument/effects value)]
+    (when (seq effects)
+      (reduce (fn [bus {:keys [effect arguments]}]
+                (chain-effect bus effect arguments))
+              bus-input
+              effects))))
 
-     (defn compile-instrument
-       "Lower an instrument value to a program.
+;; -------------------------------------------------------------------
+;; Lowering to a program
+;; -------------------------------------------------------------------
 
-       The program is `{:dsp/kind :program, :bundle …, :bus …, :routes …}`: the
-       voice bundle from `synth-bundle` (artifact + runtime configuration) plus
-       the compiled mono bus (or nil), at one target and precision."
-       ([value] (compile-instrument value {}))
-       ([value compile-options]
-        (let [description (instrument/description value)
-              bundle (bundle/synth-bundle description compile-options)
-              target (:target (:artifact bundle))
-              precision (get-in bundle [:artifact :physical-type :precision])
-              bus (lower-bus value)
-              bus-artifact (when bus
-                             (dsp/compile bus {:target target
-                                               :precision precision
-                                               :entry :process}))]
-          {:dsp/kind :program
-           :id (:id description)
-           :target target
-           :bundle bundle
-           :bus bus-artifact
-           :effects (instrument/effects value)
-           :routes (:routes value)})))))
+(defn- bus-definitions
+  "The definitions a lowered chain reaches by name.
+
+  `bus-input` is the chain's identity root, and a folded chain calls it by its
+  qualified id. A JVM linker resolves it through the namespace it was defined in,
+  but ClojureScript has no runtime namespace resolution, so it is supplied here.
+  Supplying it on the JVM too is harmless: a supplied definition is the same
+  descriptor the linker would have found."
+  []
+  {(graph/definition-id bus-input) bus-input})
+
+(defn compile-instrument
+  "Lower an instrument value to a program.
+
+  The program is `{:dsp/kind :program, :bundle …, :bus …, :routes …}`: the
+  voice bundle from `synth-bundle` (artifact + runtime configuration) plus the
+  compiled mono bus (or nil), at one target and precision.
+
+  `:target` is required — a portable namespace must not name a world it is not
+  running in — so `synth-bundle` refuses a missing one. A JVM caller can name
+  `omkamra.dsp.hosts.jvm/compile-instrument`, which defaults it to `:jvm`."
+  ([value] (compile-instrument value {}))
+  ([value compile-options]
+   (let [compile-options (or compile-options {})
+         description (instrument/description value)
+         bundle (bundle/synth-bundle description compile-options)
+         target (:target (:artifact bundle))
+         precision (get-in bundle [:artifact :physical-type :precision])
+         bus (lower-bus value)
+         bus-artifact (when bus
+                        (dsp/compile bus
+                                     (cond-> {:target target
+                                              :precision precision
+                                              :entry :process
+                                              :definitions (bus-definitions)}
+                                       (:definitions compile-options)
+                                       (update :definitions merge
+                                               (:definitions compile-options)))))]
+     {:dsp/kind :program
+      :id (:id description)
+      :target target
+      :bundle bundle
+      :bus bus-artifact
+      :effects (instrument/effects value)
+      :routes (:routes value)})))
 
 ;; ---------------------------------------------------------------------------
 ;; The live instrument
@@ -313,8 +340,15 @@
 
   Takes effect on the next `render!`."
   [live lane values]
-  (when (empty? (:bus-lane-names live))
-    (throw (ex-info "the post-mix chain declares no lanes" {:lanes []})))
+  (let [names (:bus-lane-names live)]
+    (when (empty? names)
+      (throw (ex-info "the post-mix chain declares no lanes" {:lanes []})))
+    ;; Validate the name here so a typo fails as a `set-bus-lane!` error naming
+    ;; the declared lanes, rather than deeper in the kernel (CURRENT_STATUS bug
+    ;; 12).
+    (when-not (some #(= (clojure.core/name lane) (clojure.core/name %)) names)
+      (throw (ex-info "the post-mix chain declares no such lane"
+                      {:lane lane :lanes (vec names)}))))
   ((:write-lane! (:bus-kernel live)) lane values)
   nil)
 
@@ -341,15 +375,17 @@
   "Set a global post-mix control by name. It is a `:shared` parameter, so the
   voices read the same value. Takes effect on the next `render!`."
   [live control value]
+  ;; A post-mix control can be positional or land in the shared region; accept
+  ;; both, so a `:shared` bus control is no longer refused (CURRENT_STATUS bug
+  ;; 12).
   (let [names (:bus-control-names live)
-        index (first (keep-indexed (fn [position name]
-                                     (when (= (clojure.core/name control)
-                                              (clojure.core/name name))
-                                       position))
-                                   names))]
-    (when-not index
+        shared (:bus-shared-names live)
+        known? (some (fn [name]
+                       (= (clojure.core/name control) (clojure.core/name name)))
+                     (concat names shared))]
+    (when-not known?
       (throw (ex-info "the post-mix chain has no such control"
-                      {:control control :controls names})))
+                      {:control control :controls (into (vec names) shared)})))
     (set-parameter! live (keyword (clojure.core/name control)) value)))
 
 (defn- run-bus!

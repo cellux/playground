@@ -1,34 +1,34 @@
-#_{:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
 (ns omkamra.dsp.worklet-adapters.js
-  (:require [squint.defclass :refer [defclass]]
-            ["__OMKAMRA_DSP_KERNEL_URL__" :refer [createKernel]]))
+  (:require [squint.defclass :refer [defclass]]))
 
+;; The JavaScript base worklet processor (P14).
+;;
+;; A page loads this module with `audioWorklet.addModule`, then loads a
+;; per-artifact registration shim that subclasses `globalThis.__omkamraDspJsProcessor`,
+;; supplies `static get parameterDescriptors()`, and calls `registerProcessor`.
+;; The kernel itself is registered on `globalThis` by that shim and named by
+;; `kernelId` in the processor options, so this module imports nothing: a worklet
+;; blob module cannot resolve a root-relative import.
+;;
 ;; The adapter owns the boundary between an audio callback and a generated
 ;; kernel, and the two disagree about blocks in exactly one way: a callback hands
 ;; over an array of channel arrays (`outputs[0]`), while a kernel indexes the
 ;; channels it was compiled for (`output[1][frame]`, or `output[frame]` for a
 ;; mono kernel). So the adapter passes the callback's own arrays straight
-;; through — one channel array for a mono kernel, all of them otherwise — and
-;; the pool's planar block and the callback's block are the same thing.
-;;
-;; The kernel's shape comes from its artifact ABI, carried in processor options:
-;; `channels` is the width it writes, and `inputChannels` is 0 for a generator
-;; (which is what a voice is, D23), so the generated argument list is either
-;; `(output, frames, sampleRate, ...controls)` or
-;; `(input, output, frames, sampleRate, ...controls)`.
-;;
-;; One call per block, not one per channel: the kernel evaluates a frame once and
-;; writes every channel itself (D40). Channels the kernel does not write are
-;; silenced, and nothing is up-mixed — placing a mono voice in a stereo field is
-;; the voice's own business (`omkamra.dsp.library.effect/pan`).
+;; through: one channel array for a mono kernel, all of them otherwise.
 ;;
 ;; **Timestamped events (M1).** When the page connects a `MessagePort` and posts
 ;; `{frame, name, value}` events, the adapter buffers them in a preallocated
-;; typed array — the ingress queue — and, for a mono kernel, renders each block
-;; in sub-blocks split at the event frames, applying each control value at its
-;; exact frame. With no events the block is rendered in one kernel call exactly
-;; as before, so the event path is inert when unused. Stereo event dispatch is
-;; left for the planar-worklet slice.
+;; typed array and, for a mono kernel, renders each block in sub-blocks split at
+;; the event frames, applying each control value at its exact frame.
+
+(defn required
+  "`value`, or a thrown error naming a missing piece of ABI metadata.
+
+  A node built without the metadata the kernel needs must report *why* rather
+  than fail somewhere the page cannot see; the constructor's catch posts it."
+  [value message]
+  (if value value (throw (js/Error. message))))
 
 (defn- enqueue-event!
   "Buffer one `{frame, name, value}` event, if it names a known control and the
@@ -53,6 +53,118 @@
         (.postMessage (.-port this) #js {:type "events-ready"}))
     (enqueue-event! this data)))
 
+;; Public because the class body is opaque to clj-kondo: it is called only from
+;; the constructor. The parsing lives outside the class because Squint mis-names
+;; a `let` local that a `defclass` body *calls* or interpolates into a string
+;; (it emits the unmangled name); a top-level function does not hit that.
+(defn set-up!
+  "Parse the processor options, wire the processor's fields, and return the
+  kernel. A node created without processor options must report *why* it cannot
+  run rather than throw where nothing sees it; the constructor's catch posts it."
+  [this options]
+  (let [processor-options (or (.-processorOptions options) #js {})
+        control-names (required (aget processor-options "controlNames")
+                                "processorOptions.controlNames is missing")
+        control-defaults (required (aget processor-options "controlDefaults")
+                                   "processorOptions.controlDefaults is missing")
+        kernel-id (required (aget processor-options "kernelId")
+                            "processorOptions.kernelId is missing")
+        kernel-factory (required (aget js/globalThis kernel-id)
+                                 (str "no kernel is registered as " kernel-id))
+        kernel (kernel-factory)
+        input-channels (or (aget processor-options "inputChannels") 1)
+        channels (or (aget processor-options "channels") 1)
+        event-capacity (or (aget processor-options "eventCapacity") 1024)
+        ;; One audio callback's worth of frames. Web Audio renders a fixed 128
+        ;; (`renderQuantumSize`), and the host may say otherwise.
+        max-block-frames (or (aget processor-options "maxBlockFrames") 128)
+        ;; The generated ABI is (input?), output, frames, sample-rate, then the
+        ;; positional controls.
+        control-offset (+ 3 (if (pos? input-channels) 1 0))]
+    (set! (.-input-channels this) input-channels)
+    (set! (.-channels this) channels)
+    (set! (.-control-offset this) control-offset)
+    (set! (.-control-names this) control-names)
+    (set! (.-control-defaults this) control-defaults)
+    ;; Reuse this argument array on every process call, so a block allocates
+    ;; nothing.
+    (set! (.-process-args this)
+          (js/Array. (+ control-offset (.-length control-names))))
+    ;; One scratch block per channel, allocated once. Web Audio hands fresh
+    ;; typed arrays to every call, so a view over *them* cannot be preallocated;
+    ;; instead a sub-block is rendered at offset 0 of a scratch buffer and copied
+    ;; into the callback's own buffer at its intra-block offset, so no
+    ;; `.subarray` view is allocated per sub-block (P14).
+    (set! (.-scratch-out this)
+          (let [scratch #js []]
+            (dotimes [channel channels]
+              (aset scratch channel (js/Float32Array. max-block-frames)))
+            scratch))
+    (set! (.-scratch-in this)
+          (let [scratch #js []]
+            (dotimes [channel input-channels]
+              (aset scratch channel (js/Float32Array. max-block-frames)))
+            scratch))
+    ;; The event ingress queue: preallocated, so receiving an event never grows
+    ;; it.
+    (set! (.-event-capacity this) event-capacity)
+    (set! (.-event-frames this) (js/Float64Array. event-capacity))
+    (set! (.-event-controls this) (js/Int32Array. event-capacity))
+    (set! (.-event-values this) (js/Float64Array. event-capacity))
+    (set! (.-event-count this) 0)
+    (set! (.-event-pointer this) 0)
+    (set! (.-events-ready this) false)
+    ;; A control an event has set stays set across blocks; AudioParams must not
+    ;; clobber it on the next block's read.
+    (set! (.-event-set this) (js/Int8Array. (.-length control-names)))
+    (set! (.-control-index this)
+          (let [index #js {}]
+            (dotimes [control (.-length control-names)]
+              (aset index (aget control-names control) control))
+            index))
+    (set! (.-kernel this) kernel)
+    (set! (.-ready this) true)
+    (set! (.-onmessage (.-port this))
+          (fn [event]
+            (let [data (.-data event)]
+              (cond
+                ;; Report the *actual* state: a constructor that threw into the
+                ;; catch below leaves `ready` false, so an unconditional "ready"
+                ;; hid the failure from the page (CURRENT_STATUS bug 3).
+                (= "status" (.-type data))
+                (.postMessage (.-port this)
+                              #js {:type (cond (.-error this) "error"
+                                               (.-ready this) "ready"
+                                               :else "pending")
+                                   :message (when (.-error this)
+                                              (.-message (.-error this)))})
+
+                ;; Clear the latched event set and the ingress queue, and reseed
+                ;; the kernel's state, so a reset really returns the processor to
+                ;; its initial state (CURRENT_STATUS bug 3).
+                (= "reset" (.-type data))
+                (do (set! (.-event-count this) 0)
+                    (set! (.-event-pointer this) 0)
+                    (when (.-event-set this)
+                      (.fill (.-event-set this) 0))
+                    (let [kernel (.-kernel this)
+                          reset (when kernel (.-reset kernel))]
+                      (when reset (.call reset kernel)))
+                    (.postMessage (.-port this) #js {:type "reset"}))
+
+                ;; The page transfers one end of a MessageChannel here; the worker
+                ;; holds the other.
+                (= "connect" (.-type data))
+                (let [port (aget (.-ports event) 0)]
+                  (set! (.-onmessage port)
+                        (fn [message]
+                          (handle-event! this (.-data message))))
+                  (set! (.-event-port this) port))
+
+                :else
+                (handle-event! this data)))))
+    kernel))
+
 (defclass DSPKernelProcessor
   (extends AudioWorkletProcessor)
   (constructor [this options]
@@ -62,73 +174,14 @@
                ;; that never answers. Posting it means `worklet-ready` rejects
                ;; with the reason instead of timing out (F5).
                (try
-                 ;; A node created without processor options must fall back to the
-                 ;; adapter's defaults rather than throw where nothing reports it.
-                 (let [processor-options (or (.-processorOptions options) #js {})
-                       control-names (or (aget processor-options "controlNames")
-                                         #js ["coefficient"])
-                       control-defaults (or (aget processor-options "controlDefaults")
-                                            #js [0.5])
-                       input-channels (or (aget processor-options "inputChannels") 1)
-                       channels (or (aget processor-options "channels") 1)
-                       event-capacity (or (aget processor-options "eventCapacity") 1024)
-                       ;; The generated ABI is (input?), output, frames,
-                       ;; sample-rate, then the positional controls.
-                       control-offset (+ 3 (if (pos? input-channels) 1 0))]
-                   (set! (.-input-channels this) input-channels)
-                   (set! (.-channels this) channels)
-                   (set! (.-control-offset this) control-offset)
-                   (set! (.-control-names this) control-names)
-                   (set! (.-control-defaults this) control-defaults)
-                   ;; Reuse this argument array on every process call, so a block
-                   ;; allocates nothing.
-                   (set! (.-process-args this)
-                         (js/Array. (+ control-offset (.-length control-names))))
-                   ;; The event ingress queue: preallocated, so receiving an event
-                   ;; never grows it.
-                   (set! (.-event-capacity this) event-capacity)
-                   (set! (.-event-frames this) (js/Float64Array. event-capacity))
-                   (set! (.-event-controls this) (js/Int32Array. event-capacity))
-                   (set! (.-event-values this) (js/Float64Array. event-capacity))
-                   (set! (.-event-count this) 0)
-                   (set! (.-event-pointer this) 0)
-                   (set! (.-events-ready this) false)
-                   ;; A control an event has set stays set across blocks; AudioParams
-                   ;; must not clobber it on the next block's read.
-                   (set! (.-event-set this) (js/Int8Array. (.-length control-names)))
-                   (set! (.-control-index this)
-                         (let [index #js {}]
-                           (dotimes [control (.-length control-names)]
-                             (aset index (aget control-names control) control))
-                           index)))
-                 (set! (.-kernel this) (createKernel))
-                 (set! (.-ready this) true)
-                 (set! (.-onmessage (.-port this))
-                       (fn [event]
-                         (let [data (.-data event)]
-                           (cond
-                             (= "status" (.-type data))
-                             (.postMessage (.-port this) #js {:type "ready"})
-
-                             ;; The page transfers one end of a MessageChannel here;
-                             ;; the worker holds the other.
-                             (= "connect" (.-type data))
-                             (let [port (aget (.-ports event) 0)]
-                               (set! (.-onmessage port)
-                                     (fn [message]
-                                       (handle-event! this (.-data message))))
-                               (set! (.-event-port this) port))
-
-                             :else
-                             (handle-event! this data)))))
+                 (set-up! this options)
                  (catch :default e
+                   (set! (.-error this) e)
                    (.postMessage (.-port this)
                                  #js {:type "error"
                                       :message (str "processor options: "
                                                     (.-message e))}))))
   Object
-  (^:static ^:get parameterDescriptors [this]
-                                       (js* "__OMKAMRA_DSP_PARAMETER_DESCRIPTORS__"))
   (process [this inputs outputs parameters]
            (let [input-channels (aget inputs 0)
                  output-channels (aget outputs 0)]
@@ -167,10 +220,20 @@
                               (.-events-ready this)
                               (pos? (.-event-count this)))
                        ;; Split the block at the buffered event frames and apply
-                       ;; each control value at its exact frame.
+                       ;; each control value at its exact frame. The sub-block is
+                       ;; rendered at offset 0 of a preallocated scratch buffer
+                       ;; and copied into the callback's own output at its
+                       ;; intra-block offset, so no view is allocated per
+                       ;; sub-block (P14).
                        (let [base currentFrame
                              out (aget output-channels 0)
+                             input-wanted (pos? input-channels-wanted)
+                             input-buffer (when input-wanted
+                                            (aget input-channels 0))
                              end (+ base frames)
+                             scratch-out (aget (.-scratch-out this) 0)
+                             scratch-in (when input-wanted
+                                          (aget (.-scratch-in this) 0))
                              event-frames (.-event-frames this)
                              event-controls (.-event-controls this)
                              event-values (.-event-values this)
@@ -196,12 +259,31 @@
                                    next (if (and (< pointer count)
                                                  (< (aget event-frames pointer) end))
                                           (aget event-frames pointer)
-                                          end)]
-                               (aset process-args 0
-                                     (.subarray out (- frame base) (- next base)))
-                               (aset process-args 1 (- next frame))
-                               (aset process-args 2 sampleRate)
+                                          end)
+                                   length (- next frame)
+                                   offset (- frame base)]
+                               ;; Stage the input sub-block at the scratch's base,
+                               ;; so the kernel renders it as the whole block.
+                               (when input-wanted
+                                 (dotimes [index length]
+                                   (aset scratch-in index
+                                         (aget input-buffer (+ offset index)))))
+                               ;; The kernel's ABI: the input buffer (when it has
+                               ;; one), then the output, the frame count, and the
+                               ;; sample rate.
+                               (if input-wanted
+                                 (do (aset process-args 0 scratch-in)
+                                     (aset process-args 1 scratch-out)
+                                     (aset process-args 2 length)
+                                     (aset process-args 3 sampleRate))
+                                 (do (aset process-args 0 scratch-out)
+                                     (aset process-args 1 length)
+                                     (aset process-args 2 sampleRate)))
                                (.apply (.-process kernel) kernel process-args)
+                               ;; ...and copy the rendered sub-block back into the
+                               ;; callback's own output at its offset.
+                               (dotimes [index length]
+                                 (aset out (+ offset index) (aget scratch-out index)))
                                (recur next pointer)))))
                        ;; No events: one kernel call for the whole block.
                        (let [output (if (= 1 channels)
@@ -226,5 +308,7 @@
                        (.fill (aget output-channels (+ channels channel)) 0))
                      true)))))))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
-(registerProcessor "__OMKAMRA_DSP_PROCESSOR_NAME__" DSPKernelProcessor)
+;; The base class is published, not registered: a per-artifact shim subclasses it
+;; with the artifact's `parameterDescriptors` and registers the subclass, which is
+;; what lets one served base serve every kernel (P14).
+(aset js/globalThis "__omkamraDspJsProcessor" DSPKernelProcessor)

@@ -14,11 +14,13 @@
   where the JVM falls back to `requiring-resolve`. And compilation goes through
   `omkamra.dsp/compile`, which is each world's own face of the pipeline.
 
-  `:target` defaults to `:jvm`, the world this assembler was written for. It is
-  deliberately present: the descriptor's own default is `:interpreter`, so a
-  bundle must not fall through to it. A browser caller always passes the target
-  it compiles for."
+  `:target` is **required**. The descriptor's own default is `:interpreter`, so a
+  bundle that fell through to it would silently produce a reference artifact for
+  a caller that meant `:jvm`; and a portable namespace must not name a world it
+  is not running in. JVM callers default it in `omkamra.dsp.hosts.jvm` (the
+  JVM's own facade), never here."
   (:require [omkamra.dsp :as dsp]
+            [omkamra.dsp.capabilities :as capabilities]
             [omkamra.dsp.combinators :as comb]
             [omkamra.dsp.synth :as synth]))
 
@@ -71,7 +73,12 @@
   the voice and its calls, as it does for `dsp/compile`."
   ([description] (synth-bundle description {}))
   ([description compile-options]
-   (let [normalized (synth/normalize-description description)
+   (let [target (or (:target compile-options)
+                    (throw (ex-info "a synth bundle requires an explicit :target"
+                                    {:dsp/error :unsupported-option
+                                     :option :target
+                                     :supported capabilities/target-set})))
+         normalized (synth/normalize-description description)
          definition (get-in normalized [:voice :definition])
          resolved (resolve-voice definition compile-options)
          containment (get compile-options :containment :reset)
@@ -89,11 +96,9 @@
                                   {:fusion options}))
                     {:slots slots
                      :guard (not (false? (:guard options)))}))
-         base-artifact (dsp/compile resolved
-                                    (assoc (merge {:target :jvm}
-                                                  (dissoc compile-options
-                                                          :containment :fusion))
-                                           :entry :process))
+         base-options (assoc (dissoc compile-options :containment :fusion)
+                             :target target)
+         base-artifact (dsp/compile resolved (assoc base-options :entry :process))
          abi (:abi base-artifact)
          ;; The specials a *pool* reads per voice are the voice's, from the base
          ;; artifact: a fused slot publishes the same set (asserted below), so
@@ -130,10 +135,7 @@
                     (dsp/compile (comb/poly voice
                                             {:count (:slots fusion)
                                              :per-slot per-slot})
-                                 (assoc (merge {:target :jvm}
-                                               (dissoc compile-options
-                                                       :containment :fusion))
-                                        :entry :process))
+                                 (assoc base-options :entry :process))
                     base-artifact)
          ;; A callee may publish a special (M6 seam 4), so a fused slot carries
          ;; the voice's `:activity`. Every slot must carry the same set the base

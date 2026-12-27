@@ -13,8 +13,8 @@
   instantiates the module, which is why the kernel takes a `WebAssembly.Module`
   rather than bytes."
   (:require [goog.object :as gobj]
-            [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.kernels.mixing :as mixing]
+            [omkamra.dsp.kernels.pool-support :as support]
             [omkamra.dsp.kernels.regions :as regions]
             [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.synth.pool :as pool]))
@@ -67,6 +67,8 @@
                 (js/Float64Array. (.-buffer memory) byte-offset 1)
                 (js/Float32Array. (.-buffer memory) byte-offset 1))))))
 
+(declare copy-region!)
+
 (defn wasm-kernel
   "A `Kernel` over a Wasm kernel module.
 
@@ -91,29 +93,20 @@
          control-count (clojure.core/count (:controls abi))
          ;; A fused instance holds `slots` voices, one per call site; a plain
          ;; kernel holds one (M6).
-         slots (long (or (:slots mapping) 1))
-         _ (when (and mapping
-                      (not= slots (clojure.core/count (:call-partitions abi))))
-             (throw (ex-info (str "a fused voice's slot count must be the number"
-                                  " of call sites the process has, or a slot cannot"
-                                  " be reset on its own")
-                             {:slots slots
-                              :partitions (clojure.core/count (:call-partitions abi))})))
+         slots (support/fused-slots mapping)
+         _ (support/check-fusion! (:call-partitions abi) mapping slots)
          element-bytes (long (:element-bytes memory-layout))
          frame-capacity (long (:frame-capacity memory-layout))
-         output-offset (long (:output-offset memory-layout 0))
+         output-offset (long (get-in memory-layout [:regions :output :offset] 0))
          channel-stride (long (:channel-stride memory-layout))
          state-offset (long (get-in memory-layout [:regions :state :offset] 0))
          state-bytes (long (get-in memory-layout [:regions :state :bytes] 0))
          state-layout (:state-layout memory-layout)
          specials (mixing/special-order (:special-slots abi))
          ;; A fused slot publishes the voice's specials from its own call
-         ;; partition (M6 seam 4), in slot order, ascending bit; `create-voice`
-         ;; turns each into a view into the instance's memory.
-         partition-specials (when mapping
-                              (mapv (fn [partition]
-                                      (vec (sort-by :bit (:specials partition))))
-                                    (:call-partitions abi)))
+         ;; partition (M6 seam 4), in ascending-bit order; `create-voice` turns
+         ;; each into a view into the instance's memory.
+         partition-specials (support/partition-specials (:call-partitions abi))
          ;; The byte range of each slot's call partition in the state region
          ;; (M6a, seam 3): a Wasm instance owns its memory, so a per-slot reset
          ;; copies this range back from the instance's initial state, exactly as
@@ -147,47 +140,24 @@
                                                                    (long element-bytes))))
                                                            entries))})))
                                   (:call-partitions abi)))
-         ;; The base -> fused control table, one row per slot (M6). A plain kernel
-         ;; has one identity row, so the write path is the same loop either way.
-         base-count (if mapping (clojure.core/count (:hoisted mapping)) control-count)
-         slot-rows (if mapping
-                     (mapv (fn [slot]
-                             (mapv (fn [position]
-                                     (long (fusion/fused-position mapping slot position)))
-                                   (range base-count)))
-                           (range slots))
-                     [(vec (range control-count))])
+         ;; The base -> fused control table, one row per slot (M6); a plain
+         ;; kernel's single identity row makes the write path one loop either way.
+         slot-rows (support/slot-rows mapping control-count)
          ;; A Wasm instance owns its memory, so the lane region is already per
-         ;; voice: `mix-voice!` used to copy the pool's shared region into each
-         ;; instance, and now the voice's own region *is* that view, written
-         ;; directly (M4c).
-         lane-stride (long (or (:lane-stride abi) 0))
-         lane-layout (into {}
-                           (map (clojure.core/fn [lane]
-                                  [(clojure.core/name (:name lane))
-                                   (long (:offset lane))]))
-                           (:lanes abi))
-         lane-count (clojure.core/count lane-layout)
-         ;; A fused instance renders every slot in one call, so its one region
-         ;; holds a slice per slot and the voice's slot says which (F4).
-         lane-slots (long (or (:lane-slots abi) 1))
+         ;; voice: the voice's own region *is* that view, written directly
+         ;; (M4c). The shared region is the *pool's*: one host-side master,
+         ;; copied into each instance's own region before it runs (M5).
+         {:keys [lane-stride lane-layout lane-count lane-slots
+                 shared-stride shared-layout shared-count]}
+         (support/region-shape abi)
          lanes-offset (long (get-in memory-layout [:regions :lanes :offset] 0))
-         ;; The shared region is the *pool's*: one host-side master, copied into
-         ;; each instance's own region before it runs, because a Wasm instance
-         ;; owns its memory (M5). It has the lane region's shape.
-         shared-stride (long (or (:shared-stride abi) 0))
-         shared-layout (into {}
-                             (map (clojure.core/fn [control]
-                                    [(clojure.core/name (:name control))
-                                     (long (:offset control))]))
-                             (:shared abi))
-         shared-count (clojure.core/count shared-layout)
          shared-offset (long (get-in memory-layout [:regions :shared :offset] 0))
          shared-region (when (pos? shared-count)
                          (numbers/real-array f64? (* shared-stride shared-count)))
-         lane-slot (when (pos? lane-count) (+ 3 control-count))
-         shared-slot (when (pos? shared-count)
-                       (+ 3 control-count (if (pos? lane-count) 1 0)))
+         ;; Where each region sits in the generated argument list: the output,
+         ;; frames, sample-rate and the controls, then the regions.
+         {:keys [lane-slot shared-slot]}
+         (support/argument-slots 3 control-count lane-count shared-count)
          ;; Every voice is its own instance, so the key is creation order (M6); a
          ;; fused instance makes `slots` handles share one, and `current` is that
          ;; instance while its handles are being created.
@@ -317,27 +287,21 @@
              (throw (ex-info "this DSP voice declares no such shared control"
                              {:control control
                               :controls (vec (sort (keys shared-layout)))})))
-           (let [length (min (numbers/value-length values) shared-stride)]
-             (dotimes [index length]
-               (aset shared-region (+ offset index)
-                     (js/Number (numbers/value-at values index)))))))
+           (regions/write-region! shared-region offset shared-stride values f64?)))
        (write-voice-lane! [_ voice lane values]
          (let [key (if (string? lane) lane (clojure.core/name lane))
                lane-offset (get lane-layout key)]
            (when-not lane-offset
              (throw (ex-info "this DSP voice declares no such lane"
                              {:lane lane :lanes (vec (sort (keys lane-layout)))})))
-           ;; A fused instance holds one slice per slot, so a voice's lane belongs
-           ;; to the slice its slot *is* (F4); a plain voice has no slot.
+           ;; A fused instance holds one slice per slot, so a voice's lane is
+           ;; written into the slice its slot *is* (F4); a plain voice has no
+           ;; slot, and its kernel has one slice. The voice's own region is a
+           ;; view into its linear memory, so this writes the values where the
+           ;; module already reads them.
            (let [offset (+ (long lane-offset)
-                           (* (long (or (:slot voice) 0)) lane-stride lane-count))
-                 length (min (numbers/value-length values) lane-stride)
-                 ;; The voice's own region is a view into its linear memory, so
-                 ;; this writes the values where the module already reads them.
-                 target (:lanes voice)]
-             (dotimes [index length]
-               (aset target (+ offset index)
-                     (js/Number (numbers/value-at values index)))))))
+                           (* (long (or (:slot voice) 0)) lane-stride lane-count))]
+             (regions/write-region! (:lanes voice) offset lane-stride values f64?))))
        (read-specials! [_ voice target]
          (let [views (:specials voice)]
            (dotimes [position (clojure.core/count views)]
@@ -349,14 +313,9 @@
          (when (pos? shared-count)
            ;; The module reads its own memory, so hand it this voice's copy of the
            ;; pool's region. Only the frames about to be rendered can be read, so
-           ;; only those are copied — one `frames`-long run per slice.
-           (let [target (:shared voice)
-                 master shared-region
-                 frames (js/Math.min frames shared-stride)]
-             (dotimes [slice shared-count]
-               (let [base (* slice shared-stride)]
-                 (dotimes [index frames]
-                   (aset target (+ base index) (aget master (+ base index))))))))
+           ;; only those are copied — one `frames`-long run per slice (M5).
+           (copy-region! (:shared voice) shared-region shared-stride shared-count
+                         frames))
          (let [arguments (:arguments voice)]
            (aset arguments 0 output-offset)
            (aset arguments 1 frames)
@@ -402,24 +361,20 @@
         input-offset (long (get-in memory-layout [:regions :input :offset] 0))
         output-offset (long (get-in memory-layout [:regions :output :offset] 0))
         control-count (clojure.core/count (:controls abi))
-        lane-stride (long (or (:lane-stride abi) 0))
-        lane-layout (regions/region-layout (:lanes abi))
-        lane-count (clojure.core/count lane-layout)
+        {:keys [lane-stride lane-layout lane-count
+                shared-stride shared-layout shared-count]}
+        (support/region-shape abi)
         lanes-offset (long (get-in memory-layout [:regions :lanes :offset] 0))
         lane-region (when (pos? lane-count)
                       (numbers/real-array f64? (* lane-stride lane-count)))
-        shared-stride (long (or (:shared-stride abi) 0))
-        shared-layout (regions/region-layout (:shared abi))
-        shared-count (clojure.core/count shared-layout)
         shared-offset (long (get-in memory-layout [:regions :shared :offset] 0))
         shared-region (when (pos? shared-count)
                         (numbers/real-array f64? (* shared-stride shared-count)))
         ;; Where each region sits in the generated argument list: the input, the
         ;; output, frames and the sample rate, then the controls, then the
         ;; regions — which for Wasm are this instance's own region offsets.
-        lane-slot (when (pos? lane-count) (+ 4 control-count))
-        shared-slot (when (pos? shared-count)
-                      (+ 4 control-count (if (pos? lane-count) 1 0)))]
+        {:keys [lane-slot shared-slot]}
+        (support/argument-slots 4 control-count lane-count shared-count)]
     {:create-bus
      (clojure.core/fn []
        (let [instance (js/WebAssembly.Instance. module)
@@ -427,13 +382,19 @@
              memory (gobj/get exports "memory")
              arguments (js/Array. (+ 4 control-count
                                      (if (pos? lane-count) 1 0)
-                                     (if (pos? shared-count) 1 0)))]
+                                     (if (pos? shared-count) 1 0)))
+             reset (gobj/get exports "reset")]
+         ;; A WebAssembly module's memory is instantiated zeroed: the generated
+         ;; `reset` export is what seeds the state from the IR's initial values
+         ;; (D59). Unlike the voice kernel, the bus kernel used to skip it, so a
+         ;; bus stage with a non-zero initializer started at zero.
+         (when reset (reset))
          (when lane-slot (aset arguments lane-slot lanes-offset))
          (when shared-slot (aset arguments shared-slot shared-offset))
          {:instance instance
           :memory memory
           :process (gobj/get exports "process")
-          :reset (gobj/get exports "reset")
+          :reset reset
           :input-view (real-view memory f64? input-offset frame-capacity)
           :output-view (real-view memory f64? output-offset frame-capacity)
           :lanes (when (pos? lane-count)

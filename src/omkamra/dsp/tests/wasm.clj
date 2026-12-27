@@ -9,11 +9,19 @@
             [omkamra.dsp.targets.wasm :as wasm-backend]))
 
 (deftest wasm-backend-emits-wat-and-abi
-  (let [{:keys [wat module memory] :as artifact}
+  (let [{:keys [wat memory exports] :as artifact}
         (dsp/compile one-pole {:target :wasm :entry :process})]
     (is (= :wasm (:target artifact)))
-    (is (= {:format :wat :exports [:memory :init :reset :process]}
-           (select-keys module [:format :exports])))
+    ;; One canonical shape (P14): the layout lives once, in `:memory`, through
+    ;; `:regions`; the redundant `:module`/`:metadata`/`:wasm-abi` copies and the
+    ;; flat `:input-offset`/`:output-offset`/`:lanes-offset` keys are gone.
+    (is (= [:memory :init :reset :process] exports))
+    (is (not (contains? artifact :module)))
+    (is (not (contains? artifact :metadata)))
+    (is (not (contains? artifact :wasm-abi)))
+    (is (not (contains? memory :input-offset)))
+    (is (not (contains? memory :output-offset)))
+    (is (not (contains? memory :lanes-offset)))
     (is (= {:page-size 65536
             :initial-pages 1
             :element-type :f32
@@ -21,19 +29,19 @@
             :alignment 4
             :frame-capacity 1024
             :channel-stride 4096
-            :input-offset 0
-            :output-offset 4096
             :required-bytes 8196}
            (select-keys memory [:page-size :initial-pages :element-type
                                 :element-bytes :alignment :frame-capacity
-                                :channel-stride :input-offset :output-offset
-                                :required-bytes])))
+                                :channel-stride :required-bytes])))
     (is (= {:offset 0 :channels 1 :frame-capacity 1024 :bytes 4096
             :alignment 4 :storage :linear-memory}
            (get-in memory [:regions :input])))
+    (is (= {:offset 4096 :channels 1 :frame-capacity 1024 :bytes 4096
+            :alignment 4 :storage :linear-memory}
+           (get-in memory [:regions :output])))
     (is (= {:alignment 4 :storage :linear-memory :offset 8192 :bytes 4 :count 1}
            (get-in memory [:regions :state])))
-    (is (= :wasm-process (get-in artifact [:wasm-abi :kind])))
+    (is (= :linear-memory (:state-storage artifact)))
     (is (str/starts-with? wat "(module "))
     (is (str/includes? wat "(export \"init\")"))
     (is (str/includes? wat "(export \"reset\")"))
@@ -360,3 +368,33 @@
         "a zero element of the same array is not")
     ;; half, -0.0, flag, count, and two of the array's three elements.
     (is (= 6 (count (re-seq #"\.store" init))))))
+
+(defn- int-min-chain
+  "`(min (min … 3) 3)`, nested `n` deep, with a leaf of the input sample."
+  [n]
+  (if (zero? n)
+    '(float->int sample)
+    (list 'min (int-min-chain (dec n)) 3)))
+
+(deftest wasm-evaluates-a-duplicated-integer-operand-once
+  ;; Bug 14. An integer `min`/`max` is a `select` whose condition compares the
+  ;; same operands, and the guard around integer `/` reads its divisor twice, so
+  ;; the old expansion emitted each operand at least twice: a chain of `n` mins
+  ;; emitted 2^n copies of the innermost expression. `local.tee` evaluates each
+  ;; operand once into a scratch local, so the module grows with `n`.
+  (let [definition (fn [n]
+                     {:dsp/kind :function
+                      :name 'wasm-int-min-chain
+                      :params [{:name 'sample :type :float}]
+                      :process {:input :sample}
+                      :return-type :float
+                      :body [(list 'int->float (int-min-chain n))]})
+        wat (fn [n] (:wat (dsp/compile (definition n)
+                                       {:target :wasm :entry :process
+                                        :precision :f32})))]
+    (is (= 8 (count (re-seq #"i32\.lt_s" (wat 8))))
+        "one comparison per level, not two per nested level")
+    (is (= 16 (count (re-seq #"local\.tee" (wat 8))))
+        "each level stores both operands once")
+    (is (< (count (wat 12)) (* 4 (count (wat 6))))
+        "doubling the depth less than doubles the module")))

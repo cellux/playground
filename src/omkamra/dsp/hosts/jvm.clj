@@ -91,7 +91,10 @@
   the browser, and `omkamra.dsp.synth.bundle/synth-bundle` is what travels to it."
   ([description] (compile-synth description {}))
   ([description compile-options]
-   (let [compiled (bundle/synth-bundle description compile-options)]
+   ;; The JVM world is the one place a synth bundle's `:target` may default:
+   ;; `synth/bundle` itself is portable and requires it explicitly.
+   (let [compiled (bundle/synth-bundle description
+                                       (merge {:target :jvm} compile-options))]
      (assoc compiled
             :kernel (host-kernel (:artifact compiled)
                                  {:containment (:containment compiled)
@@ -101,3 +104,16 @@
   "Create the live pool for a compiled synth."
   [bundle]
   (pool/voice-pool (:runtime bundle) (:kernel bundle)))
+
+(defn compile-instrument
+  "Lower an instrument value to a program for the JVM world.
+
+  The JVM world is the one place an instrument's `:target` may default:
+  `omkamra.dsp.instrument.program/compile-instrument` is portable and requires it
+  explicitly. The program namespace is resolved on first use rather than
+  required: it names this namespace's kernels, so a static require would be a
+  cycle."
+  ([value] (compile-instrument value {}))
+  ([value compile-options]
+   ((requiring-resolve 'omkamra.dsp.instrument.program/compile-instrument)
+    value (merge {:target :jvm} compile-options))))

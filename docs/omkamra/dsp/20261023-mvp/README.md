@@ -29,7 +29,7 @@ work only happened to write them down first.
 | `TRAPS.md` | "what will happen to me?" — `T1`, `T2`, …, the toolchain facts that ambush you |
 | `AGENTS.md` | the agent's entry point: the dev server, feature discovery, the reload workflow |
 
-`src/omkamra/dsp/docs/modulation.md` is outside the set for a different reason: it is
+`docs/omkamra/dsp/20261023-mvp/MODULATION.md` is outside the set for a different reason: it is
 the idea file `MODULATION.md` grew from, kept as the record of where the design began.
 
 ## Conventions

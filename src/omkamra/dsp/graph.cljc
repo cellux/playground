@@ -10,7 +10,8 @@
   it carries the wrapped value's interface and records that value in
   `:dsp/dependencies`, so a derived value links even when its callee is an
   anonymous `dsp/fn` with no Var to resolve (D37). The static graph is assembled
-  in Clojure and crosses into the compiler once, at `dsp/link` (D38).")
+  in Clojure and crosses into the compiler once, at `dsp/link` (D38)."
+  (:require [omkamra.dsp.names :as names]))
 
 (defn definition-id
   "The fully-qualified id of a definition, as the linker computes it.
@@ -99,7 +100,7 @@
    (let [{:keys [params controls]} overrides
          id (definition-id voice)]
      (cond-> (assoc voice
-                    :name (gensym "dsp-fn-")
+                    :name (names/fresh "dsp-fn-")
                     :body [body]
                     :state nil
                     :resolution {:aliases {} :refers {}}

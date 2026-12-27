@@ -368,8 +368,8 @@
   minus `:only`. Timing is machine-dependent, so this reports numbers and never
   passes or fails; the page's own loop is the measurement, this is only the driver."
   ([voices] (bench! voices {}))
-  ([voices {:keys [headless timeout server? executable-path]
-            :or {headless true timeout 60000 server? true}}]
+  ([voices {:keys [headless timeout server? executable-path views]
+            :or {headless true timeout 60000 server? true views []}}]
    (let [base (if server? (ensure-server!) (server-url))
          url (str base testbed-path "?autorun=0")
          launch-options (cond-> {:headless headless}

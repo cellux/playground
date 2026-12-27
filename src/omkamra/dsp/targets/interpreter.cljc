@@ -257,6 +257,21 @@
   [x]
   (if (neg? x) (math-ceil x) (math-floor x)))
 
+(defn saturating-int
+  "Narrow a float to int32 the way `:float->int :saturating` defines it.
+
+  `NaN` is 0; `-Inf` and anything at or below `INT_MIN` is `INT_MIN`; `+Inf` and
+  anything at or above `INT_MAX` is `INT_MAX`; everything else truncates toward
+  zero. This is the reference every code-generating target must match bit for
+  bit (\u00a72). The JVM bytecode's `d2i`/`f2i` already do exactly this."
+  [value]
+  (let [x (double value)]
+    (cond
+      (not= x x) 0
+      (<= x -2147483648.0) -2147483648
+      (>= x 2147483647.0) 2147483647
+      :else (int32 (truncate x)))))
+
 ;; Reference semantics for primitive builtins. This was a multimethod dispatched
 ;; on `[operator type]`, but that allocated a dispatch vector and a `mapv` of
 ;; arguments on every builtin evaluation -- 24% of the interpreter's allocation
@@ -705,8 +720,14 @@
     :binary (evaluate-binary (:type expression) (:operator expression)
                              (evaluate-expression (:left expression) locals context)
                              (evaluate-expression (:right expression) locals context))
-    :convert (coerce-value (:type expression)
-                           (evaluate-expression (:value expression) locals context))
+    :convert (if (= :float->int (:operator expression))
+               ;; The narrowing policy is a compiler option, but the interpreter
+               ;; is the reference and only serves `:saturating` (\u00a72).
+               (saturating-int (evaluate-expression (:value expression)
+                                                    locals context))
+               (coerce-value (:type expression)
+                             (evaluate-expression (:value expression)
+                                                  locals context)))
     :compare (evaluate-comparison
               (:operator expression)
               (evaluate-expression (:left expression) locals context)

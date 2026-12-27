@@ -47,8 +47,9 @@
             :optimize false
             :loop-bound nil
             :frame-capacity 1024
-            :wasm-math :polynomial}
-           (:options artifact))))
+            :float->int :saturating}
+           (:options artifact))
+        "the interpreter serves no :wasm-math, so the default is not carried"))
 
   (testing "the declared frame capacity is part of the option contract"
     ;; A host renders blocks of frames, so the longest block it may render is
@@ -126,6 +127,16 @@
          #"it serves :wasm-math :polynomial at :f64, not :table"
          (dsp/compile gain {:target :wasm :entry :process :precision :f64
                             :wasm-math :table}))))
+  (testing "a target that declares no :wasm-math refuses an explicit request"
+    ;; The old check only ran when the target declared `:wasm-math`, so an
+    ;; explicit request on JVM, JS, or the interpreter was silently ignored
+    ;; (CURRENT_STATUS bug 9).
+    (doseq [target [:interpreter :jvm :js]]
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"it serves :wasm-math"
+           (dsp/compile gain {:target target :entry :process :wasm-math :table}))
+          (name target))))
   (testing "Wasm serves the process entry only"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
@@ -152,6 +163,30 @@
     ;; A definition declaring something its target does serve is fine.
     (is (= :none (:checks (:options (dsp/compile explicit-gain
                                                  {:target :js :entry :process})))))))
+
+(deftest float-to-int-is-a-closed-option
+  (testing "the default is the bitwise-exact mode"
+    (is (= :saturating (:float->int (:options (dsp/compile gain)))))
+    (is (= :native (:float->int (:options (dsp/compile gain {:target :jvm
+                                                             :entry :process
+                                                             :float->int :native}))))))
+  (testing "an unknown mode is an unsupported option, not an invalid shape"
+    (let [data (try (dsp/compile gain {:target :jvm :float->int :bogus})
+                    nil
+                    (catch clojure.lang.ExceptionInfo error (ex-data error)))]
+      (is (= :unsupported-option (:dsp/error data)))
+      (is (= :float->int (:option data)))))
+  (testing "the interpreter cannot emit the native fast path"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo
+         #"it serves :float->int :saturating, not :native"
+         (dsp/compile gain {:target :interpreter :entry :process
+                            :float->int :native})))
+    ;; The positive twin: the exact mode is served, so the refusal above is
+    ;; about `:native` and not about `:float->int` entirely.
+    (is (= :saturating (:float->int (:options (dsp/compile gain {:target :interpreter
+                                                                 :entry :process
+                                                                 :float->int :saturating})))))))
 
 (deftest state-and-process-validation
   (let [normalized (descriptor/normalize

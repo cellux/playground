@@ -8,10 +8,10 @@
             [omkamra.dsp.harness.catalog :as catalog]
             [omkamra.dsp.harness.conformance :as conformance]
             [omkamra.dsp.harness.fixtures :as fixtures]
+            [omkamra.dsp.harness.worklet :as worklet]
             [omkamra.dsp.examples.reference-synth :as reference-synth]
             [omkamra.dsp.synth.bundle :as bundle]
-            [omkamra.dsp.instrument.program :as instrument-program]
-            [squint.compiler :as squint]))
+            [omkamra.dsp.instrument.program :as instrument-program]))
 
 (def one-pole (:definition (catalog/case-by-id :one-pole)))
 
@@ -196,11 +196,14 @@
 (defn- wasm-metadata-response
   ([case precision] (wasm-metadata-response case precision :polynomial))
   ([case precision wasm-math]
-   (let [{:keys [metadata]} (wasm-artifact case precision wasm-math)]
+   ;; The artifact's `:memory` is the canonical layout (`:regions`); the page
+   ;; reads region offsets from it, so the old wrapping `:metadata` map is gone
+   ;; (P14).
+   (let [{:keys [memory]} (wasm-artifact case precision wasm-math)]
      {:status 200
       :headers {"content-type" "application/json; charset=utf-8"
                 "cache-control" "no-store"}
-      :body (json/generate-string metadata)})))
+      :body (json/generate-string memory)})))
 
 (defn wasm-metadata
   [request]
@@ -244,144 +247,73 @@
   {:status 200
    :headers {"content-type" "application/json; charset=utf-8"
              "cache-control" "no-store"}
-   :body (json/generate-string (:metadata (bounded-loop-artifact :f32)))})
+   :body (json/generate-string (:memory (bounded-loop-artifact :f32)))})
 
 (defn squint-core
   [_request]
   (javascript-response (slurp (io/resource "squint/core.js"))))
 
-(defn- worklet-metadata
-  [precision]
-  (let [artifact (dsp/compile one-pole {:target :js
-                                        :entry :process
-                                        :precision precision})
-        physical-type (:physical-type artifact)
-        abi (:abi artifact)]
-    {:kernel-url (if (= :f64 precision)
-                   "/omkamra/dsp/harness/testbed/source-f64"
-                   "/omkamra/dsp/harness/testbed/source")
-     ;; The kernel's own shape, from its ABI: the width it writes and whether it
-     ;; takes an input at all.
-     :channels (long (get-in abi [:channels :count] 1))
-     :input-channels (count (:inputs abi))
-     :frame-capacity 256
-     :element-bytes (:element-bytes physical-type)
-     :element-type (name (:element-type physical-type))
-     :input-offset 0
-     :output-offset 4096
-     :channel-stride 4096
-     :control-names ["coefficient"]
-     :control-defaults [0.5]}))
+(defn- requested-target
+  [request]
+  (keyword (or (request-parameter request "target") "js")))
 
-(defn- control-descriptors
-  "AudioWorklet `parameterDescriptors` for an artifact's controls, in ABI order.
+(defn- edn-response
+  "Serialize `data` as an EDN response the page reads back with `cljs.reader`."
+  [data]
+  {:status 200
+   :headers {"content-type" "application/edn; charset=utf-8"
+             "cache-control" "no-store"}
+   :body (pr-str data)})
 
-  The adapter writes a descriptor's value into the kernel's control array at the
-  descriptor's own index, so the order *is* the interface. A fused voice's
-  descriptors are therefore its *fused* controls — `frequency_0`, `gate_0`,
-  `frequency_1`, ... — which is what lets one node render every slot with
-  parameters of its own (F5)."
-  [abi]
-  (mapv (fn [control]
-          {"name" (name (:name control))
-           "defaultValue" (double (or (:default control) 0.0))
-           "automationRate" "k-rate"})
-        (:controls abi)))
+(defn worklet-base-js
+  "Serve the standalone JavaScript worklet base adapter (P14).
 
-(def ^:private javascript-worklet-source
-  "src/omkamra/dsp/worklet_adapters/js.cljs")
-
-(def ^:private wasm-worklet-source
-  "src/omkamra/dsp/worklet_adapters/wasm.cljs")
-
-(defn- worklet-source
-  "An adapter source, with the placeholders filled in.
-
-  The placeholders are how one adapter serves several kernels: the page decides
-  the kernel module's URL and the name the processor registers under, and each
-  caller states the kernel's parameters here rather than the adapter
-  hard-coding them."
-  [path processor-name metadata descriptors]
-  (cond-> (squint/compile-string (slurp (io/file path)) {:elide-imports true})
-    (:kernel-url metadata)
-    (str/replace "__OMKAMRA_DSP_KERNEL_URL__" (:kernel-url metadata))
-
-    true
-    (str/replace "__OMKAMRA_DSP_PROCESSOR_NAME__" processor-name)
-
-    true
-    (str/replace "__OMKAMRA_DSP_PARAMETER_DESCRIPTORS__"
-                 (json/generate-string descriptors))))
-
-(defn- squint-worklet-response
-  [precision]
-  (let [artifact (dsp/compile one-pole {:target :js
-                                        :entry :process
-                                        :precision precision})
-        metadata (worklet-metadata precision)]
-    (javascript-response
-     (str "import * as squint_core from '/omkamra/dsp/harness/testbed/squint-core';\n"
-          "import { createKernel } from '" (:kernel-url metadata) "';\n"
-          (worklet-source javascript-worklet-source "omkamra-dsp-kernel"
-                          metadata (control-descriptors (:abi artifact)))))))
-
-(defn squint-worklet
+  The page loads it with `audioWorklet.addModule`, then loads a per-artifact
+  registration shim generated by `omkamra.dsp.hosts.browser`. The module imports
+  nothing, so it needs no root-relative URL (a worklet blob module cannot resolve
+  one)."
   [_request]
-  (squint-worklet-response :f32))
+  (javascript-response (worklet/adapter-source :js)))
 
-(defn squint-worklet-f64
+(defn worklet-base-wasm
+  "Serve the standalone Wasm worklet base adapter (P14)."
   [_request]
-  (squint-worklet-response :f64))
+  (javascript-response (worklet/adapter-source :wasm)))
 
-(defn squint-wasm-worklet
-  [_request]
-  (let [artifact (dsp/compile one-pole {:target :wasm :entry :process :precision :f32})]
-    (javascript-response
-     (str "import * as squint_core from '/omkamra/dsp/harness/testbed/squint-core';\n"
-          (worklet-source wasm-worklet-source "omkamra-dsp-wasm-kernel" {}
-                          (control-descriptors (:abi artifact)))))))
+(defn worklet-artifact
+  "Serve the whole artifact a worklet check installs (P14).
+
+  The page builds its processor options and registration shim from this artifact
+  alone, so nothing about the kernel -- its channels, its controls, its offsets --
+  is written on the JVM side."
+  [request]
+  (let [target (requested-target request)
+        precision (requested-precision request)]
+    (edn-response
+     (dsp/compile one-pole {:target target :entry :process :precision precision}))))
 
 ;; ---------------------------------------------------------------------------
 ;; The worker-to-worklet event transport (M1)
 ;; ---------------------------------------------------------------------------
 
-(defn follow-amount-source
-  "The `follow-amount` kernel as a standalone JavaScript module."
+(defn transport-artifact
+  "Serve the `follow-amount` artifact the worker-to-worklet transport check
+  installs (P14)."
   [_request]
-  (javascript-response
-   (:source (dsp/compile fixtures/follow-amount
-                         {:target :js :entry :process :precision :f32}))))
+  (edn-response
+   (dsp/compile fixtures/follow-amount
+                {:target :js :entry :process :precision :f32})))
 
-(defn- transport-metadata
-  []
-  (let [abi (:abi (dsp/compile fixtures/follow-amount
-                               {:target :js :entry :process :precision :f32}))]
-    {:kernel-url "/omkamra/dsp/harness/testbed/follow-amount-source"
-     :channels (long (get-in abi [:channels :count] 1))
-     :input-channels (count (:inputs abi))
-     :control-names [(name (:name (first (:controls abi))))]
-     :event-capacity 256}))
+(defn gain-worklet-artifact
+  "Serve the `gain` artifact for the input-plus-events worklet check (P14).
 
-(defn transport-worklet
-  "The JavaScript adapter serving the `follow-amount` kernel, with an event
-  ingress queue, for the worker-to-worklet transport check."
+  `gain` is `(* sample amount)`, so with a constant input the rendered block *is*
+  the applied control value: a timestamped change is visible at its exact frame
+  even though this kernel has an input (`inputChannels > 0`), which is the case
+  the event-splitting sub-block dispatch has to lay out correctly."
   [_request]
-  (let [artifact (dsp/compile fixtures/follow-amount
-                              {:target :js :entry :process :precision :f32})
-        metadata (transport-metadata)]
-    (javascript-response
-     (str "import * as squint_core from '/omkamra/dsp/harness/testbed/squint-core';\n"
-          "import { createKernel } from '" (:kernel-url metadata) "';\n"
-          (worklet-source javascript-worklet-source "omkamra-dsp-transport"
-                          metadata (control-descriptors (:abi artifact)))))))
-
-;; ---------------------------------------------------------------------------
-;; The browser pool host (P10d)
-;; ---------------------------------------------------------------------------
-
-(defn- requested-target
-  [request]
-  (keyword (or (request-parameter request "target") "js")))
+  (edn-response
+   (dsp/compile fixtures/gain {:target :js :entry :process :precision :f32})))
 
 (defn- browser-synth-bundle
   ([target precision] (browser-synth-bundle target precision fixtures/browser-stereo-description))
@@ -397,22 +329,33 @@
   differential test rather than a comparison against shipped vectors. A `:wasm`
   bundle also carries the module's WAT and its linear-memory layout."
   [target {:keys [runtime artifact]}]
-  {:status 200
-   :headers {"content-type" "application/edn; charset=utf-8"
-             "cache-control" "no-store"}
-   :body (pr-str (cond-> {:runtime runtime
-                          :abi (:abi artifact)
-                          :ir (pr-str (:ir artifact))
-                          :precision (:precision artifact)
-                          :target target}
-                   (= :wasm target)
-                   (assoc :wat (:wat artifact) :memory (:memory artifact))))})
+  (edn-response (cond-> {:runtime runtime
+                         :abi (:abi artifact)
+                         :ir (pr-str (:ir artifact))
+                         :precision (:precision artifact)
+                         :target target}
+                  (= :wasm target)
+                  (assoc :wat (:wat artifact) :memory (:memory artifact)))))
 
 (defn synth-bundle
   "Serve the compiled voice's runtime configuration, ABI, and interpreter IR."
   [request]
   (let [target (requested-target request)]
     (bundle-response target (browser-synth-bundle target (requested-precision request)))))
+
+(defn browser-host-bundle
+  "Serve a synth bundle's **whole artifact** plus its runtime, as EDN.
+
+  `synth-bundle` flattens an artifact into the pieces the older checks read, and
+  a page that consumed those had to reconstruct the artifact itself. This serves
+  the artifact as `dsp/compile` produced it, so
+  `omkamra.dsp.hosts.browser/host-kernel!` is exercised on exactly the data the
+  compiler yields (P14)."
+  [request]
+  (let [target (requested-target request)
+        {:keys [runtime artifact]}
+        (browser-synth-bundle target (requested-precision request))]
+    (edn-response {:target target :runtime runtime :artifact artifact})))
 
 (defn synth-source
   "Serve the compiled voice as a JavaScript ES module."
@@ -689,41 +632,21 @@
 ;; parameter's own index, so no mapping is involved and the page drives the slots
 ;; apart directly.
 
-(defn- fused-worklet-artifact
-  [target precision slots]
-  (:artifact (bundle/synth-bundle (assoc fixtures/fused-browser-description
-                                         :capacity slots :max-block-frames 128)
-                                  {:target target :precision precision
-                                   :fusion {:slots slots}})))
+(defn fused-worklet-artifact
+  "Serve the whole fused artifact a fused-worklet check installs (P14).
 
-(defn squint-fused-worklet
-  "The JavaScript adapter over the *fused* kernel (F5)."
+  One `(poly slots voice)` process; the node's parameters are the fused
+  interface's own controls in ABI order, so the page drives the slots apart
+  directly from the artifact."
   [request]
-  (let [slots (requested-slots request)
-        kernel-url (str "/omkamra/dsp/harness/testbed/fused-pool-source"
-                        "?slots=" slots "&precision=" (name (requested-precision request)))
-        abi (:abi (fused-worklet-artifact :js (requested-precision request) slots))]
-    (javascript-response
-     (str "import * as squint_core from '/omkamra/dsp/harness/testbed/squint-core';\n"
-          "import { createKernel } from '" kernel-url "';\n"
-          (worklet-source javascript-worklet-source "omkamra-dsp-fused-kernel"
-                          {:kernel-url kernel-url} (control-descriptors abi))))))
-
-(defn squint-wasm-fused-worklet
-  "The Wasm adapter over the *fused* module (F5). The module bytes arrive as
-  processor options, so this differs from the plain Wasm arm only in its
-  parameters."
-  [request]
-  (let [slots (requested-slots request)
-        abi (:abi (fused-worklet-artifact :wasm (requested-precision request) slots))]
-    (javascript-response
-     (str "import * as squint_core from '/omkamra/dsp/harness/testbed/squint-core';\n"
-          (worklet-source wasm-worklet-source "omkamra-dsp-wasm-fused-kernel" {}
-                          (control-descriptors abi))))))
-
-;; A pool of N independent kernel instances, against one `(poly N voice)`. The
-;; same voice either way, so the page can time them against each other and D45
-;; gets data instead of reasoning.
+  (let [target (requested-target request)
+        precision (requested-precision request)
+        slots (requested-slots request)]
+    (edn-response
+     (:artifact (bundle/synth-bundle (assoc fixtures/fused-browser-description
+                                            :capacity slots :max-block-frames 128)
+                                     {:target target :precision precision
+                                      :fusion {:slots slots}})))))
 
 (defn- requested-voices
   [request]
@@ -733,7 +656,10 @@
   copied into its call sites. D45's pool-against-fused numbers were taken with it, so
   it is the other arm of a called-against-inlined comparison."
   [request]
-  (if (= "1" (request-parameter request "inline")) :inlined :called))
+  ;; `bench/unit` names the two fused arms `:fused` and `:fused-inlined`; the
+  ;; old `:called`/`:inlined` names made `?inline=1` select the *called* unit, so
+  ;; the arm the query asked for was never built (CURRENT_STATUS bug 18).
+  (if (= "1" (request-parameter request "inline")) :fused-inlined :fused))
 
 (defn- bench-description
   "The benchmarked voice as a *pool* description of `?voices=` voices."

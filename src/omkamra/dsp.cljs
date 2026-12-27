@@ -10,16 +10,21 @@
   which is the same arrangement `cljs.core.async` uses for `go` and `chan`. The
   macros come from the `.clj` side, compiled into the page as data — a definition
   written statically is captured by the JVM's own macro, exactly as the library's
-  definitions are. This file is the runtime side: one `compile` that reaches a
-  definition the app already has, or evaluates a source string, and returns an
-  artifact the sequencing layer drives.
+  definitions are. This file is the runtime side: `compile` and `link`, which
+  reach a definition the app already has (or evaluate a source string), plus the
+  synchronous `:interpreter` instance lifecycle, so a browser names the same
+  vocabulary as the JVM.
 
   The world's two defaults differ from the JVM's only because ClojureScript has
   no runtime namespace resolution (`find-ns`/`ns-resolve` are macros here): a
   registry resolver stands in for the Var lookup, and the DSP library is seeded
   into both the resolver and the SCI front end."
-  (:refer-clojure :exclude [compile])
-  (:require [omkamra.dsp.library-registry :as library]
+  ;; Only `reset!`: `cljs.core` has no `compile`/`defstruct`, and `defn`/`fn` are
+  ;; the macro side's, so excluding those here would name vars that do not exist
+  ;; (clj-kondo's "unresolved excluded var").
+  (:refer-clojure :exclude [reset!])
+  (:require [omkamra.dsp.instance :as instance]
+            [omkamra.dsp.library-registry :as library]
             [omkamra.dsp.registry :as registry]
             [omkamra.dsp.source :as source]))
 
@@ -47,3 +52,26 @@
    (compile definition {}))
   ([definition options]
    (source/compile definition (merge world options))))
+
+(defn link
+  "Link a DSP descriptor into a compilation unit.
+
+  The browser's face of `omkamra.dsp.source/link-definition`, mirroring the JVM
+  facade. Anonymous descriptors can provide reachable definitions with
+  `{:definitions {qualified-id descriptor}}`."
+  ([definition]
+   (link definition {}))
+  ([definition options]
+   (source/link-definition definition (or options {}))))
+
+;; The synchronous lifecycle helpers, re-exported from `omkamra.dsp.instance` so
+;; a browser names the same vocabulary as the JVM. A JS or Wasm kernel's own
+;; entry points are asynchronous and are driven by `omkamra.dsp.hosts.browser`
+;; instead; these serve `:interpreter` artifacts and their instances.
+(def process-instance? instance/process-instance?)
+(def create-instance instance/create-instance)
+(def destroy! instance/destroy!)
+(def invoke instance/invoke)
+(def process! instance/process!)
+(def initialize! instance/initialize!)
+(def reset! instance/reset!)

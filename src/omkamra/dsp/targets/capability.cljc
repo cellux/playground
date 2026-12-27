@@ -21,7 +21,8 @@
   Because `dsp/compile` derives defaults *from the target*, an effective option is
   always one the target serves, so an unsupported value can only have been asked
   for explicitly — which is exactly the condition worth failing on."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [omkamra.dsp.capabilities :as capabilities]))
 
 (def targets
   "Per-target capabilities. Only real differences belong here.
@@ -29,21 +30,38 @@
   `:checks` is the runtime validation a target implements; `:wasm-math` is
   precision-dependent because a lookup table is addressed by a byte stride and so
   has no f64 form; `:calls?` is whether the backend emits a call from a call site
-  or evaluates the linked call graph itself (D47)."
+  or evaluates the linked call graph itself (D47). `:float->int` is the
+  narrowing policy each backend can emit: the interpreter only the bitwise-exact
+  `:saturating`, the three code generators also the faster `:native`."
   {:interpreter {:entries #{:function :process}
                  :checks #{:development :none}
-                 :calls? false}
+                 :calls? false
+                 :float->int #{:saturating}}
    :jvm {:entries #{:function :process}
          :checks #{:none}
-         :calls? true}
+         :calls? true
+         :float->int #{:saturating :native}}
    :js {:entries #{:function :process}
         :checks #{:none}
-        :calls? true}
+        :calls? true
+        :float->int #{:saturating :native}}
    :wasm {:entries #{:process}
           :checks #{:none}
           :calls? true
+          :float->int #{:saturating :native}
           :wasm-math {:f32 #{:polynomial :table}
                       :f64 #{:polynomial}}}})
+
+;; The *list* of targets is the authority in `omkamra.dsp.capabilities`; this
+;; table is the authority for what each one serves. They must not drift, or a
+;; target the option schema admits would have no capabilities here (or a stale
+;; entry would linger). Failing loudly at load is the point: the alternative is
+;; a target that silently serves nothing.
+(let [declared (set capabilities/target-ids)
+      tabulated (set (keys targets))]
+  (when-not (= declared tabulated)
+    (throw (ex-info "target capability table does not match capabilities/target-ids"
+                    {:declared declared :tabulated tabulated}))))
 
 (defn checks-default
   "The strongest runtime validation a target actually implements.
@@ -80,7 +98,10 @@
 
     :wasm-math
     (str "it serves :wasm-math " (served-names supported) " at " precision
-         ", not " requested)))
+         ", not " requested)
+
+    :float->int
+    (str "it serves :float->int " (served-names supported) ", not " requested)))
 
 (defn problems
   "Unsupported requests for `target`, as data.
@@ -91,9 +112,10 @@
   ;; The target's declarations and the caller's requests need distinct names.
   ;; Binding both to `checks` would compare the table against itself and make
   ;; the check quietly unreachable.
-  (let [{:keys [entries checks wasm-math]} (targets target)
+  (let [{:keys [entries checks wasm-math float->int]} (targets target)
         requested-checks (:checks options)
         requested-wasm-math (:wasm-math options)
+        requested-float->int (:float->int options)
         wasm-math-at (get wasm-math precision)]
     (cond-> []
       (and entry (seq entries) (not (contains? entries entry)))
@@ -102,11 +124,21 @@
       (and requested-checks (not (contains? checks requested-checks)))
       (conj {:capability :checks :requested requested-checks :supported checks})
 
+      ;; A target that declares no `:wasm-math` at all (every target but
+      ;; `:wasm`) serves none, so a request for it must be refused rather than
+      ;; silently ignored (CURRENT_STATUS bug 9).
       (and requested-wasm-math
-           wasm-math-at
-           (not (contains? wasm-math-at requested-wasm-math)))
+           (not (contains? (or wasm-math-at #{}) requested-wasm-math)))
       (conj {:capability :wasm-math :requested requested-wasm-math
-             :precision precision :supported wasm-math-at}))))
+             :precision precision :supported (or wasm-math-at #{})})
+
+      ;; The default `:saturating` is served everywhere, so only an explicit
+      ;; `:native` on a target that cannot emit it -- the interpreter -- reaches
+      ;; here.
+      (and requested-float->int
+           (not (contains? (or float->int #{}) requested-float->int)))
+      (conj {:capability :float->int :requested requested-float->int
+             :supported (or float->int #{})}))))
 
 (defn describe
   "One sentence naming every unsupported request and what the target serves."

@@ -6,10 +6,12 @@
   dropped before keywordizing, or every lookup by case id silently matches
   nothing — and the two queries over a result that a parity check needs: whether
   one case ran and on which targets, and what a whole run proved per case."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
             [omkamra.dsp.harness.browser :as browser]
             [omkamra.dsp.harness.conformance :as conformance]
-            [omkamra.dsp.harness.diff :as diff]))
+            [omkamra.dsp.harness.diff :as diff]
+            [omkamra.dsp.harness.worklet :as worklet]))
 
 (def ^:private page-result
   "A result shaped the way the page sends it: keys and enums as strings."
@@ -31,6 +33,38 @@
               :cases [{:case ":gain" :precision ":f64"
                        :javascript true :wasm false :passed? false
                        :failures [{:target ":wasm" :detail "mismatch at frame 512"}]}]}]})
+
+(deftest worklet-adapters-are-standalone-modules
+  ;; P14: a module loaded through `audioWorklet.addModule` must import nothing (a
+  ;; worklet blob module cannot resolve a root-relative URL), and it must carry
+  ;; no placeholder. The only Squint runtime helpers it may reference are the
+  ;; ones `harness.worklet` splices in, exposed as a local `squint_core` object.
+  (doseq [kind [:js :wasm]]
+    (let [source (worklet/adapter-source kind)
+          spliced (or (second (re-find #"const squint_core = \{([^}]*)\}" source))
+                      "")]
+      (is (not (re-find #"(?m)^\s*import\b" source))
+          (str kind " adapter must import nothing"))
+      (is (not (re-find #"__OMKAMRA_DSP_" source))
+          (str kind " adapter must carry no placeholder"))
+      ;; P14: the audio callback allocates nothing in steady state. Web Audio
+      ;; hands fresh typed arrays to every `process()`, so a view over them
+      ;; cannot be preallocated; a sub-block is rendered into a processor-owned
+      ;; scratch buffer and copied into place instead.
+      (is (not (str/includes? source ".subarray"))
+          (str kind " adapter must not allocate a buffer view on the audio thread"))
+      (doseq [helper (worklet/referenced-helpers source)]
+        (is (str/includes? spliced helper)
+            (str kind " adapter's " helper " is not spliced in"))))))
+
+(deftest an-unknown-squint-helper-is-refused
+  ;; R5: the standalone compilation must fail loudly for a helper it cannot
+  ;; define, rather than emit a module that references an undefined
+  ;; `squint_core` member and fails only when the audio runs.
+  (is (thrown-with-msg?
+       clojure.lang.ExceptionInfo
+       #"no standalone definition"
+       (worklet/standalone-source "(defn f [] (vector? []))"))))
 
 (deftest a-page-result-decodes-its-enumerated-values
   (let [decoded (browser/decode-result page-result)]

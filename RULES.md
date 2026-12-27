@@ -6,10 +6,14 @@ Repository-wide instructions for how to work here.
   as `R1`, `R2`, ….
 - A **trap** records non-obvious behavior that happens regardless of intent.
   Traps live in [`TRAPS.md`](TRAPS.md) as `T1`, `T2`, ….
-- A property of what a project builds belongs in that project's plan. For the
-  DSP compiler, see `src/omkamra/dsp/docs/mvp/PLAN.md` §Design rules.
-- A durable design choice belongs in that project's decisions. For the DSP
-  compiler, see `src/omkamra/dsp/docs/mvp/DECISIONS.md`.
+- A property of what a project builds belongs in that project's
+  plan. Project plans can be found at
+  `docs/PROJECT-NAMESPACE/YYYYMMDD-slug/PLAN.md` files, for example
+  `docs/omkamra/dsp/20261023-mvp/PLAN.md`.
+- A durable design choice belongs in that project's decisions. Project
+  decisions can be found at
+  `docs/PROJECT-NAMESPACE/YYYYMMDD-slug/DECISIONS.md` files, for
+  example `docs/omkamra/dsp/20261023-mvp/DECISIONS.md`.
 
 Once established, rules are appended and never renumbered, so citations remain
 stable. If a rule stops applying, mark it superseded and append the reason rather

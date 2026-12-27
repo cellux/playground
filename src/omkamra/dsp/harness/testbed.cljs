@@ -17,6 +17,7 @@
             [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.harness.equivalence :as equivalence]
             [omkamra.dsp.harness.formatting :as formatting]
+            [omkamra.dsp.hosts.browser :as browser-host]
             [omkamra.dsp.instrument.program :as inst-program]
             [omkamra.dsp.kernels.interpreter :as interpreter-kernels]
             [omkamra.dsp.kernels.js :as js-kernels]
@@ -53,6 +54,13 @@
                   (js/Error. (str "endpoint returned " (.-status response)))))))
       (.then #(js->clj % :keywordize-keys true))))
 
+(defn- fetch-edn
+  "Fetch a URL and read its body as EDN (the wire format `edn-response` serves)."
+  [url]
+  (-> (js/fetch url)
+      (.then (clojure.core/fn [response] (.text response)))
+      (.then (clojure.core/fn [text] (reader/read-string text)))))
+
 (defn- real-array
   [precision values]
   (if (= :f64 precision)
@@ -63,6 +71,14 @@
   [condition message]
   (when-not condition
     (throw (js/Error. message))))
+
+(defn- region-offset
+  "A region's byte offset in a Wasm memory layout, from the canonical `:regions`.
+
+  The layout carries no flat `:input-offset`/`:output-offset`/`:lanes-offset`
+  copies beside `:regions` (P14)."
+  [layout region]
+  (long (get-in layout [:regions region :offset] 0)))
 
 (defn- matches-value?
   [actual expected]
@@ -335,10 +351,10 @@
                                memory (gobj/get exports "memory")
                                reset (gobj/get exports "reset")
                                process (gobj/get exports "process")
-                               layout (:memory metadata)
-                               input-offset (:input-offset layout 0)
-                               output-offset (long (:output-offset layout))
-                               lanes-offset (long (:lanes-offset layout))
+                               layout metadata
+                               input-offset (region-offset layout :input)
+                               output-offset (region-offset layout :output)
+                               lanes-offset (region-offset layout :lanes)
                                width (if (= :f64 precision) 8 4)
                                channels (long (or (:channels plan) 1))
                                expected (interpreter-process-outputs plan)
@@ -420,12 +436,12 @@
        #js [(-> (run-process-case-on-js c precision)
                 (.catch (fn [error]
                           {:target :js :passed? false
-                           :detail (str (:case c) " | " (or (.-message error) (str error))
+                           :detail (str (:id c) " | " (or (.-message error) (str error))
                                         " | " (or (.-stack error) ""))})))
             (-> (run-process-case-on-wasm c precision)
                 (.catch (fn [error]
                           {:target :wasm :passed? false
-                           :detail (str (:case c) " | " (or (.-message error) (str error))
+                           :detail (str (:id c) " | " (or (.-message error) (str error))
                                         " | " (or (.-stack error) ""))})))])
       (.then (fn [[js wasm]]
                (let [;; Which target failed, in its own words. The row already says
@@ -637,55 +653,57 @@
 
   The kernel is `follow-amount`, a generator whose samples equal the `amount`
   control, so the rendered block is a step function of the events: silence until
-  frame 17, then 0.5, 0.9, and 0.6 at 17, 40, and 155."
+  frame 17, then 0.5, 0.9, and 0.6 at 17, 40, and 155.
+
+  The worklet is installed entirely through `omkamra.dsp.hosts.browser`: the base
+  adapter is served, and the per-artifact shim (which carries the kernel) is
+  generated from the artifact (P14)."
   []
-  (let [context (js/OfflineAudioContext. 1 256 44100)
-        timeline #js [#js [17 0.5] #js [40 0.9] #js [155 0.6]]]
-    (-> (.addModule (.-audioWorklet context)
-                    (str "/omkamra/dsp/harness/testbed/transport-worklet?v="
-                         (js/Date.now)))
+  (let [timeline #js [#js [17 0.5] #js [40 0.9] #js [155 0.6]]]
+    (-> (fetch-edn "/omkamra/dsp/harness/testbed/transport-artifact")
         (.then
-         (fn [_]
-           (let [node (js/AudioWorkletNode.
-                       context "omkamra-dsp-transport"
-                       #js {:numberOfInputs 0
-                            :numberOfOutputs 1
-                            :channelCount 1
-                            :channelCountMode "explicit"
-                            :outputChannelCount #js [1]
-                            :processorOptions #js {:kernelUrl "/omkamra/dsp/harness/testbed/follow-amount-source"
-                                                   :inputChannels 0
-                                                   :channels 1
-                                                   :eventCapacity 256
-                                                   :controlNames #js ["amount"]
-                                                   :controlDefaults #js [0.0]}})
-                 worker (js/Worker. "/omkamra/dsp/worker/main.js")
-                 channel (js/MessageChannel.)
-                 ready (js/Promise.
-                        (fn [resolve reject]
-                          (let [timeout (js/setTimeout
-                                         #(reject (js/Error. "events did not reach the worklet"))
-                                         5000)]
-                            (set! (.-onmessage (.-port node))
-                                  (fn [event]
-                                    (when (= "events-ready" (.-type (.-data event)))
-                                      (js/clearTimeout timeout)
-                                      (resolve)))))))]
-             (.connect node (.-destination context))
-             ;; One end of the channel to the worklet, the other to the worker:
-             ;; the worker produces, the worklet consumes at its own timeline.
-             (.postMessage (.-port node) #js {:type "connect"}
-                           #js [(.-port2 channel)])
-             (.postMessage worker #js {:control "amount" :timeline timeline}
-                           #js [(.-port1 channel)])
-             (.then ready (fn [_] (.startRendering context))))))
+         (clojure.core/fn [artifact]
+           (let [context (js/OfflineAudioContext. 1 256 44100)]
+             (-> (browser-host/install-worklet!
+                  context artifact
+                  {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                   :processor-name "omkamra-dsp-transport"
+                   :kernel-source (:source artifact)})
+                 (.then
+                  (clojure.core/fn [{:keys [processor-name processor-options]}]
+                    (let [node (js/AudioWorkletNode.
+                                context processor-name
+                                #js {:numberOfInputs 0
+                                     :numberOfOutputs 1
+                                     :channelCount 1
+                                     :channelCountMode "explicit"
+                                     :outputChannelCount #js [1]
+                                     :processorOptions processor-options})
+                          worker (js/Worker. "/omkamra/dsp/worker/main.js")
+                          channel (js/MessageChannel.)
+                          ready (js/Promise.
+                                 (clojure.core/fn [resolve reject]
+                                   (let [timeout (js/setTimeout
+                                                  #(reject (js/Error. "events did not reach the worklet"))
+                                                  5000)]
+                                     (set! (.-onmessage (.-port node))
+                                           (clojure.core/fn [event]
+                                             (when (= "events-ready" (.-type (.-data event)))
+                                               (js/clearTimeout timeout)
+                                               (resolve)))))))]
+                      (.connect node (.-destination context))
+                      (.postMessage (.-port node) #js {:type "connect"}
+                                    #js [(.-port2 channel)])
+                      (.postMessage worker #js {:control "amount" :timeline timeline}
+                                    #js [(.-port1 channel)])
+                      (.then ready (clojure.core/fn [_] (.startRendering context))))))))))
         (.then
-         (fn [buffer]
+         (clojure.core/fn [buffer]
            (let [data (.getChannelData buffer 0)
-                 close? (fn [expected index]
+                 close? (clojure.core/fn [expected index]
                           (< (js/Math.abs (- (aget data index) expected)) 1.0e-6))
-                 at (fn [expected from to]
-                      (every? (fn [index] (close? expected index)) (range from to)))]
+                 at (clojure.core/fn [expected from to]
+                      (every? (clojure.core/fn [index] (close? expected index)) (range from to)))]
              (require! (and (at 0.0 0 17) (at 0.5 17 40)
                             (at 0.9 40 155) (at 0.6 155 256))
                        "the worklet did not apply the worker's events at their exact frames")
@@ -693,53 +711,110 @@
               :passed? true
               :detail "worker posted 3 events; the worklet stepped the control at frames 17, 40, and 155"}))))))
 
+(defn- gain-events-test
+  "P14 regression: event splitting must lay the kernel's ABI out correctly when
+  the block has an input (`inputChannels > 0`).
+
+  The old adapter wrote the output sub-block into the *input* slot when an input
+  was present, so the kernel was handed the wrong buffers. `gain` is
+  `(* sample amount)`, so a constant 1.0 input makes the rendered block the
+  applied control: 1.0 up to the event frame and 0.5 after it. The event arrives
+  over a `MessageChannel` from the worker the transport check uses, so the split
+  happens inside `process()` rather than at the block boundary."
+  []
+  (let [timeline #js [#js [17 0.5]]]
+    (-> (fetch-edn "/omkamra/dsp/harness/testbed/gain-worklet-artifact")
+        (.then
+         (clojure.core/fn [artifact]
+           (let [context (js/OfflineAudioContext. 1 256 44100)]
+             (-> (browser-host/install-worklet!
+                  context artifact
+                  {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                   :processor-name "omkamra-dsp-gain-events"
+                   :kernel-source (:source artifact)})
+                 (.then
+                  (clojure.core/fn [{:keys [processor-name processor-options]}]
+                    (let [node (js/AudioWorkletNode.
+                                context processor-name
+                                #js {:numberOfInputs 1
+                                     :numberOfOutputs 1
+                                     :channelCount 1
+                                     :channelCountMode "explicit"
+                                     :outputChannelCount #js [1]
+                                     :processorOptions processor-options
+                                     :parameterData #js {:amount 1.0}})
+                          source (.createConstantSource context)
+                          worker (js/Worker. "/omkamra/dsp/worker/main.js")
+                          channel (js/MessageChannel.)
+                          ready (js/Promise.
+                                 (clojure.core/fn [resolve reject]
+                                   (let [timeout (js/setTimeout
+                                                  #(reject (js/Error. "events did not reach the worklet"))
+                                                  5000)]
+                                     (set! (.-onmessage (.-port node))
+                                           (clojure.core/fn [event]
+                                             (when (= "events-ready" (.-type (.-data event)))
+                                               (js/clearTimeout timeout)
+                                               (resolve)))))))]
+                      (.connect node (.-destination context))
+                      (.connect source node)
+                      (set! (.-value (.-offset source)) 1.0)
+                      (.start source 0)
+                      (.postMessage (.-port node) #js {:type "connect"}
+                                    #js [(.-port2 channel)])
+                      (.postMessage worker #js {:control "amount" :timeline timeline}
+                                    #js [(.-port1 channel)])
+                      (.then ready (clojure.core/fn [_] (.startRendering context))))))))))
+        (.then
+         (clojure.core/fn [buffer]
+           (let [data (.getChannelData buffer 0)
+                 at (clojure.core/fn [expected from to]
+                      (every? (clojure.core/fn [index]
+                                (< (js/Math.abs (- (aget data index) expected)) 1.0e-6))
+                              (range from to)))]
+             (require! (and (at 1.0 0 17) (at 0.5 17 256))
+                       "the worklet did not apply an event at its exact frame with an input present")
+             {:name "worklet event splitting with an input"
+              :passed? true
+              :detail "1.0 up to frame 17, 0.5 after, with a constant input connected"}))))))
+
 (defn- audio-worklet-test
   ([] (audio-worklet-test :f32))
   ([precision]
    (let [context (js/OfflineAudioContext. 2 256 44100)
          f64? (= :f64 precision)
-         worklet-url (if f64?
-                       "/omkamra/dsp/harness/testbed/squint-worklet-f64"
-                       "/omkamra/dsp/harness/testbed/squint-worklet")
          label (if f64?
                  "Squint AudioWorklet f64 adapter"
                  "Squint AudioWorklet adapter")]
-     (-> (.addModule (.-audioWorklet context)
-                     (str worklet-url "?v=" (js/Date.now)))
+     (-> (fetch-edn (str "/omkamra/dsp/harness/testbed/worklet-artifact?target=js&precision="
+                         (name precision)))
          (.then
-          (fn [_]
-            (let [node (js/AudioWorkletNode.
-                        context "omkamra-dsp-kernel"
-                        #js {:numberOfInputs 1
-                             :numberOfOutputs 1
-                             :channelCount 2
-                             :channelCountMode "explicit"
-                             :outputChannelCount #js [2]
-                             ;; `one-pole` is mono with one input channel:
-                             ;; the callback still has two output channels, and
-                             ;; the adapter silences the one the kernel does not
-                             ;; write (D40 — placing a mono voice is the voice's
-                             ;; business, not the adapter's).
-                             :processorOptions #js {:kernelUrl (if f64?
-                                                                 "/omkamra/dsp/harness/testbed/source-f64"
-                                                                 "/omkamra/dsp/harness/testbed/source")
-                                                    :inputChannels 1
-                                                    :channels 1
-                                                    :frameCapacity 256
-                                                    :elementBytes (if f64? 8 4)
-                                                    :elementType (if f64? "f64" "f32")
-                                                    :controlNames #js ["coefficient"]
-                                                    :controlDefaults #js [0.5]}
-                             :parameterData #js {:coefficient 0.5}})
-                  oscillator (.createOscillator context)]
-              (.connect node (.-destination context))
-              (.connect oscillator node)
-              (set! (.-value (.-frequency oscillator)) 440)
-              (.start oscillator 0)
-              (-> (worklet-ready node)
-                  (.then (fn [_] (.startRendering context)))))))
+          (clojure.core/fn [artifact]
+            (-> (browser-host/install-worklet!
+                 context artifact
+                 {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                  :processor-name (str "omkamra-dsp-kernel-" (name precision))
+                  :kernel-source (:source artifact)})
+                (.then
+                 (clojure.core/fn [{:keys [processor-name processor-options]}]
+                   (let [node (js/AudioWorkletNode.
+                               context processor-name
+                               #js {:numberOfInputs 1
+                                    :numberOfOutputs 1
+                                    :channelCount 2
+                                    :channelCountMode "explicit"
+                                    :outputChannelCount #js [2]
+                                    :processorOptions processor-options
+                                    :parameterData #js {:coefficient 0.5}})
+                         oscillator (.createOscillator context)]
+                     (.connect node (.-destination context))
+                     (.connect oscillator node)
+                     (set! (.-value (.-frequency oscillator)) 440)
+                     (.start oscillator 0)
+                     (-> (worklet-ready node)
+                         (.then (clojure.core/fn [_] (.startRendering context))))))))))
          (.then
-          (fn [buffer]
+          (clojure.core/fn [buffer]
             (let [data (.getChannelData buffer 0)
                   peak (reduce max 0 (map #(js/Math.abs %) (array-seq data)))]
               (require! (> peak 0.0001) "AudioWorklet output was silent")
@@ -751,44 +826,31 @@
                             (.-numberOfChannels buffer) " channels, peak " peak)})))))))
 
 (defn- wasm-audio-worklet-test
-  [bytes metadata]
+  "Assemble and render through the Wasm AudioWorklet adapter installed from
+  `artifact`.
+
+  The base adapter is served and the per-artifact shim is generated from the ABI;
+  the module bytes are assembled here by the adapter's `assemble-wasm!`."
+  [artifact]
   (let [context (js/OfflineAudioContext. 2 256 44100)
-        memory (:memory metadata)
-        physical-type (:physical-type metadata)
-        precision (:precision physical-type)
-        input-offset (:input-offset memory)
-        output-offset (:output-offset memory)
-        channels (get-in memory [:regions :output :channels])
-        frame-capacity (:frame-capacity memory)
-        element-bytes (or (:element-bytes physical-type) (:element-bytes memory))
-        element-type (or (:element-type physical-type) (:element-type memory))
-        element-type (if (keyword? element-type) (name element-type) element-type)
-        channel-stride (:channel-stride memory)
-        label (if (= "f64" precision)
+        precision (get-in artifact [:physical-type :precision])
+        label (if (= :f64 precision)
                 "Wasm AudioWorklet f64 adapter"
                 "Wasm AudioWorklet adapter")]
-    (-> (.addModule (.-audioWorklet context)
-                    (str "/omkamra/dsp/harness/testbed/squint-wasm-worklet?v="
-                         (js/Date.now)))
+    (-> (browser-host/install-worklet!
+         context artifact
+         {:base-url "/omkamra/dsp/harness/testbed/worklet-base-wasm"
+          :processor-name (str "omkamra-dsp-wasm-kernel-" (name precision))})
         (.then
-         (fn [_]
+         (clojure.core/fn [{:keys [processor-name processor-options]}]
            (let [node (js/AudioWorkletNode.
-                       context "omkamra-dsp-wasm-kernel"
+                       context processor-name
                        #js {:numberOfInputs 1
                             :numberOfOutputs 1
                             :channelCount 2
                             :channelCountMode "explicit"
                             :outputChannelCount #js [2]
-                            :processorOptions #js {:wasmBytes bytes
-                                                   :inputOffset input-offset
-                                                   :outputOffset output-offset
-                                                   :channels channels
-                                                   :frameCapacity frame-capacity
-                                                   :elementBytes element-bytes
-                                                   :elementType element-type
-                                                   :channelStride channel-stride
-                                                   :controlNames #js ["coefficient"]
-                                                   :controlDefaults #js [0.5]}
+                            :processorOptions processor-options
                             :parameterData #js {:coefficient 0.5}})
                  oscillator (.createOscillator context)]
              (.connect node (.-destination context))
@@ -796,10 +858,10 @@
              (set! (.-value (.-frequency oscillator)) 440)
              (.start oscillator 0)
              (-> (worklet-ready node)
-                 (.then (fn [_] (worklet-reset! node)))
-                 (.then (fn [_] (.startRendering context)))))))
+                 (.then (clojure.core/fn [_] (worklet-reset! node)))
+                 (.then (clojure.core/fn [_] (.startRendering context)))))))
         (.then
-         (fn [buffer]
+         (clojure.core/fn [buffer]
            (let [data (.getChannelData buffer 0)
                  peak (reduce max 0 (map #(js/Math.abs %) (array-seq data)))]
              (require! (> peak 0.0001) "Wasm AudioWorklet output was silent")
@@ -817,9 +879,9 @@
             (fetch-json "/omkamra/dsp/harness/testbed/wasm-bounded-loop-metadata")])
       (.then
        (fn [[wat metadata]]
-         (let [layout (:memory metadata)
-               input-offset (long (:input-offset layout))
-               output-offset (long (:output-offset layout))]
+         (let [layout metadata
+               input-offset (region-offset layout :input)
+               output-offset (region-offset layout :output)]
            (-> (compile-wasm wat)
                (.then
                 (fn [bytes]
@@ -1036,15 +1098,15 @@
               (fetch-json (str "/omkamra/dsp/harness/testbed/wasm-metadata" query))])
         (.then
          (fn [[wat metadata]]
-           (let [layout (:memory metadata)]
+           (let [layout metadata]
              (-> (compile-wasm wat)
                  (.then (fn [bytes] (js/WebAssembly.instantiate bytes)))
                  (.then
                   (fn [result]
                     (let [instance (wasm-process-instance
                                     (.-instance result) :f32 []
-                                    (long (:input-offset layout))
-                                    (long (:output-offset layout)))]
+                                    (region-offset layout :input)
+                                    (region-offset layout :output))]
                       (:reset instance)
                       (:process instance)))))))))))
 
@@ -1114,7 +1176,7 @@
                              (map (fn [{:keys [magnitude sin cos bound]}]
                                     (str "at |x| ~ " magnitude " sine " sin
                                          " (bound " bound ") cosine " cos
-                                         " vs " (* 1.5 sin)))
+                                         " vs " (* 1.2 sin)))
                                   violated))))
              {:name name
               :passed? true
@@ -1149,12 +1211,15 @@
   [precision]
   (let [query (str "?case=" (name independence-case) "&precision=" (name precision))
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)
-        wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)]
-    (-> (js/Promise.all #js [(fetch-json plan-url) (response-text wat-url)])
+        wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)
+        ;; The linear-memory layout is the module's; take the offsets from it,
+        ;; because the target-neutral plan has none (CURRENT_STATUS bug 19).
+        metadata-url (str "/omkamra/dsp/harness/testbed/wasm-metadata" query)]
+    (-> (js/Promise.all #js [(fetch-json plan-url) (response-text wat-url)
+                             (fetch-json metadata-url)])
         (.then
-         (fn [[plan wat]]
-           (let [controls (decode-values (:controls plan))
-                 layout (:memory plan)]
+         (fn [[plan wat layout]]
+           (let [controls (decode-values (:controls plan))]
              (-> (compile-wasm wat)
                  (.then
                   (fn [bytes]
@@ -1170,8 +1235,8 @@
                                     (mapv (fn [result]
                                             (wasm-process-instance
                                              (.-instance result) precision controls
-                                             (long (:input-offset layout))
-                                             (long (:output-offset layout))))
+                                             (region-offset layout :input)
+                                             (region-offset layout :output)))
                                           (array-seq results))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1305,12 +1370,15 @@
   [precision]
   (let [query (str "?case=" (name schedule-case) "&precision=" (name precision))
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)
-        wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)]
-    (-> (js/Promise.all #js [(fetch-json plan-url) (response-text wat-url)])
+        wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)
+        ;; The layout is the module's, not the target-neutral plan's
+        ;; (CURRENT_STATUS bug 19).
+        metadata-url (str "/omkamra/dsp/harness/testbed/wasm-metadata" query)]
+    (-> (js/Promise.all #js [(fetch-json plan-url) (response-text wat-url)
+                             (fetch-json metadata-url)])
         (.then
-         (fn [[plan wat]]
+         (fn [[plan wat layout]]
            (let [controls (decode-values (:controls plan))
-                 layout (:memory plan)
                  control-name (get-in (plan-ir plan) [:controls 0 :name])]
              (-> (compile-wasm wat)
                  (.then
@@ -1325,8 +1393,8 @@
                                     (mapv (fn [result]
                                             (assoc (wasm-process-instance
                                                     (.-instance result) precision controls
-                                                    (long (:input-offset layout))
-                                                    (long (:output-offset layout)))
+                                                    (region-offset layout :input)
+                                                    (region-offset layout :output))
                                                    :control-name control-name
                                                    :controls controls
                                                    :precision precision))
@@ -1371,31 +1439,14 @@
   source* has to work for f64 as well as f32, and only the module behind it
   changes. Checking f32 alone would leave that untested."
   [precision results]
-  (let [suffix (if (= :f64 precision) "-f64" "")]
-    (-> (js/fetch (str "/omkamra/dsp/harness/testbed/wasm-metadata" suffix))
-        (.then (fn [response] (.json response)))
-        (.then
-         (fn [metadata]
-           (-> (js/fetch (str "/omkamra/dsp/harness/testbed/wasm-source" suffix))
-               (.then (fn [response] (.text response)))
-               (.then
-                (fn [wat]
-                  (-> (compile-wasm wat)
-                      (.then (fn [bytes]
-                               (wasm-audio-worklet-test
-                                bytes
-                                (js->clj metadata :keywordize-keys true))))))))))
-        (.then (fn [worklet] (conj results worklet))))))
+  (-> (fetch-edn (str "/omkamra/dsp/harness/testbed/worklet-artifact?target=wasm&precision="
+                      (name precision)))
+      (.then (clojure.core/fn [artifact] (wasm-audio-worklet-test artifact)))
+      (.then (clojure.core/fn [worklet] (conj results worklet)))))
 
 ;; ---------------------------------------------------------------------------
 ;; The browser pool host (P10d)
 ;; ---------------------------------------------------------------------------
-
-(defn- fetch-edn
-  [url]
-  (-> (js/fetch url)
-      (.then (clojure.core/fn [response] (.text response)))
-      (.then (clojure.core/fn [text] (reader/read-string text)))))
 
 (defn- planar-block
   "A planar `channels` x `frames` block: the shape a pool renders into, and the
@@ -1518,6 +1569,55 @@
                    (get-in abi [:channels :count])
                    (wasm-kernels/wasm-kernel module abi (:memory bundle)
                                              {:precision (:precision bundle)}))))))))))
+
+(defn- play-browser-host-block
+  "Play one note on a pool over `kernel` and return the rendered block.
+
+  The check that consumes this plays the *same* note on two pools — one over a
+  kernel assembled through `omkamra.dsp.hosts.browser`, one over the interpreter
+  oracle — so the block is the only thing that varies."
+  [runtime channels kernel]
+  (let [p (pool/voice-pool runtime kernel)
+        block (render-block channels 4)]
+    (pool/note-on! p 60 1.0)
+    (pool/render! p block 4 48000.0)
+    (block->vectors block channels)))
+
+(defn- check-browser-host-assembly
+  "Assemble one browser kernel through `omkamra.dsp.hosts.browser` and compare it
+  with the interpreter oracle over the same artifact.
+
+  This is the check that proves the browser host assembler itself: the artifact
+  is the one `dsp/compile` produced (served whole, not reconstructed from
+  flattened pieces), and `host-kernel!` is what builds the kernel over it —
+  importing a JavaScript module, or assembling WAT with WABT."
+  [target artifact runtime]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        channels (long (or (get-in artifact [:abi :channels :count]) 1))
+        expected (play-browser-host-block
+                  runtime channels
+                  (interpreter-kernels/interpreter-kernel
+                   (:ir artifact) (:abi artifact) {:containment :off}))
+        nm (str label " browser host assembly")]
+    (-> (browser-host/host-kernel! artifact {:containment :off})
+        (.then
+         (clojure.core/fn [kernel]
+           (let [actual (play-browser-host-block runtime channels kernel)]
+             (require! (= actual expected)
+                       (str nm " drifted from the interpreter: "
+                            (pr-str actual) " vs " (pr-str expected)))
+             {:name nm :passed? true
+              :detail (str "a " label " kernel assembled through "
+                           "omkamra.dsp.hosts.browser matched the interpreter")}))))))
+
+(defn- browser-host-assembly-test
+  "Fetch a whole artifact and assemble it through the browser host."
+  [target]
+  (-> (fetch-edn (str "/omkamra/dsp/harness/testbed/browser-host-bundle?target="
+                      (name target)))
+      (.then
+       (clojure.core/fn [bundle]
+         (check-browser-host-assembly target (:artifact bundle) (:runtime bundle))))))
 
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
@@ -1850,33 +1950,26 @@
 (defn- render-fused-worklet
   "Render one block on a fresh fused worklet node and return its first channel.
 
-  `options` is the processor's shape and `parameters` the node's own parameter
-  names and values, both plain Clojure data; `bytes` is a Wasm module's compiled
-  bytes, which only the Wasm adapter needs and which has to be set on the options
-  object after the conversion."
-  [worklet-url processor options parameters bytes]
-  (let [context (js/OfflineAudioContext. 1 256 44100)]
-    (-> (.addModule (.-audioWorklet context) (str worklet-url "?v=" (js/Date.now)))
+  `context` is the node's; `install` is
+  `omkamra.dsp.hosts.browser/install-worklet!`'s result (the processor name and
+  its ABI-derived options); `parameters` are the node's own parameter values;
+  `reset?` asks for a reset, which a Wasm adapter needs after instantiation so
+  its first block is a fresh pool's."
+  [context {:keys [processor-name processor-options]} parameters reset?]
+  (let [node-options (clj->js {:numberOfInputs 0
+                               :numberOfOutputs 1
+                               :channelCount 1
+                               :channelCountMode "explicit"
+                               :outputChannelCount [1]
+                               :parameterData parameters
+                               :processorOptions processor-options})
+        node (js/AudioWorkletNode. context processor-name node-options)]
+    (.connect node (.-destination context))
+    (-> (worklet-ready node)
         (.then
          (clojure.core/fn [_]
-           (let [node-options (clj->js {:numberOfInputs 0
-                                        :numberOfOutputs 1
-                                        :channelCount 1
-                                        :channelCountMode "explicit"
-                                        :outputChannelCount [1]
-                                        :parameterData parameters
-                                        :processorOptions options})]
-             (when bytes
-               (aset (aget node-options "processorOptions") "wasmBytes" bytes))
-             (let [node (js/AudioWorkletNode. context processor node-options)]
-               (.connect node (.-destination context))
-               (-> (worklet-ready node)
-                   (.then
-                    (clojure.core/fn [_]
-                      ;; A Wasm adapter initializes its instance itself; a reset
-                      ;; makes the block it renders the one a fresh pool would.
-                      (if bytes (worklet-reset! node) (js/Promise.resolve nil))))
-                   (.then (clojure.core/fn [_] (.startRendering context))))))))
+           (if reset? (worklet-reset! node) (js/Promise.resolve nil))))
+        (.then (clojure.core/fn [_] (.startRendering context)))
         (.then (clojure.core/fn [buffer]
                  (vec (array-seq (.getChannelData buffer 0))))))))
 
@@ -1925,70 +2018,45 @@
                          " frequency, and both together as their sum (worst " worst
                          ")")})))))
 
-(defn- fused-worklet-options
-  "The processor shape a fused worklet node needs, read from the fused bundle's
-  ABI: the interface's own parameter names and defaults, so nothing about the
-  fused interface is written down twice."
-  [bundle processor-options]
-  (let [abi (:abi bundle)
-        f64? (= :f64 (:precision bundle))]
-    (merge {:channels (long (or (get-in abi [:channels :count]) 1))
-            :frameCapacity 256
-            :elementBytes (if f64? 8 4)
-            :elementType (if f64? "f64" "f32")
-            :controlNames (mapv (comp name :name) (:controls abi))
-            :controlDefaults (mapv (clojure.core/fn [control]
-                                     (double (or (:default control) 0.0)))
-                                   (:controls abi))}
-           processor-options)))
+;; `fused-worklet-options` was removed in P14: the processor options are now
+;; derived from the fused artifact by `omkamra.dsp.hosts.browser/processor-options`.
 
 (defn- javascript-fused-worklet-test
   "The JavaScript host: one worklet node over the fused kernel, driven by the
   fused interface's per-slot parameters (F5)."
   []
-  (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-pool-bundle?slots=2")
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-worklet-artifact?slots=2")
       (.then
-       (clojure.core/fn [bundle]
-         (let [options (fused-worklet-options
-                        bundle
-                        {:kernelUrl (str "/omkamra/dsp/harness/testbed/fused-pool-source"
-                                         "?slots=2&precision="
-                                         (name (:precision bundle)))
-                         :inputChannels 0})]
-           (check-fused-worklet
-            "JavaScript fused worklet"
-            (clojure.core/fn [parameters]
-              (render-fused-worklet
-               "/omkamra/dsp/harness/testbed/squint-fused-worklet"
-               "omkamra-dsp-fused-kernel" options parameters nil))))))))
+       (clojure.core/fn [artifact]
+         (check-fused-worklet
+          "JavaScript fused worklet"
+          (clojure.core/fn [parameters]
+            (let [context (js/OfflineAudioContext. 1 256 44100)]
+              (-> (browser-host/install-worklet!
+                   context artifact
+                   {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                    :processor-name "omkamra-dsp-fused-kernel"
+                    :kernel-source (:source artifact)})
+                  (.then (clojure.core/fn [install]
+                           (render-fused-worklet context install parameters false)))))))))))
 
 (defn- wasm-fused-worklet-test
   "The Wasm host: one worklet node over the fused module, driven by the fused
   interface's per-slot parameters (F5)."
   []
-  (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-pool-bundle?target=wasm&slots=2")
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-worklet-artifact?target=wasm&slots=2")
       (.then
-       (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
-             (.then
-              (clojure.core/fn [bytes]
-                (let [memory (:memory bundle)
-                      options (fused-worklet-options
-                               bundle
-                               {:inputChannels 0
-                                :inputOffset (:input-offset memory)
-                                :outputOffset (:output-offset memory)
-                                :channels (long (or (get-in memory [:regions :output
-                                                                    :channels])
-                                                    1))
-                                :frameCapacity (long (:frame-capacity memory))
-                                :channelStride (long (:channel-stride memory))})]
-                  (check-fused-worklet
-                   "Wasm fused worklet"
-                   (clojure.core/fn [parameters]
-                     (render-fused-worklet
-                      "/omkamra/dsp/harness/testbed/squint-wasm-fused-worklet"
-                      "omkamra-dsp-wasm-fused-kernel" options parameters bytes)))))))))))
+       (clojure.core/fn [artifact]
+         (check-fused-worklet
+          "Wasm fused worklet"
+          (clojure.core/fn [parameters]
+            (let [context (js/OfflineAudioContext. 1 256 44100)]
+              (-> (browser-host/install-worklet!
+                   context artifact
+                   {:base-url "/omkamra/dsp/harness/testbed/worklet-base-wasm"
+                    :processor-name "omkamra-dsp-wasm-fused-kernel"})
+                  (.then (clojure.core/fn [install]
+                           (render-fused-worklet context install parameters true)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A fused pool: one process, slots voices (M6c)
@@ -2826,6 +2894,39 @@
                   (check-reference-host "Wasm instrument host"
                                         bundle voice-kernel bus-runner nil)))))))))
 
+(defn- browser-instrument-compilation-test
+  "Compile the reference instrument *in the page* and play it.
+
+  The instrument-host checks consume a program the JVM compiled; this is the one
+  that says the page can produce that program itself — the portable
+  `omkamra.dsp.instrument.program` lowering, folding the post-mix chain and
+  compiling it with the compiler that lives in this bundle, plus
+  `omkamra.dsp.hosts.browser`'s own kernels. It asserts the built instrument
+  plays finite, non-silent audio."
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        nm (str label " instrument compilation")]
+    (-> (reference-synth/build-instrument!
+         reference-synth/reference-instrument
+         {:target target :containment :off})
+        (.then
+         (clojure.core/fn [instrument]
+           (let [block (planar-block 2 64)]
+             (reference-synth/note-on! instrument 60 0.8)
+             (reference-synth/set-controller! instrument 1 0.7)
+             (dotimes [_ 4]
+               (reference-synth/render! instrument block 64))
+             (let [channels (block->vectors block 2)]
+               (require! (all-finite? channels)
+                         (str nm " rendered a non-finite sample"))
+               (require! (audible? channels)
+                         (str nm " rendered silence"))
+               {:name nm
+                :passed? true
+                :detail (str "the page folded, compiled, and played the reference "
+                             "instrument (" label ") for "
+                             (count (first channels)) " frames")})))))))
+
 ;; ---------------------------------------------------------------------------
 ;; The post-mix chain's own regions (H2)
 ;; ---------------------------------------------------------------------------
@@ -3304,6 +3405,12 @@
                      (fn [] (-> (javascript-pool-test) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm pool host")
                      (fn [] (-> (wasm-pool-test) (.then (fn [r] [r])))))
+                   (when (selected? selection "JavaScript browser host assembly")
+                     (fn [] (-> (browser-host-assembly-test :js)
+                                (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm browser host assembly")
+                     (fn [] (-> (browser-host-assembly-test :wasm)
+                                (.then (fn [r] [r])))))
                    (when (selected? selection "JavaScript lane delivery")
                      (fn [] (-> (javascript-lane-test) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm lane delivery")
@@ -3376,6 +3483,12 @@
                      (fn [] (-> (javascript-instrument-test) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm instrument host")
                      (fn [] (-> (wasm-instrument-test) (.then (fn [r] [r])))))
+                   (when (selected? selection "JavaScript instrument compilation")
+                     (fn [] (-> (browser-instrument-compilation-test :js)
+                                (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm instrument compilation")
+                     (fn [] (-> (browser-instrument-compilation-test :wasm)
+                                (.then (fn [r] [r])))))
 ;; The post-mix chain's own regions (H2): the chain is one processor run once
 ;; per channel, so its lane and shared regions are instrument-level, written once
 ;; and read by every channel's instance.
@@ -3396,10 +3509,15 @@
                      (fn [] (schedule-invariance-tests)))
                    (when (selected? selection "worker event transport")
                      (fn [] (-> (transport-test) (.then (fn [r] [r])))))
-                   (when (selected? selection "fused worklet")
+                   (when (selected? selection "worklet event splitting with an input")
+                     (fn [] (-> (gain-events-test) (.then (fn [r] [r])))))
+                   ;; Name each check specifically: with one shared needle,
+                   ;; selecting the Wasm test also ran the JavaScript one
+                   ;; (CURRENT_STATUS bug 19).
+                   (when (selected? selection "JavaScript fused worklet")
                      (fn [] (-> (javascript-fused-worklet-test)
                                 (.then (fn [r] [r])))))
-                   (when (selected? selection "fused worklet")
+                   (when (selected? selection "Wasm fused worklet")
                      (fn [] (-> (wasm-fused-worklet-test)
                                 (.then (fn [r] [r])))))
                    (when (selected? selection "AudioWorklet")

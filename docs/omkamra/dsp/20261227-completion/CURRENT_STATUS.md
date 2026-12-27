@@ -1,0 +1,222 @@
+# omkamra.dsp — Current Status (2026-12-27)
+
+A complete snapshot of `omkamra.dsp` as of baseline commit **`b0e79fc`** (last
+code commit **`1f99826`**, *P13e dropped*; `b0e79fc` only reorganized docs).
+Read this before starting implementation under [`PLAN.md`](PLAN.md).
+
+---
+
+## 1. Executive Summary
+
+- **Completion estimate:** ~75–80% of the compiler and runtime.
+- **Completed MVP workstreams** (see [`../20261023-mvp/PHASES.md`](../20261023-mvp/PHASES.md)):
+  - **P0–P13:** P13a–P13d complete; P13e dropped (`D93`, error boundary moved to P15).
+  - **M (M1–M5):** Instrument parameters, modulation matrix, lanes, shared controls.
+  - **F (F0–F5):** Voice fusion deployed through pool, instrument, lanes, and worklets.
+  - **H2–H5:** Post-mix bus lanes/shared (`D67`), per-channel lane (`D68`), stateless fused slot identity (`D70`), array fields in arrays of records (`D71`).
+  - **Standard library:** 9 `.cljc` modules (`src/omkamra/dsp/library/*.cljc`, 809 lines) complete with no stubs.
+- **Last recorded test run** (2026-10-25, `20261023-mvp/DIARY.md`):
+  - JVM: **284 tests / 2,620 assertions / 0 failures**
+  - Browser: **54/54**
+  - Parity: **211 cases, no gaps**
+  - Compiler equivalence: **60/60 definitions, 0 skipped** (older docs still mention 8 skipped library defs)
+- **Not yet done:**
+  - **P14** — Artifact-driven worklet installation & symmetric JS/Wasm adapter protocols.
+  - **H1** — AudioWorklet runtime owning a voice pool (lanes, shared, `:activity`, per-slot reset, allocator, sample-accurate mono & stereo notes).
+  - **P15** — Unified `:dsp/error` boundary, static safety checks, debug dumps, `:optimize` passes, `comb/guard` for `:void` processes, zero-alloc host modulation.
+  - **P16** — Three-target nREPL suites (JVM, JS, Wasm) over shared comparison/vectors, precision-aware `NaN`/`-0.0` diff reports, EDN perf/alloc budgets.
+  - **Bugs & architectural irregularities** detailed below.
+
+---
+
+## 2. Roadmap Gap Summary vs `20261023-mvp`
+
+| Area | Status | Notes |
+|---|---|---|
+| Core language, IR, linking, 4 targets | Done | Bugs in `lower-call`, `inline-value`, `:array-id`, `check-function-entry!` for `:jvm`, `f64-sin-cos`, operand re-emission |
+| Browser compilation (SCI + Squint + WAT) | Done | `compiler equivalence` 60/60, `source equivalence` 8 cases + reference synth |
+| Wasm ABI & memory layout (`P12`) | Done | Redundant metadata keys (`:memory` flat offsets omit `:shared-offset`; repeated `:abi`/`:module`/`:metadata`/`:wasm-abi`) |
+| WABT assembly (`D73`) | Browser-side | Pinned to `"wabt": "1.0.39"` in `package.json`; `:bytes nil` from `dsp/compile`; currently only invoked inside `harness/testbed.cljs` |
+| Standard library (`P7`) | Done | `library/doc.clj` writes to stale nonexistent path; minor stale docstrings |
+| Voice pool, fusion, bus, modulation | Done | `fused-jvm-kernel` missing `:reset!` NPE; `wasm-bus-kernel` skips initial `reset`; host modulation & sequencer allocate |
+| P14 — Worklet installation | **Open** | `testbed.clj` runs `squint/compile-string` + `str/replace` per request; `testbed.cljs` hardcodes `processorOptions`; JS/Wasm adapters asymmetric |
+| H1 — Worklet pool runtime | **Open** | Not started; no lanes, shared, `:activity`, per-slot reset, allocator, or note splitting in worklets |
+| P15 — Safety, diagnostics, optimization | **Partial** | Only P15a capability table exists; no static safety checks, no unified `:dsp/error`, no debug dumps, `:optimize` never read |
+| P16 — Conformance & release gates | **Partial** | Automated JVM + browser suites exist, but fragmented/duplicated; no NaN/`-0.0` diff reports; no shared malformed/conversion vectors; no EDN budgets (CI dropped per 2026-12-27 plan) |
+
+---
+
+## 3. Concrete Bugs & Semantic Discrepancies Found
+
+*No `TODO`, `FIXME`, `HACK`, `XXX`, `not yet`, or `unimplemented` markers exist under `src/omkamra/dsp*`.* The following are real code defects discovered by audit:
+
+### Critical / functional bugs
+
+1. **`fused-jvm-kernel` NPE on containment reset** — `src/omkamra/dsp/kernels/jvm.clj:179-198`
+   - In the fused branch of `create-voice`, `current` never sets `:reset!`, yet line 198 binds `:reset! (:reset! held)` → `nil`.
+   - `mixing/mix-block!` (`src/omkamra/dsp/kernels/mixing.cljc:195`) calls `((:reset! voice))` on a non-finite block → `NullPointerException` on the audio thread.
+   - The other 3 fused kernels (`interpreter.cljc:110`, `js.cljs:154`, `wasm.cljs:294`) set `:reset!` properly.
+2. **`wasm-bus-kernel` skips `reset` on instantiation** — `src/omkamra/dsp/kernels/wasm.cljs:417-436`
+   - Unlike `wasm-kernel` (lines 224–228, 254–255, `D59`), `create-bus` never invokes `reset`, so bus stages with non-zero state initializers start at zero.
+3. **`worklet_adapters/js.cljs` `"status"` ignores `this.ready`** — `src/omkamra/dsp/worklet_adapters/js.cljs:104-105`
+   - Replies `{type: "ready"}` unconditionally even if constructor threw into `catch` (lines 117–120).
+   - Once an event sets a control, `event-set[control] = 1` (line 182) stays latched forever (no reset handler).
+4. **`float->int` diverges on all 5 execution paths**
+   - Interpreter (JVM) (`targets/interpreter.cljc:148-151,709-710`): `(int value)` → throws on `NaN`, `±Inf`, out-of-range.
+   - Interpreter (CLJS) (`targets/interpreter.cljc:148-151,709-710`): `(bit-or value 0)` → `0` for `NaN`/`±Inf`, wraps mod 2³².
+   - JVM bytecode (`targets/jvm.clj:597-599`): `d2i`/`f2i` → `0` for `NaN`, saturates to `INT_MIN`/`INT_MAX`.
+   - JS (`targets/js.cljc:508-510`): `__dsp_i32(Math.trunc(x))` → `0` for `NaN`/`±Inf`, wraps mod 2³².
+   - Wasm (`targets/wasm.cljc:528-529`): `i32.trunc_{f32,f64}_s` → traps on `NaN`, `±Inf`, out-of-range.
+   - *Decision in `PLAN.md`:* configurable `:float->int` (`:saturating` default, `:native` opt-in).
+5. **`lower-call` `:effects` truthiness bug** — `src/omkamra/dsp/ir.cljc:1567`
+   - `(if partition-base #{:call :read-state :write-state} #{:call})` checks an integer `>= 0` (always truthy), tagging stateless calls as stateful. Should check `(pos? partition-size)`.
+6. **`:array-id` always `nil` in `:dynamic-array-index` diagnostics** — `src/omkamra/dsp/ir.cljc:2639` vs `1141-1146,1189-1195`
+   - `lower-array-load` / `lower-array-store` never attach `:array-id` (same fallback at `interpreter.cljc:573`).
+7. **`inline-value` skips `:buffer-load` `:index`** — `src/omkamra/dsp/ir.cljc:2998-3053`
+   - Falls through without recursing into `(:index expr)` (unlike `rebase-expression` at line 2958).
+8. **`check-function-entry!` bypassed for `:jvm`** — `src/omkamra/dsp/compiler.cljc:384-394` vs `src/omkamra/dsp.clj:180-195`
+   - Only runs in `compile-target :default`; stateful/local-array `:function` compiled for `:jvm` fails deep inside bytecode emission (`jvm.clj:539`).
+9. **`:wasm-math` silently ignored on non-Wasm targets** — `src/omkamra/dsp/targets/capability.cljc:106`
+   - Only validated when `wasm-math-at` is truthy.
+10. **`targets/js.cljc` `zero-initializer?` misses `:boolean` `false`** — `src/omkamra/dsp/targets/js.cljc:614-627`
+    - Unlike `ir.cljc:3315` and `targets/wasm.cljc:1161`.
+11. **`targets/wasm.cljc` `f64-sin-cos` lacks huge-finite guard** — `src/omkamra/dsp/targets/wasm.cljc:740`
+    - Guards `NaN` and `±Inf`, but finite `|x|` above ~`1.45e19` can trap on `i64.trunc_f64_s`.
+12. **`instrument/program.cljc` `set-bus-control!` ignores `:shared` bus controls** — `src/omkamra/dsp/instrument/program.cljc:322`
+    - Checks only `:bus-control-names`; `set-bus-lane!` (line 299) also does not validate lane names.
+13. **`synth.cljc` bare `Math/pow` without reader conditional** — `src/omkamra/dsp/synth.cljc:168`
+    - Breaks CLJS portability for `note->frequency`.
+
+### Harness, testbed & doc bugs
+
+14. **`harness/browser.clj:391` `bench!` throws** — passes undestructured `views` (resolves to private `def views` map at line 232 instead of option).
+15. **`harness/testbed.clj:736` `?inline=1` broken** — returns `:inlined`/`:called`, while `harness/bench.clj:93` checks `(= :fused-inlined arm)`.
+16. **`harness/testbed.clj:336-341` `squint-wasm-worklet`** — compiles `one-pole` at `:f32` only and uses its descriptors for both `:f32` and `:f64`.
+17. **`harness/testbed.cljs:1157,1313` missing `(:memory plan)`** — `conformance/plan` (`conformance.clj:109-145`) never includes `:memory`, so `input-offset` and `output-offset` silently evaluate to `0` in `wasm-independence-test` and `wasm-invariance-test`.
+18. **`harness/testbed.cljs:423,428`** — catch blocks log `(:case c)` instead of `(:id c)`.
+19. **`harness/testbed.cljs:1106` vs `1117`** — `wasm-table-cos-accuracy-test` asserts `(* 1.2 sin)` while printing `(* 1.5 sin)`.
+20. **`harness/testbed.cljs:3380-3385`** — duplicate `when (selected? selection "fused worklet")` check.
+21. **`library/doc.clj:126` stale output path** — writes to nonexistent `src/omkamra/dsp/docs/mvp/LIBRARY.md` instead of `docs/omkamra/dsp/20261023-mvp/LIBRARY.md` (affects `tests/library.clj:189`); line 27 typo `"CSP"` instead of `"DSP"`.
+22. **Stale doc refs after `b0e79fc`** — `RULES.md:9-11`, `docs/omkamra/dsp/20261023-mvp/README.md:33`, `PLAN.md` (old namespaces `omkamra.dsp.interpreter`, `acceptance`, `testbed`, P8 multi-instance, D72 WABT pin, P13b/d status, "57 tests"), `TESTING.md:191-196` & `tests/equivalence.clj:63-68` (old 8 skipped library defs), `library/{math,effect,control}.cljc` stale docstrings, `synth/pool.cljc:700` stale `set-pan!` docstring, `examples/demo_synth.clj:43-46` stale docstring.
+
+---
+
+## 4. Real-Time Safety Hazards & False Claims
+
+- **`instance.clj:94-95` per-call allocation:** `real-region?` creates `(class (double-array 0))` and `(class (float-array 0))` on every `process!` call with lanes/shared instead of caching classes at top level.
+- **Unhinted `alength` (reflective allocation on JVM, `D26`):**
+  - `targets/jvm.clj:896,899` (`check-lanes!`) and `922,925` (`check-shared!`) — despite `real-array-length` at lines 763–770.
+  - `targets/interpreter.cljc:332,335,341,344,348,352,386,389,395,398,630` — despite `buffer-length` at lines 125–131.
+- **`synth/pool.cljc:25-29` claims never to throw**, yet `note-on!`, `note-off!`, `all-notes-off!`, and `render!` call `check-live!` (derefs `atom` + throws `ex-info` at lines 439–443), `poly-note-on!` throws on `(neg? index)` (line 971), and `render!` throws on negative/oversized `frames` (lines 1278–1283).
+- **`examples/reference_synth.cljc:364-365` claims `render!` "Allocates nothing"**, yet calls `reference/apply-modulation!` (`reference.cljc:136-146`) → `modulation/{instrument-state,instrument-reducer,publisher}` (`modulation.cljc:222-274,323-377`), which allocate persistent maps/vectors/seqs and mutate `atom`s every block per voice.
+- **`sequencer.cljc:29-31` claims `render!` "allocates nothing"**, yet allocates closures, a context map, iterates `(vals pools)`, and resets two `atom`s (`sequencer.cljc:213-249`).
+- **`schedule.cljc:150-165,209-214`**: `apply-parameter-events!` allocates via `assoc`; `render-block!` allocates a fresh context map per segment.
+- **`worklet_adapters/js.cljs:188`**: `(.subarray out ...)` allocates typed-array wrapper views inside `process()` on event-split sub-blocks.
+- **`instrument/program.cljc:367-379`**: no non-finite containment on post-mix bus output.
+- **No browser/worklet zero-alloc test exists today** (only static metadata `:realtime {:allocations? false}` is asserted in `tests/js.clj:136-137`).
+- **JVM `ThreadMXBean` allocation checks are bounded, not zero** (and silently skip if unavailable): `tests/jvm.clj` (`baseline + 4 * calls`), `tests/synth.clj` (`2048` bytes/cycle), `tests/reference.clj` (`4096` bytes/cycle audio, `262144` bytes/step off-thread).
+- **Positive note:** Hot loops in `mixing.cljc`, `pool.cljc`, `event.cljc`, `schedule.cljc`, and `kernels/jvm.clj` are carefully primitive-hinted; `event.cljc` is lock-free (`AtomicLong`/`AtomicReferenceArray`). No explicit locks or logging exist in runtime audio paths.
+
+---
+
+## 5. Domain Separation Irregularities (JVM / JS / Wasm / Shared)
+
+1. **Missing browser host counterpart:** `src/omkamra/dsp/hosts/` only has `jvm.clj`; browser kernel/bus assembly lives ad-hoc in `harness/testbed.cljs` (`2798,2823,2943,2982,3074,3113`). Docstrings in `hosts/jvm.clj`, `synth/bundle.cljc`, and `kernels/*` mispoint callers to `kernels.js`.
+2. **JVM assumptions in `.cljc`:**
+   - `synth/bundle.cljc:16-19,93,133` defaults `:target` to `:jvm` and uses `#?(:clj (requiring-resolve ...))` at line 51.
+   - `instrument/program.cljc:23-136` wraps all instrument/bus lowering in `#?(:clj ...)`, and lines 208–232 throw on `:cljs` for missing `:kernel`/`:bus-kernel`.
+   - `examples/reference_synth.cljc:275-301` wraps `build-instrument`/`reference-synth` in `#?(:clj ...)`.
+   - `synth/pool.cljc:163-173` allocates `js/Float64Array` in `make-longs` (whereas `event.cljc:72` uses `js/Int32Array`).
+3. **Compiler / target coupling & asymmetry:**
+   - Target list `[:interpreter :jvm :js :wasm]` repeated in `descriptor.cljc:26,198`, `targets/capability.cljc:30-46`, and `compiler.cljc:388-394`.
+   - `compiler.cljc:24-27` statically requires `interpreter`, `js` (which requires `squint.compiler`), and `wasm`, while `:jvm` registers via `defmethod` in `dsp.clj:180-195` (which also pulls `malli` + `squint` just to load JVM macros).
+   - `compiler.cljc:30-44` hardcodes `:views {:jvm ... :js ... :wasm ...}`.
+   - `ir.cljc:14` requires `targets.capability` (inverted front-end → targets dependency).
+   - `source.cljc:25` eagerly requires `sci.cljc` (pulling `sci`, `combinators`, `source-reader` even for `:evaluator :native`).
+   - `targets/capability.cljc:55` hardcodes `(= :interpreter target)`.
+4. **Extension / facade mismatches:**
+   - `instance.clj` claims target-neutrality (`D89`) but is `.clj` and uses `double-array`/`float-array`.
+   - `dsp.clj` (272 lines) re-exports `link` and `instance/*`; `dsp.cljs` (49 lines) only defines `compile`.
+   - Kernel constructors take `precision` inconsistently (options map vs 3rd/4th positional arg vs read from `abi`/`ir`/`artifact`).
+   - `library_registry.cljc:16-24,41-50` lists the 9 library namespaces twice.
+   - `examples/demo_synth.clj` is JVM-only and uses a legacy hand-rolled modulation loop rather than `omkamra.dsp.modulation` / `omkamra.dsp.instrument`.
+   - `examples/reference_synth.cljc:118` uses hardcoded `white-noise 12345` seed for every voice.
+   - `combinators.cljc:113,329` and `graph.cljc:105` use `clojure.core/gensym` rather than `omkamra.dsp.names`.
+   - `harness/conformance.clj` is `.clj` despite containing portable comparison/coverage/parity logic.
+   - `harness/browser.clj:262-275` hardcodes Linux `chrome-headless-shell-linux64/chrome-headless-shell`.
+   - `harness/testbed.cljs` hardcodes `44100.0`/`48000.0` sample rates, `js/Float32Array`, `256` frames, `5000` ms timeouts, and URL paths.
+
+---
+
+## 6. Code Duplication Inventory
+
+| Area | Locations | Notes |
+|---|---|---|
+| **Voice kernels bypass `kernels/regions.cljc`** | `kernels/{interpreter.cljc,jvm.clj,js.cljs,wasm.cljs}` | Bus kernels reuse `regions`, voice kernels inline layout/offset/write — preventing scalar broadcast on voice `write-shared!` (forcing `pool.cljc:241-249` workaround) |
+| **Fusion validation, `slot-rows`, `partition-specials`** | All 4 voice kernels | Identical checks, mapping loops, and bit-sorted specials |
+| **Fused refcounted `create-voice`/`destroy-voice!`** | All 4 voice kernels | Identical `created`/`current` volatiles + `(mod @created slots)` / `(inc (quot @created slots))` |
+| **`write-voice-controls!` & `read-specials!`** | All 4 voice kernels | Same indexing structure |
+| **Bus kernel region/closure boilerplate** | All 4 bus kernels | Identical stride/layout/region/`:write-lane!`/`:write-shared!` setup |
+| **`mix-voice!` vs `copy-region!`** | `kernels/wasm.cljs:365-370` vs `380-392` | Duplicate loop in same file |
+| **Worklet adapter boilerplate** | `worklet_adapters/{js,wasm}.cljs` | Fallback `one-pole` defaults, `control-offset`, `process-args`, channel clamp/zero-fill; `wasm.cljs:100-124` duplicates validity check |
+| **Identifier/ID mangling** | `targets/{js,wasm,jvm}` (6 sites) | Slight regex inconsistencies (`$` allowed in JS/JVM, not Wasm `mangle-id`) |
+| **Buffer/state validation helpers** | `targets/interpreter.cljc:323-401` vs `targets/jvm.clj:757-853` | ~80 lines each, structurally parallel |
+| **`zero-initializer?`** | `ir.cljc:3299-3316`, `targets/js.cljc:614-627`, `targets/wasm.cljc:1150-1161` | JS misses boolean `false` |
+| **Taylor factorial coefficients** | `targets/wasm.cljc:643-650` vs `691-698` | Character-for-character identical |
+| **`macro-aliases`/`macro-refers`/`source-of`** | `dsp.clj:29-41` vs `sci.cljc:49-65,93-107` | Duplicated in embedded SCI bootstrap string |
+| **`buffer-access-form?`** | `linker.cljc:277-288` vs `ir.cljc:846-857` | Identical syntactic walk |
+| **Callee ABI flag predicates** | `targets/{js,wasm,jvm}` (6 sites) | Same `(or (seq (:region-slots def)) (:lane-region? def))` rule |
+| **`lane-region`/`shared-region` flattening** | `instance.clj:97-140` vs `142-193` | ~45 lines each |
+| **Operand re-emission (no hoisting)** | `targets/js.cljc:441-449`, `wasm.cljc:540-559,585-596`, `jvm.clj:370-381` | Exponential growth on nested `copysign`/int `min`/`max` |
+| **Wasm redundant artifact metadata** | `targets/wasm.cljc:1430-1444,1482-1508` | Flat offsets omit `:shared-offset`; repeated `:memory`/`:exports`/`:physical-type` |
+| **Scalar comparison & Wasm tolerance** | `conformance.clj:203-250`, `testbed.cljs:68-115`, `diff.cljc:29-40` | Triplicated; `conformance.clj` `:wasm` method is dead |
+| **Bundle/source endpoints** | `harness/testbed.clj` (11+ fixtures) | Repeated `{bundle, source}` boilerplate |
+| **JS blob-URL / Wasm instantiate wrappers** | `harness/testbed.cljs` (~12 copies) | Identical import/revoke & compile/instantiate blocks |
+| **Mismatch/diff helpers** | `harness/testbed.cljs` (`worst-abs-diff`, `max-abs-diff`, `first-mismatch`, `describe-mismatch`) | 4 overlapping helpers |
+| **Duplicate fixture definitions** | `bounded-loop-definition` (`testbed.clj:18-34`, `tests/wasm.clj:122-135`); `lane-in-callee` (`call_fixture.cljc:65-72`, `fixtures.clj:598-604`) | Divergent arities on `lane-in-callee` |
+| **`equivalence.cljs` loops & seeding** | `equivalence.cljs:173-208` vs `255-289`; `37-42` vs `321-323` | Duplicated JS/Wasm compile-diff and `registry/seed` |
+
+---
+
+## 7. Dead Code & Oversized Files
+
+- **Dead leftovers:**
+  - `targets/jvm.clj:1240-1241,1263`: unused `channel-slot` local (leftover from `D40`).
+  - `targets/wasm.cljc:1249-1250`: unused `$channel` local (leftover from `D40`).
+  - `targets/js.cljc:115,213`: unused `channels` parameter threaded through lowering.
+  - `descriptor.cljc:31,203`: `:optimize` option validated/defaulted, never read.
+  - `ir.cljc:3382-3391`: `expression-operators` has zero callers.
+  - `harness/conformance.clj:239-245`: dead `:wasm` `within-tolerance?` method.
+- **Oversized monolithic files:**
+  - `src/omkamra/dsp/harness/testbed.cljs` — **3,521 lines** (mixes conformance, integration tests, worklets, WABT, UI, benchmarks)
+  - `src/omkamra/dsp/ir.cljc` — **3,391 lines** (lowering, inlining, target-prep, canonical serialization, diagnostics, policy)
+  - `src/omkamra/dsp/tests/synth.clj` — **1,720 lines** (61 deftests)
+  - `src/omkamra/dsp/targets/wasm.cljc` — **1,509 lines**
+  - `src/omkamra/dsp/targets/jvm.clj` — **1,406 lines**
+  - `src/omkamra/dsp/harness/testbed.clj` — **1,002 lines**
+
+---
+
+## 8. P15 Error-Boundary Status (Per Namespace)
+
+| Namespace | `:dsp/error` keys today | Missing |
+|---|---|---|
+| `capture.cljc` | `:invalid-definition` | `:target`, `:precision` (N/A at capture) |
+| `descriptor.cljc` | `:invalid-definition` | consistent `:dsp/form` |
+| `linker.cljc` | `:invalid-definition`, `:cyclic-dependency` | omitted on several throws (`44,53,99-116,356-365`) |
+| `ir.cljc` | `:invalid-definition`, `:invalid-ir` | no `:dsp/source`, `:dsp/path`, `:dsp/definition`, `:target`, `:precision` |
+| `compiler.cljc` | `:unsupported-capability`, `:invalid-definition`, `:unsupported-option` | 3 throws have no `:dsp/error` (`381,392,422`) |
+| `sci.cljc` | **none** | SCI read/eval/macro exceptions propagate unwrapped |
+| `targets/{interpreter,js,wasm,jvm}` | **none** | bare `ex-info` with ad-hoc maps |
+
+---
+
+## 9. Toolchain Wiring Snapshot
+
+- **WABT:** `package.json:7` `"wabt": "1.0.39"` (matched by `targets/wasm.cljc:1465-1466`, guarded by `tests/wasm.clj:85-96`). Used only in `harness/testbed.cljs:28,583-595`.
+- **Squint:** `deps.edn:20` `0.15.212`. Used by `targets/js.cljc:34` (standalone modules, zero `squint_core` refs) and `harness/testbed.clj:14,297-341` (compiles `worklet_adapters/{js,wasm}.cljs` on demand with `{:elide-imports true}` + prepended `squint-core`).
+- **SCI:** `deps.edn:21` `0.15.59`. Used by `sci.cljc:26` → `source.cljc` (runs on both JVM and browser).
+- **Shadow:** `deps.edn:129` `3.5.8`. Two builds in `shadow-cljs.edn`:
+  - `:omkamra.dsp.harness.testbed` (stubs `"fs"` and `"process"` to `src/omkamra/dsp/wabt-fs-stub.js` for WABT's Emscripten bundle).
+  - `:omkamra.dsp.worker` (`:devtools {:enabled false}`, `:web-worker true`, entry `omkamra.dsp.worker/init`).
+- **CI / build scripts:** None (`.github/` absent; `Makefile` only starts nREPL).

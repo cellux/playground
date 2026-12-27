@@ -434,3 +434,37 @@
     (dotimes [_ 5] (pool/mix-voice! kernel slot-0 output 128 48000.0))
     (is (= 0.0 (activity slot-0)) "the finished slot reads inactive")
     (is (= 1.0 (activity slot-1)) "and its neighbour still reads active")))
+
+(defn- trunc-chain
+  "`(trunc (trunc … sample))`, nested `n` deep."
+  [n]
+  (if (zero? n) 'sample (list 'trunc (trunc-chain (dec n)))))
+
+(deftest jvm-trunc-evaluates-its-operand-once
+  ;; Bug 14. `trunc` is `copySign(floor(abs x), x)`, and the old lowering built
+  ;; `x` twice, so a chain of `n` trunc's emitted 2^n copies of the innermost
+  ;; expression. The temporary double evaluates it once, so the class grows with
+  ;; `n`.
+  (let [bytes (fn [n]
+                (alength ^bytes (:bytes
+                                 (dsp/compile
+                                  {:dsp/kind :function
+                                   :name 'jvm-trunc-chain
+                                   :params [{:name 'sample :type :float}]
+                                   :process {:input :sample}
+                                   :return-type :float
+                                   :body [(trunc-chain n)]}
+                                  {:target :jvm :entry :process
+                                   :precision :f32}))))]
+    (testing "trunc still truncates toward zero, at both widths"
+      (let [definition {:dsp/kind :function :name 'jvm-trunc-one
+                        :params [{:name 'sample :type :float}]
+                        :return-type :float :body ['(trunc sample)]}
+            interpreter (dsp/compile definition {:target :interpreter})
+            jvm (dsp/compile definition {:target :jvm :precision :f32})
+            values [(float 1.7) (float -1.7) (float -0.5) (float -0.0)
+                    (float 2.9) (float -2.9)]]
+        (is (= (mapv #(dsp/invoke interpreter %) values)
+               (mapv #(dsp/invoke jvm %) values)))))
+    (testing "and nesting does not double the emitted class"
+      (is (< (bytes 8) (* 2 (bytes 4)))))))

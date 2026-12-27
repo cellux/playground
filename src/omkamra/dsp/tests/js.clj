@@ -112,7 +112,9 @@
     (is (str/includes? js-source "input[1]"))
     (is (str/includes? js-source "output[1]"))
     (is (not (str/includes? js-source "for (let channel")))
-    (is (= 8192 (:output-offset memory)))
+    ;; The canonical layout has no flat `:output-offset`; the region is the
+    ;; authority (P14).
+    (is (= 8192 (get-in memory [:regions :output :offset])))
     (is (= 16384 (:required-bytes memory)))))
 
 (deftest typed-js-and-wasm-artifacts
@@ -150,3 +152,37 @@
     (is (= (:lane-stride abi) (:shared-stride abi))
         "the shared region has the lane region's shape, so one addressing")
     (is (standalone? source))))
+
+(defn- copysign-chain
+  "`(copysign (copysign … bias) bias)`, nested `n` deep, with a leaf of the
+  input sample."
+  [n]
+  (if (zero? n)
+    'sample
+    (list 'copysign (copysign-chain (dec n)) 'bias)))
+
+(deftest javascript-copysign-reads-each-operand-once
+  ;; Bug 14. The old emission spelled the sign operand three times and the
+  ;; magnitude twice, so a chain of `n` copysigns emitted 3^n copies. The rewrite
+  ;; reads each operand once (`Math.abs` for the magnitude, `Math.sign` for the
+  ;; sign), so the module grows with `n` rather than exploding.
+  (let [definition (fn [n]
+                     {:dsp/kind :function
+                      :name 'js-copysign-chain
+                      :params [{:name 'sample :type :float}
+                               {:name 'bias :type :float}]
+                      :process {:input :sample
+                                :controls [{:name 'bias :type :float
+                                            :default 0.0}]}
+                      :return-type :float
+                      :body [(copysign-chain n)]})
+        source (fn [n] (:source (dsp/compile (definition n)
+                                             {:target :js :entry :process
+                                              :precision :f32})))]
+    (is (= 1 (count (re-seq #"Math\.sign" (source 1)))))
+    (is (= 8 (count (re-seq #"Math\.sign" (source 8))))
+        "one sign read per level, not three per nested level")
+    (is (not (str/includes? (source 3) "< 0) ||"))
+        "the boolean sign test is gone")
+    (is (< (count (source 12)) (* 4 (count (source 6))))
+        "doubling the depth less than doubles the module")))

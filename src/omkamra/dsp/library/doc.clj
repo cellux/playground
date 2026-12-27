@@ -22,7 +22,7 @@
     omkamra.dsp.library.effect])
 
 (defn definition?
-  "True for a CSP definition descriptor bound to a Var."
+  "True for a DSP definition descriptor bound to a Var."
   [value]
   (and (map? value) (= :function (:dsp/kind value))))
 
@@ -123,7 +123,7 @@
 
 (defn doc-file
   []
-  (io/file "src/omkamra/dsp/docs/mvp/LIBRARY.md"))
+  (io/file "docs/omkamra/dsp/20261023-mvp/LIBRARY.md"))
 
 (defn -main
   [& _]

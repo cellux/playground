@@ -238,20 +238,9 @@
           velocities frequencies kinds indices values stats mode
           per-voice-params pv-count shared-params parameter-slots lane-scopes
           channel-lane-names channel-lane-banks
-          shared-controls shared-buffer slot-owner instance-mixed
+          shared-controls slot-owner instance-mixed
           held-notes held-channels held-depth
           detunes bends pans bend-range special-mask activity-position special-values live?])
-
-(defn- fill-broadcast!
-  "Fill a shared region's broadcast buffer with one value.
-
-  A shared control is block-rate, but its region has the lane region's shape, so
-  the value has to sit in every frame of the slice — then any block length reads
-  it (M5)."
-  [^doubles buffer value]
-  (dotimes [index (alength buffer)]
-    (aset buffer index (double value)))
-  buffer)
 
 (defn- lane-scope
   "The delivery scope of one lane: `:shared` (one curve every voice reads) or
@@ -332,7 +321,6 @@
                               (map (fn [entry]
                                      [(:parameter entry) (:control entry)]))
                               shared-plan)
-        shared-buffer (make-doubles (max 1 (long (or (:shared-stride config) 0))))
         slot-owner (make-longs capacity)
         controls (count plan)
         parameters (or (:parameters config) {})
@@ -398,8 +386,7 @@
     ;; once, so the declared defaults have to be there before the first block.
     (doseq [[parameter control] shared-controls]
       (write-shared! kernel control
-                     (fill-broadcast! shared-buffer
-                                      (double (:default (get parameters parameter) 0.0)))))
+                     (double (:default (get parameters parameter) 0.0))))
     ;; The channel banks are allocated once, here, like every other array the
     ;; pool owns: a curve is copied in, never allocated on the audio path.
     (dotimes [index (count channel-lanes)]
@@ -415,7 +402,7 @@
                 (long mode)
                 per-voice-params pv-count shared-params parameter-slots lane-scopes
                 channel-lane-names channel-lane-banks
-                shared-controls shared-buffer slot-owner
+                shared-controls slot-owner
                 ;; One "already mixed this block" mark per *owner slot*.
                 (make-longs capacity)
                 (make-longs held-capacity) (make-longs held-capacity) (make-longs 1)
@@ -787,8 +774,7 @@
                   {:parameter name :scope scope}))
     (aset ^doubles (.-shared-params pool) (long (:index slot)) (double value))
     (if-let [control (get (.-shared-controls pool) (parameter-name name))]
-      (write-shared! (.-kernel pool) control
-                     (fill-broadcast! ^doubles (.-shared-buffer pool) value))
+      (write-shared! (.-kernel pool) control value)
       (let [^longs states (.-states pool)
             capacity (.-capacity pool)]
         (dotimes [index capacity]

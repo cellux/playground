@@ -9,8 +9,8 @@
 
   The kernel object also exposes its state arena, which is what makes
   `read-specials!` a single array read rather than a second entry point (D39)."
-  (:require [omkamra.dsp.fusion :as fusion]
-            [omkamra.dsp.kernels.mixing :as mixing]
+  (:require [omkamra.dsp.kernels.mixing :as mixing]
+            [omkamra.dsp.kernels.pool-support :as support]
             [omkamra.dsp.kernels.regions :as regions]
             [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.synth.pool :as pool]))
@@ -38,23 +38,13 @@
          control-count (clojure.core/count (:controls abi))
          ;; A fused instance holds `slots` voices, one per call site; a plain
          ;; kernel holds one (M6).
-         slots (long (or (:slots mapping) 1))
-         _ (when (and mapping
-                      (not= slots (clojure.core/count (:call-partitions abi))))
-             (throw (ex-info (str "a fused voice's slot count must be the number"
-                                  " of call sites the process has, or a slot cannot"
-                                  " be reset on its own")
-                             {:slots slots
-                              :partitions (clojure.core/count (:call-partitions abi))})))
+         slots (support/fused-slots mapping)
+         _ (support/check-fusion! (:call-partitions abi) mapping slots)
          specials (mixing/special-order (:special-slots abi))
          ;; A fused slot publishes the voice's specials from its own call
-         ;; partition (M6 seam 4), in slot order, ascending bit -- the order
-         ;; `read-specials!` reports. The arena index in each is what the slot
-         ;; reads; a plain voice's are the ABI's own.
-         partition-specials (when mapping
-                              (mapv (fn [partition]
-                                      (vec (sort-by :bit (:specials partition))))
-                                    (:call-partitions abi)))
+         ;; partition (M6 seam 4), in ascending-bit order -- the order
+         ;; `read-specials!` reports.
+         partition-specials (support/partition-specials (:call-partitions abi))
          ;; The arena range of each slot's call partition (M6a, seam 3), from the
          ;; ABI's `:call-partitions`: restoring one slot is copying this range
          ;; back from the instance's initial arena, exactly as the JVM host does
@@ -65,48 +55,21 @@
                                     {:base (long (:base partition))
                                      :size (long (:size partition))})
                                   (:call-partitions abi)))
-         ;; The base -> fused control table, one row per slot: where each control
-         ;; the pool writes lands in the fused argument list. A plain kernel has
-         ;; one identity row, so the write path is the same loop either way (M6).
-         base-count (if mapping (clojure.core/count (:hoisted mapping)) control-count)
-         slot-rows (if mapping
-                     (mapv (fn [slot]
-                             (mapv (fn [position]
-                                     (long (fusion/fused-position mapping slot position)))
-                                   (range base-count)))
-                           (range slots))
-                     [(vec (range control-count))])
+         ;; The base -> fused control table, one row per slot (M6); a plain
+         ;; kernel's single identity row makes the write path one loop either way.
+         slot-rows (support/slot-rows mapping control-count)
          ;; The process's lane layout is one flat region, but the *region*
-         ;; belongs to the voice (M4c): each voice is allocated its own, and the
-         ;; generated process takes it as its last positional argument, so the
-         ;; argument array grows by one slot.
-         lane-stride (long (or (:lane-stride abi) 0))
-         lane-layout (into {}
-                           (map (clojure.core/fn [lane]
-                                  [(clojure.core/name (:name lane))
-                                   (long (:offset lane))]))
-                           (:lanes abi))
-         lane-count (clojure.core/count lane-layout)
-         ;; A fused instance renders every slot in one call, so its one region
-         ;; holds a slice per slot and the voice's slot says which (F4).
-         lane-slots (long (or (:lane-slots abi) 1))
-         ;; The shared region is the *pool's*, not a voice's: one array, passed to
-         ;; every voice, so a broadcast parameter is written once (M5). It is the
-         ;; lane region's shape, so one addressing serves both.
-         shared-stride (long (or (:shared-stride abi) 0))
-         shared-layout (into {}
-                             (map (clojure.core/fn [control]
-                                    [(clojure.core/name (:name control))
-                                     (long (:offset control))]))
-                             (:shared abi))
-         shared-count (clojure.core/count shared-layout)
+         ;; belongs to the voice (M4c); the shared region is the pool's, one
+         ;; broadcast copy read by every voice (M5).
+         {:keys [lane-stride lane-layout lane-count lane-slots
+                 shared-stride shared-layout shared-count]}
+         (support/region-shape abi)
          shared-region (when (pos? shared-count)
                          (numbers/real-array f64? (* shared-stride shared-count)))
-         ;; Where each region sits in the generated argument list: the controls
-         ;; first, then the lane region, then the shared region.
-         lane-slot (when (pos? lane-count) (+ 3 control-count))
-         shared-slot (when (pos? shared-count)
-                       (+ 3 control-count (if (pos? lane-count) 1 0)))
+         ;; Where each region sits in the generated argument list: the output,
+         ;; frames, sample-rate and the controls, then the regions.
+         {:keys [lane-slot shared-slot]}
+         (support/argument-slots 3 control-count lane-count shared-count)
          ;; Every voice is its own instance, so the key is creation order (M6); a
          ;; fused instance makes `slots` handles share one, and `current` is that
          ;; instance while its handles are being created.
@@ -187,25 +150,19 @@
              (throw (ex-info "this DSP voice declares no such shared control"
                              {:control control
                               :controls (vec (sort (keys shared-layout)))})))
-           (let [length (min (numbers/value-length values) shared-stride)]
-             (dotimes [index length]
-               (aset shared-region (+ offset index)
-                     (js/Number (numbers/value-at values index)))))))
+           (regions/write-region! shared-region offset shared-stride values f64?)))
        (write-voice-lane! [_ voice lane values]
          (let [key (if (string? lane) lane (clojure.core/name lane))
                lane-offset (get lane-layout key)]
            (when-not lane-offset
              (throw (ex-info "this DSP voice declares no such lane"
                              {:lane lane :lanes (vec (sort (keys lane-layout)))})))
-           ;; A fused instance holds one slice per slot, so a voice's lane belongs
-           ;; to the slice its slot *is* (F4); a plain voice has no slot.
+           ;; A fused instance holds one slice per slot, so a voice's lane is
+           ;; written into the slice its slot *is* (F4); a plain voice has no
+           ;; slot, and its kernel has one slice.
            (let [offset (+ (long lane-offset)
-                           (* (long (or (:slot voice) 0)) lane-stride lane-count))
-                 length (min (numbers/value-length values) lane-stride)
-                 region (:lane-region voice)]
-             (dotimes [index length]
-               (aset region (+ offset index)
-                     (js/Number (numbers/value-at values index)))))))
+                           (* (long (or (:slot voice) 0)) lane-stride lane-count))]
+             (regions/write-region! (:lane-region voice) offset lane-stride values f64?))))
        (read-specials! [_ voice target]
          (let [state (.-state (:object voice))
                ;; A fused slot reports its own partition's specials (M6 seam 4); a
@@ -255,22 +212,17 @@
   [create abi]
   (let [f64? (= :f64 (:precision abi))
         control-count (clojure.core/count (:controls abi))
-        lane-stride (long (or (:lane-stride abi) 0))
-        lane-layout (regions/region-layout (:lanes abi))
-        lane-count (clojure.core/count lane-layout)
-        shared-stride (long (or (:shared-stride abi) 0))
-        shared-layout (regions/region-layout (:shared abi))
-        shared-count (clojure.core/count shared-layout)
+        {:keys [lane-stride lane-layout lane-count
+                shared-stride shared-layout shared-count]}
+        (support/region-shape abi)
         lane-region (when (pos? lane-count)
                       (numbers/real-array f64? (* lane-stride lane-count)))
         shared-region (when (pos? shared-count)
                         (numbers/real-array f64? (* shared-stride shared-count)))
-        ;; Where each region sits in the generated argument list: the input, the
-        ;; output, frames and the sample rate, then the controls, then the
+        ;; The input, output, frames and sample rate, then the controls, then the
         ;; regions.
-        lane-slot (when (pos? lane-count) (+ 4 control-count))
-        shared-slot (when (pos? shared-count)
-                      (+ 4 control-count (if (pos? lane-count) 1 0)))]
+        {:keys [lane-slot shared-slot]}
+        (support/argument-slots 4 control-count lane-count shared-count)]
     {:create-bus
      (clojure.core/fn []
        (let [object (create)

@@ -524,3 +524,105 @@
         "the requested callee is gone, the other stays")
     (is (= ['omkamra.dsp.tests.ir/called-helper] (calls partial))
         "and only the unrequested call site survives")))
+
+;; ---------------------------------------------------------------------------
+;; Regression tests for the 2026-12-27 audit
+;; ---------------------------------------------------------------------------
+
+(omkamra.dsp/defn stateless-call-entry
+  "A process whose body calls a callee that declares no state."
+  [{:params [{:name sample :type :float}]
+    :return-type :float
+    :process {:input :sample}}
+   (omkamra.dsp.harness.call-fixture/double-sample sample)])
+
+(omkamra.dsp/defn ^:inline bump-index
+  "A copy-me callee returning an int, so it can appear inside an index."
+  [{:params [{:name i :type :int}]
+    :return-type :int}
+   (+ i 1)])
+
+(omkamra.dsp/defn buffer-load-call-index
+  "A process whose buffer-load index is a call, so inlining must recurse there."
+  [{:params [{:name sample :type :float}]
+    :return-type :float
+    :process {:input :sample}}
+   (buffer-load :input 0 (bump-index 0))])
+
+(deftest a-stateless-call-is-not-tagged-stateful
+  ;; `lower-call` tested the partition *base* for truthiness; the base is always
+  ;; an integer, and 0 is truthy, so every stateless call was tagged as reading
+  ;; and writing state (CURRENT_STATUS bug 5). The partition *size* is what says
+  ;; whether there is state to touch.
+  (let [ir (:ir (dsp/compile stateless-call-entry {:target :jvm :entry :process}))
+        effects (into []
+                      (comp (filter #(and (map? %) (= :call (:op %))))
+                            (map :effects))
+                      (tree-seq coll? seq ir))]
+    (is (seq effects) "the callee is called, not inlined, on a calling target")
+    (is (every? #(= #{:call} %) effects)
+        "a callee with no state contributes no state effects")))
+
+(deftest inlining-recurses-into-a-buffer-load-index
+  ;; `inline-value` had no `:buffer-load` case, so a call inside a buffer-load's
+  ;; index was left un-inlined and its definition kept (CURRENT_STATUS bug 7),
+  ;; unlike `rebase-expression`.
+  (let [ir (:ir (dsp/compile buffer-load-call-index {:target :jvm :entry :process}))
+        load (first (filter #(and (map? %) (= :buffer-load (:op %)))
+                            (tree-seq coll? seq ir)))]
+    (is (empty? (:definitions ir))
+        "every callee was copied, including the one inside the index")
+    (is (= :binary (:op (:offset (:index load))))
+        "the call in the index became its inlined arithmetic")))
+
+(omkamra.dsp/defn float-to-int-function
+  "The `:float->int` conversion as a function entry, for the edge cases."
+  [{:params [{:name sample :type :float}]
+    :return-type :int}
+   (float->int sample)])
+
+(omkamra.dsp/defn float-to-int-process
+  "The same conversion in a process body, so a code generator is exercised."
+  [{:params [{:name sample :type :float}]
+    :return-type :float
+    :process {:input :sample}}
+   (int->float (float->int sample))])
+
+(deftest float-to-int-saturating-is-bitwise-identical
+  ;; \u00a72: under the default `:saturating` every execution path must return the
+  ;; same int32 for NaN, the infinities, and out-of-range finite values. The
+  ;; interpreter is the reference and the JVM's `d2i`/`f2i` already saturate, so
+  ;; the two JVM-side paths are checked here; JS and Wasm are checked by their
+  ;; emitted instructions below and by the browser suite.
+  (let [interpreter (dsp/compile float-to-int-function {:target :interpreter})
+        jvm (dsp/compile float-to-int-function {:target :jvm})
+        ;; f32 values, because the artifact's precision is f32: a double
+        ;; infinity cannot be cast to a float, and the f32 rounding is part of
+        ;; the input at this precision.
+        edge [Float/NaN Float/POSITIVE_INFINITY Float/NEGATIVE_INFINITY
+              (float -1.0e30) (float 1.0e30)
+              (float 2147483647.0) (float 2147483648.0)
+              (float -2147483648.0) (float -2147483649.0)
+              (float 2147483647.9) (float -2147483648.9)
+              (float 0.9) (float -0.9) (float -0.0)]
+        expected [0 2147483647 -2147483648 -2147483648 2147483647 2147483647
+                  2147483647 -2147483648 -2147483648 2147483647 -2147483648
+                  0 0 0]]
+    (is (= expected (mapv #(dsp/invoke interpreter %) edge)))
+    (is (= expected (mapv #(dsp/invoke jvm %) edge)))))
+
+(deftest float-to-int-emits-the-requested-instruction
+  (let [sat (dsp/compile float-to-int-process {:target :wasm :entry :process})
+        native (dsp/compile float-to-int-process {:target :wasm :entry :process
+                                                  :float->int :native})]
+    (is (str/includes? (:wat sat) "i32.trunc_sat_f32_s"))
+    (is (str/includes? (:wat native) "i32.trunc_f32_s"))
+    (is (not (str/includes? (:wat native) "trunc_sat"))))
+  (let [sat (dsp/compile float-to-int-process {:target :js :entry :process
+                                               :precision :f64})
+        native (dsp/compile float-to-int-process {:target :js :entry :process
+                                                  :precision :f64
+                                                  :float->int :native})]
+    (is (str/includes? (:source sat) "__dsp_sat_int"))
+    (is (not (str/includes? (:source native) "__dsp_sat_int")))
+    (is (str/includes? (:source native) "Math.trunc"))))

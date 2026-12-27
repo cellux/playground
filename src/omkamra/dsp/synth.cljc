@@ -165,7 +165,8 @@
   ^double [note tuning]
   (let [reference (double (:reference tuning))
         reference-note (double (:reference-note tuning))]
-    (* reference (Math/pow 2.0 (/ (- (double note) reference-note) 12.0)))))
+    (* reference (#?(:clj Math/pow :cljs js/Math.pow)
+                  2.0 (/ (- (double note) reference-note) 12.0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; The description

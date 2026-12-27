@@ -1,0 +1,170 @@
+# Implementation phases
+
+This document turns [`PLAN.md`](PLAN.md) (the milestone specification) into an
+ordered set of implementable, independently testable phases.
+
+## Purpose and rules
+
+- **Ordered, independently testable slices:** Each phase states its goal,
+  dependencies, scope, and verification checks so it can be implemented and
+  verified on its own.
+- **Completed phases are frozen:** Once a phase is finished, its specification
+  does not change except for its status line.
+- **Separate concerns:**
+  - Progress is recorded separately in the append-only [`DIARY.md`](DIARY.md).
+  - Design decisions that stay in force across phases live in
+    [`DECISIONS.md`](DECISIONS.md).
+- **Written ahead of the work:** It is the role of the implementing agent to
+  flesh out the phases below after a thorough analysis of `PLAN.md` and
+  [`CURRENT_STATUS.md`](CURRENT_STATUS.md).
+
+Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
+`done`.
+
+---
+
+## C1 — Baseline bug fixes and stale-doc repair (`PLAN.md` §1)
+
+- **Goal:** every defect in `CURRENT_STATUS.md` §3 is fixed, with a regression
+  test that can fail.
+- **Dependencies:** none.
+- **Scope:** bugs 1–21. Split by subsystem: C1a voice/bus kernels (`kernels/*`),
+  C1b compiler/IR (`ir.cljc`, `compiler.cljc`, `targets/capability.cljc`),
+  C1c target backends (`targets/{js,wasm}`), C1d runtime
+  (`instrument/program.cljc`, `synth.cljc`), C1e harness/testbed, C1f docs.
+- **Verification:** per-bug regression test; the acceptance list in `PLAN.md`
+  §1.
+- **Status:** **partial**. C1a (bug 1 done JVM-side; bugs 2, 3 fixed by
+  inspection, browser verification pending), C1b, C1c, C1d, C1f done; C1b
+  bug 8 done; C1e done. Bug 16 was removed by the P14 worklet redesign: there is
+  no `squint-wasm-worklet`, and `worklet-artifact` compiles its case at the
+  requested precision, so each width gets its own artifact and descriptors. Bug
+  19 is fixed (and bug 14's operand re-emission with it):
+  - **Bug 14** — operands that a target would otherwise emit twice are hoisted
+    once each. JS `[:copysign :float]` reads each operand once (`Math.abs` for
+    the magnitude, `Math.sign` for the sign, read back through `1 / sign` so
+    `-0` keeps its sign); Wasm integer `min`/`max`/`/`/`rem` evaluate each
+    operand into a function-local scratch `local` through `local.tee`, declared
+    from a per-function accumulator (`$dsp-temp-n`, which cannot collide with a
+    mangled DSP name); JVM `[:trunc :float]` spills `x` into a temporary double
+    slot. Regression tests:
+    `wasm-evaluates-a-duplicated-integer-operand-once`,
+    `javascript-copysign-reads-each-operand-once`,
+    `jvm-trunc-evaluates-its-operand-once`. New conformance cases
+    `:min-int`/`:max-int` make the Wasm `select` shape reachable on every
+    target.
+  - **Bug 19** — `wasm-independence-test`/`wasm-invariance-test` read their
+    offsets from the module's `/wasm-metadata` layout, not the target-neutral
+    plan that never carried one.
+
+## C2 — `:float->int` conversion contract (`PLAN.md` §2)
+
+- **Goal:** a closed `:float->int` option (`:saturating` default, `:native`)
+  that is bitwise identical across the interpreter (JVM and CLJS), JVM, JS, and
+  Wasm under `:saturating`, and refused on the interpreter under `:native`.
+- **Dependencies:** C1b (capability registry).
+- **Verification:** `PLAN.md` §2 acceptance; tests
+  `float-to-int-is-a-closed-option`,
+  `float-to-int-saturating-is-bitwise-identical`,
+  `float-to-int-emits-the-requested-instruction`.
+- **Status:** **done** (decisions `D97`; evaluated on JVM here, JS/Wasm through
+  emission + the P16 browser suites).
+
+## C3 — Architectural cleanup, domain separation and dedup (`PLAN.md` §3)
+
+- **Goal:** decouple front-end/capability/targets, normalize the worlds
+  (`instance.cljc`, `hosts/browser.cljs`), unify kernel/target internals, and
+  decompose `ir.cljc`.
+- **Dependencies:** C1, C2 (target/capability tables are touched).
+- **Scope:** the sub-bullets of `PLAN.md` §3, each an independently testable
+  slice (capability table; `synth/bundle` explicit `:target`; `instance.cljc`;
+  `hosts/browser.cljs`; `instrument/program.cljc` portability; `targets/common.cljc`;
+  `kernels/regions.cljc` + `pool_support.cljc`; dead-code removal; `ir` split).
+- **Verification:** the `PLAN.md` §3 acceptance greps; parity 211 and compiler
+  equivalence (62 cases) remain green; `clj-kondo`/`cljfmt` clean.
+- **Status:** **partial**. Done: the `ir -> targets` inversion (`prepare-for-target`
+  takes `calls?` as data); one authoritative target list
+  (`omkamra.dsp.capabilities`); `instance.clj` → `instance.cljc` with a portable
+  `real-region?`/`make-region` and the `dsp.cljs` facade aligned (`link` and the
+  sync lifecycle); the `:target` default removed from `synth/bundle.cljc` and
+  moved to `hosts/jvm`; `gensym` routed through `omkamra.dsp.names`; the four
+  voice kernels and the four bus kernels share `kernels/regions.cljc` (layout and
+  `write-region!`, with scalar broadcast), removing `shared-buffer` +
+  `fill-broadcast!` from `synth/pool.cljc`; new `omkamra.dsp.forms`
+  (`buffer-access-form?`) and `omkamra.dsp.targets.common`
+  (`zero-initializer?`) deduplicate `ir`/`linker` and `js`/`wasm`; the unused
+  `ir/expression-operators` and `library-registry/library-namespaces` are gone.
+  Also done: `omkamra.dsp.hosts.browser` — the async browser world assembler
+  (`assemble-wasm!` with a WABT capability probe, `strip-wat`, `host-kernel!`,
+  `bus-kernel!`, `compile-synth!`, `synth-pool!`) — plus a browser verification
+  path (the two `browser host assembly` checks); `source.cljc` loads SCI on the
+  JVM only when a source form is actually evaluated (`:evaluator :native` never
+  pulls it); and the per-target identifier rule and callee ABI flags are one
+  rule each in `omkamra.dsp.targets.common` (`mangle`, `abi-flags`), used by
+  `js`/`wasm`/`jvm`; the duplicated Wasm `taylor-exp-coefficients` is gone and
+  `kernels/wasm.cljs` `mix-voice!` reuses `copy-region!`. Also done:
+  `kernels/pool_support.cljc` is the four voice and four bus kernels' shared
+  pool description (`fused-slots`, `base-control-count`, `check-fusion!`,
+  `slot-rows`, `partition-specials`, `region-shape`, `argument-slots`); the
+  `instrument/program` lowering is portable (no `#?(:clj …)` wall) — `bus-input`
+  is captured on both sides and supplied as a definition, the JVM default lives
+  in `hosts/jvm`, and the browser gets
+  `hosts/browser/compile-instrument!`/`instrument-pool!` plus
+  `examples/reference_synth`'s async `build-instrument!`/`reference-synth!`,
+  verified by the two `instrument compilation` checks. Remaining: the `ir.cljc`
+  decomposition (the last C3 item) and the small consolidations folded into
+  P16 (one `library_registry` listing; `sci.cljc` reusing `capture/source-of`;
+  the `channel-slot`/`$channel`/unused-`channels` dead code). The P14 worklet
+  installation API is C4, and is done.
+
+## C4 — P14 artifact-driven worklet installation (`PLAN.md` §4)
+
+- **Dependencies:** C3 (`hosts/browser.cljs`, canonical Wasm `:regions`).
+- **Scope:** browser `assemble-wasm!`/`strip-wat`, symmetric
+  `worklet_adapters/*`, zero `squint_core` imports, zero-alloc callback,
+  testbed reconstruction removal.
+- **Verification:** `PLAN.md` §4 acceptance.
+- **Status:** **done** except the browser worklet-isolate CDP allocation check,
+  which is P16. Done: the adapters are standalone modules (no `squint_core`
+  import, no placeholder, base class on `globalThis`) served by
+  `harness/worklet.clj`; `hosts/browser.cljs` generates `parameter-descriptors`,
+  `processor-options`, `registration-module`, and `install-worklet!`; the testbed
+  reconstruction is removed and every worklet check installs through the host;
+  the Wasm artifact metadata is canonical (one `:memory` layout through
+  `:regions`, no flat offset duplicates, no redundant
+  `:module`/`:metadata`/`:wasm-abi` copies — which also fixed bug 19); and the
+  JS audio callback allocates nothing. The event-splitting path renders each
+  sub-block at offset 0 of a processor-owned scratch buffer (one per channel,
+  sized to `maxBlockFrames`, default 128) and copies it into the callback's own
+  output, so no `.subarray` view is created per sub-block — and it lays the ABI
+  out correctly for a kernel with an input (`inputChannels > 0`), which the old
+  code got wrong. Verified by `worklet event splitting with an input` (a
+  constant input makes `gain`'s rendered block the applied control, stepping at
+  frame 17) and by a static `no .subarray` assertion in `tests/harness.clj`;
+  `worker event transport` still covers `inputChannels = 0`.
+
+## C5 — P15 safety, diagnostics, optimization, `comb/guard`, RT host paths (`PLAN.md` §6)
+
+- **Dependencies:** C1 (error boundary), C3 (IR split for static diagnostics).
+- **Scope:** unified `:dsp/error`; static `process-diagnostics`; `:strict-safety?`;
+  debug dumps; conservative `:optimize`; `comb/guard` `:void`; zero-alloc
+  modulation/sequencer/schedule.
+- **Verification:** `PLAN.md` §6 acceptance, including bitwise `:optimize true`
+  differential and `ThreadMXBean` 0-bytes/step.
+- **Status:** **open**.
+
+## C6 — H1 worklet runtime owning a voice pool (`PLAN.md` §5)
+
+- **Dependencies:** C4; gated by the 5a `AudioWorkletGlobalScope` spike.
+- **Scope:** 5a spike, 5b mono pool worklet, 5c stereo/planar dispatch.
+- **Verification:** `PLAN.md` §5 acceptance; spike result recorded in
+  `DECISIONS.md`.
+- **Status:** **open**.
+
+## C7 — P16 three-target nREPL suites and release gates (`PLAN.md` §7)
+
+- **Dependencies:** C3–C6.
+- **Scope:** `harness/compare.cljc`, `vectors.cljc`, three suites, EDN budgets,
+  CDP zero-alloc check, doc reconciliation.
+- **Verification:** `PLAN.md` §7 acceptance and the completion criteria.
+- **Status:** **open**.

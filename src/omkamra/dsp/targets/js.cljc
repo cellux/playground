@@ -26,6 +26,7 @@
   (:require [clojure.string :as str]
             [clojure.walk :as walk]
             [omkamra.dsp.numbers :as numbers]
+            [omkamra.dsp.targets.common :as common]
             ;; Squint owns the JavaScript syntax, and it is portable (P13c): the
             ;; two worlds both hand it the same ClojureScript the emitter builds
             ;; and both get the module text they compare. It is a *compiler*
@@ -34,6 +35,11 @@
             [squint.compiler :as squint]))
 
 (def ^:dynamic *precision* nil)
+
+(def ^:dynamic *float->int*
+  "The narrowing policy the module is emitted for: `:saturating` (default) or
+  `:native` (\u00a72). Bound by `emit-forms` from the artifact's options."
+  :saturating)
 
 (def ^:dynamic *callee*
   "The calling context while a definition's body is emitted: `{:base form-or-nil
@@ -107,8 +113,7 @@
 
 (defn- identifier
   [name]
-  (let [name (str/replace (clojure.core/name name) #"[^A-Za-z0-9_$]" "_")]
-    (if (re-matches #"^[0-9].*" name) (str "_" name) name)))
+  (common/mangle name "A-Za-z0-9_$"))
 
 (defn- lower-expression
   [expression channels]
@@ -216,6 +221,8 @@
     :function {:op :function
                :name (:name ir)
                :precision (:precision ir)
+               ;; Carried to emission: `emit-forms` binds `*float->int*` from here.
+               :options (:options ir)
                :params (:params ir)
                :body (lower-statement (:body ir) 1)}
     :process (binding [*region-ids* (into #{}
@@ -227,6 +234,7 @@
                {:op :process
                 :name (:name ir)
                 :precision (:precision ir)
+                :options (:options ir)
                 :channels (:channels ir)
                 ;; A generator (`:input false`, D23) has no input buffer, so its
                 ;; `process` takes no input argument and the emitted arity matches
@@ -244,12 +252,9 @@
                 ;; the rest were copied into their call sites (D47).
                 :definitions (into (array-map)
                                    (map (fn [[id definition]]
-                                          [id {:params (:params definition)
-                                               :frame? (boolean (or (seq (:region-slots definition))
-                                                                    (:lane-region? definition)))
-                                               :lane? (boolean (:lane-region? definition))
-                                               :lane-base? (boolean (:lane-base? definition))
-                                               :body (lower-statement (:body definition) 1)}]))
+                                          [id (merge {:params (:params definition)
+                                                      :body (lower-statement (:body definition) 1)}
+                                                     (common/abi-flags definition))]))
                                    (:definitions ir))})
     (throw (ex-info "unsupported IR entry in JS lowering" {:ir ir}))))
 
@@ -270,6 +275,7 @@
 
 (def ^:private fround-helper '__dsp_fround)
 (def ^:private i32-helper '__dsp_i32)
+(def ^:private sat-helper '__dsp_sat_int)
 
 (defn- number-form
   "A floating-point literal, already coerced to the target width.
@@ -425,14 +431,14 @@
 
 (defmethod emit-builtin [:copysign :float]
   [expression]
-  ;; JavaScript has no `Math.copysign`. `x` and `y` are pure by the time they
-  ;; reach here — the lowering hoists computed arguments into locals — so
-  ;; repeating them costs evaluation, not effects.
+  ;; JavaScript has no `Math.copysign`. Each operand is read once: the magnitude
+  ;; is `Math.abs`, and the sign comes from `Math.sign`, whose `-0` for a negative
+  ;; zero is read back through `1 / sign` (a `-0` gives `-Infinity`). A boolean
+  ;; factor keeps that sign without repeating either operand, so a nested
+  ;; `copysign` cannot double the emitted code (Bug 14).
   (let [x (expression-form (first (:args expression)))
         y (expression-form (second (:args expression)))]
-    (list 'js* (str "(((~{} < 0) || ((~{} === 0) && ((1 / ~{}) < 0)))"
-                    " ? -Math.abs(~{}) : Math.abs(~{}))")
-          y y y x x)))
+    (list 'js* "(Math.abs(~{}) * ((1 / Math.sign(~{})) < 0 ? -1 : 1))" x y)))
 
 (defmethod emit-builtin [:rem :int]
   [expression]
@@ -505,9 +511,14 @@
                          (map expression-form (:args expression))))
     :convert (case (:operator expression)
                :int->float (coerce-form :float (expression-form (:value expression)))
-               :float->int (coerce-form :int
-                                        (list 'js* "Math.trunc(~{})"
-                                              (expression-form (:value expression)))))
+               ;; `:native` is the historical `__dsp_i32(Math.trunc(x))`; the
+               ;; default `:saturating` helper clamps NaN, infinities, and
+               ;; out-of-range values so every execution path agrees (\u00a72).
+               :float->int (if (= :native *float->int*)
+                             (coerce-form :int
+                                          (list 'js* "Math.trunc(~{})"
+                                                (expression-form (:value expression))))
+                             (list sat-helper (expression-form (:value expression)))))
     (throw (ex-info "unsupported expression in JS emission"
                     {:expression expression}))))
 
@@ -608,22 +619,6 @@
                     (repeat (or size 1) type))
                   (:scratch js-ir))))
 
-(defn- zero-initializer?
-  "True when `value` is what an already-zero-filled arena holds for its slot.
-
-  The arena is zeroed before the initializers are written, so only the *non-zero*
-  ones are stores — the `.data` half of a state region, whose `.bss` half the
-  runtime supplies. The test is on the bits: `-0.0` equals `0.0` but is not what a
-  zeroed region holds, so it stays explicit (D76). A boolean is never skipped:
-  the zero fill leaves `0` where a `:boolean` slot wants `false`."
-  [type value]
-  (case type
-    :float (and (number? value)
-                (zero? (double value))
-                (not (numbers/negative-zero? (double value) (f64?))))
-    :int (and (number? value) (zero? (long value)))
-    false))
-
 (defn- arena-form
   "The arena value: zero-filled, of the arena's length.
 
@@ -654,7 +649,7 @@
         (mapcat (fn [{:keys [index init type size]}]
                   (keep-indexed
                    (fn [offset value]
-                     (when-not (zero-initializer? type value)
+                     (when-not (common/zero-initializer? type value (f64?))
                        (list 'aset state-arena (+ index offset)
                              (coerce-form type
                                           (expression-form {:op :constant
@@ -786,7 +781,13 @@
 
 (def ^:private helper-definitions
   [[fround-helper (helper-definition fround-helper "Math.fround(~{})")]
-   [i32-helper (helper-definition i32-helper "(~{} | 0)")]])
+   [i32-helper (helper-definition i32-helper "(~{} | 0)")]
+   [sat-helper (helper-definition
+                sat-helper
+                (str "((v) => v !== v ? 0"
+                     " : (v <= -2147483648 ? -2147483648"
+                     " : (v >= 2147483647 ? 2147483647"
+                     " : (Math.trunc(v) | 0))))(~{})"))]])
 
 (defn- referenced?
   [form symbol]
@@ -814,7 +815,8 @@
   float literal is a `js*` snippet carrying its spelling, so the form is data
   the two worlds can compare rather than text each of them prints its own way."
   [js-ir]
-  (binding [*precision* (:precision js-ir)]
+  (binding [*precision* (:precision js-ir)
+            *float->int* (get-in js-ir [:options :float->int] :saturating)]
     (let [definition (case (:op js-ir)
                        :function (function-form js-ir)
                        :process (process-form js-ir))]
