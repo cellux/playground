@@ -554,6 +554,9 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
 ### 5. H1 — Worklet runtime owning a voice pool
 
 - **Step 5a — Mandatory spike (gating):**
+  - **Done** (`D123`): the runtime is a Shadow `:esm` build served as
+    assets, and the interpreter, JavaScript, and Wasm kernels all render
+    bit-identically to the JVM-side interpreter replay inside the scope.
   - Build a minimal Shadow `:audio-worklet` / `:browser` module (no devtools,
     no `shadow.loader` append files, matching `:omkamra.dsp.worker`; restart
     the dev JVM after editing `shadow-cljs.edn` per `RULES.md` `R6`) that
@@ -567,6 +570,11 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
     fallback: a minimal squint-compiled standalone JS pool runtime differentially
     checked against `synth/pool.cljc`.
 - **Step 5b — Mono pool runtime (`worklet_adapters/pool_worklet.cljs`):**
+  - **Done** (`D124`): the API is the port, diagnostics travel as EDN, and a
+    framed note splits the block into preallocated scratch at its exact frame.
+    Verified against the interpreter's own split replay at 32, 64, and 128
+    frames; barriers for the playhead (`position`) and the queue (`status`) are
+    what let a page schedule and what let a check render offline.
   - Expose the pool's own API over the worklet `MessagePort`: `note-on`,
     `note-off`, `all-notes-off`, `set-control`, `set-voice-controls`,
     `set-lane`, `set-voice-lane`, `set-channel-lane`, `set-shared`, `stats`,
@@ -583,9 +591,19 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
     using processor-owned **preallocated scratch buffers** copied into
     `outputs[0][ch]` at offset `k` (no per-sub-block allocation).
 - **Step 5c — Stereo / planar worklet event dispatch:**
-  - Extend event-splitting sub-block dispatch to arbitrary channel counts
-    (planar output buffers with processor-owned preallocated per-channel
-    scratch buffers), removing the `(= 1 channels)` restriction.
+  - **Done** (`D125`): `render-split!` renders into one preallocated scratch plane
+    per channel and copies each into the callback's own array at the fragment's
+    offset, so the `(= 1 channels)` restriction is gone. A lane curve is
+    block-relative, so the runtime now owns every curve a page publishes -- a
+    preallocated master, a working copy the pool is handed shifting views of
+    during a split, and a restore before the next block for a curve a split
+    consumed. Verified on the JavaScript and Wasm kernels against an interpreter
+    replay that consumes the curve, with a restarting replay as the control it
+    must differ from.
+  - Not yet checked, and listed in `HANDOFF.md`: channel lanes, shared controls,
+    `:activity` tail-aware freeing, per-slot reset, `voice-snapshot`, and
+    `reset`/`destroy` -- the last of which need `OfflineAudioContext.suspend` to
+    be sent at an exact frame.
 
 **Acceptance criteria:**
 - A pool worklet renders bit-identically (or within documented Wasm

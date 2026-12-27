@@ -823,6 +823,34 @@
                 :mix {:default 0.5}}
    :voice {:definition #'fused-browser-voice}})
 
+;; The pool worklet's *planar* fixture (5c): two channels and a per-voice lane,
+;; so one block shows both things a split has to get right. The voice is
+;; arithmetic -- no transcendental -- so a differential against the interpreter is
+;; exact, and the lane *varies* inside a block, so a fragment that restarts the
+;; curve instead of continuing it renders a different sample rather than the same
+;; one. It is `gated-lane-only-description`'s shape (a lane with no scalar of its
+;; own) with two channels and a moving phase, so two voices are told apart in
+;; both planes.
+
+(dsp/defn pool-split-voice
+  "A planar voice whose output follows a per-voice lane curve."
+  [gate amount]
+  {:process {:input false :controls [{:name gate} {:name amount :lane true}]}
+   :state [{:name phase :type :float :init 0.0
+            :next (+ phase 1.0)}]}
+  (let [gain (+ 1.0 (* 2.0 amount))]
+    (buffer-store :output 0 0 (* gate gain (* 0.001 phase)))
+    (buffer-store :output 1 0 (* gate gain (- 0.0 (* 0.001 phase))))))
+
+(def pool-split-description
+  "A synth description over `pool-split-voice`: planar, with a per-voice lane."
+  {:id :pool-split
+   :capacity 2
+   :max-block-frames 128
+   :stealing :oldest
+   :parameters {:amount {:scope :per-voice :default 10.0}}
+   :voice {:definition #'pool-split-voice}})
+
 ;; ---------------------------------------------------------------------------
 ;; The containment fixtures (P10c)
 ;; ---------------------------------------------------------------------------

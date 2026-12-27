@@ -709,3 +709,175 @@ without the other. That test also asserts every inventory namespace is loaded an
 publishes something — which is what `doc.clj` now depends on, since it renders
 descriptors read out of those namespaces and previously relied on its caller
 having loaded the library.
+
+## D123 — the pool worklet is a Shadow ES module; H1's gating spike passes
+
+Step 5a asked whether a pool runtime can live inside an AudioWorklet at all, and
+what serving it costs. It can, and the answer is the module shape.
+
+* **`:target :esm`, `:runtime :custom`, devtools off.** An AudioWorklet scope
+  loads ES modules only, and has no `document`, no `importScripts`, and no
+  `performance` (`TRAPS.md` `T19`). Shadow's `:browser` output is a classic script
+  with a script-tag loader plus a page REPL client, so it cannot load there in any
+  form. The `:esm` target emits a module whose chunks are named by *relative*
+  imports, which the scope's loader resolves against the module's own URL;
+  `:runtime :custom` and `:devtools {:enabled false :console-support false}` keep
+  both page clients out of the entry list.
+* **A build with no page is still served.** `:esm` has no Shadow `:asset-path`, so
+  the build declares `:omkamra.dev.frontend/asset-path`, and the dev frontend
+  serves its output directory as assets: `servable-build-descriptor` is the asset
+  half of a build descriptor and `browser-build` (a *page*) keeps the `:browser`
+  target and the script order. Without this the module compiles and is
+  unreachable, which is the first thing that would have looked like a load
+  failure.
+* **Everything the runtime needs arrives as one EDN string.**
+  `processorOptions.config` carries `{:runtime :abi :ir :target :precision
+  :containment :script}` `pr-str`d, the same wire format the JVM and page already
+  exchange; reading it in the scope is itself the proof that the scope has a
+  reader, protocol dispatch, and persistent data. A kernel is the one thing that
+  cannot travel as data: a JavaScript one is published on the scope's
+  `globalThis` by a second `addModule` of a blob module — a worklet module cannot
+  `import()` a blob URL, so this is never a dynamic import — and a Wasm one
+  arrives as a `Uint8Array` in `processorOptions.kernelBytes`. Both are built by
+  the *same* `js-kernel`/`wasm-kernel` constructors the page host uses.
+* **The result is bit-identical.** One scripted pool of `browser-stereo-voice`
+  voices (a note-on at frame 0, a note-off at 4096, 8192 frames in 128-frame
+  blocks) rendered through the interpreter, JavaScript, and Wasm kernels *inside*
+  the scope, and all three agreed with the JVM-side interpreter replay exactly
+  (`worst-abs-diff` 0). The page-side timing was ~140 ms for 8192 frames with the
+  interpreter — it interprets every sample — and ~4 ms with the JavaScript
+  kernel, about 0.03 ms per 128-frame block.
+* **No fallback is needed.** The plan's fallback (a minimal squint-compiled
+  JavaScript pool runtime, differentially checked against `synth/pool.cljc`) is
+  dropped: the pool itself runs in the scope, which is strictly better than a copy
+  of it.
+
+What the spike deliberately leaves open is the render loop's *event* rule: an
+event is applied at the block boundary it falls in, and the differential's oracle
+states the same rule on its side. Sample-accurate splitting within a block, the
+full message API, lanes and shared regions, and tail-aware freeing are 5b's and
+5c's. The runtime is `omkamra.dsp.worklet-adapters.pool-worklet`, the build is
+`:omkamra.dsp.pool-worklet`, and the browser suite's "pool worklet" check is the
+regression test.
+
+## D124 — the pool worklet's API is its port, and sample accuracy is mono (5b)
+
+Step 5b gives the runtime in the worklet the pool's own API, and one timing claim.
+
+* **The API is the port.** `note-on`/`note-off`/`all-notes-off`, `set-parameter`
+  (which is how a `:shared` parameter bound to a shared control reaches the
+  pool-wide region, so there is no second `set-shared` verb), `set-lane` with a
+  scope (`shared`/`voice`/`channel`), `stats`, `voice-snapshot`, `reset`,
+  `destroy`, `status`, `connect`, and `report`/`position` in the other direction.
+  Diagnostics travel as EDN text, because a structured clone of a ClojureScript
+  map loses its keys and may refuse a keyword; anything a page can act on that the
+  message cannot carry (`ex-data` on an error, the parameters an AudioParam can
+  address and in what scope) travels with it.
+* **A page learns the playhead from `position` and the queue's depth from
+  `status`.** That second one is load-bearing for anything that renders offline:
+  `status` answers with the number of events the scope has queued, so a page can
+  *wait* for its timeline to be in the scope before the first block instead of
+  hoping a delay was long enough (`T20`).
+* **Sample-accurate events, mono.** A framed `note-on`/`note-off` splits the
+  block at exactly its frame and renders sub-blocks into one preallocated scratch
+  buffer, copied into the callback's own array at its offset, so nothing on the
+  audio path allocates. A *planar* pool still applies its events at the block
+  boundary: splitting a planar block needs one scratch per channel, which is 5c.
+  The check states this by using a mono fixture for sample accuracy and a planar
+  one for the boundary rule, rather than by loosening a tolerance.
+* **Verified by differential, not by construction.** The check's oracle replays
+  the same messages through the interpreter pool with the same split rule, at
+  three partitions (32, 64, 128 frames) — the runtime's segmentation is logged
+  (`processorOptions.debugSegments`) and was read back to confirm the splits are
+  `[0 37] [37 91] … [4992 11] [5003 117]`, and the rendered samples agree exactly.
+* **AudioWorklet parameters carry the description's defaults.** A per-artifact
+  shim declares the artifact's controls as parameters (D66), and a runtime that
+  reads them per block needs the *description's* `:parameters` defaults in the
+  descriptors: an artifact's ABI has no defaults, so a shim built from the ABI
+  alone starts every parameter at zero, and a pool runtime then writes that zero
+  over a voice's real default. That was a live bug — it shifted a release by five
+  frames, and only at the release, because `delay` and `dry` nearly cancel — and
+  it is fixed in `hosts/browser.cljs`'s `parameter-descriptors`, which now takes
+  defaults from the runtime configuration.
+* **A render loop must always advance.** With the event rule relaxed by one
+  comparison (`<=` to `<`), an event *at* the current frame yields a zero-length
+  segment, and the loop spins forever: on a worklet's rendering thread that is a
+  node that never returns, not a wrong sample — the check hung instead of failing
+  (`R5`). `render-split!` now ends the block when a segment would not advance, and
+  the same violation fails the check with a visible `[0 0]` segment in the log.
+* **A run is bounded.** `harness/browser/run!` bounds the run itself
+  (`:run-timeout`), not just readiness, because a check that never settles
+  otherwise hangs the caller (`DSP-T1`).
+
+What is left for 5c: splitting a *planar* block at an event's exact frame, one
+preallocated scratch per channel, which is also where a lane's per-block region
+and a split block have to be reconciled.
+
+## D125 — a planar split needs one scratch plane per channel, and a lane curve belongs to its block (5c)
+
+Step 5c extends sample-accurate event dispatch to any channel count, and settles
+what a *block-relative* value means inside a fragment.
+
+* **One preallocated scratch plane per channel.** `pool/render!` takes either
+  shape -- a mono array or an array of planes -- so the split renders into
+  processor-owned planes and copies each into the callback's own array at the
+  fragment's offset. Nothing is allocated per sub-block, and no view is built: the
+  `(= 1 channels)` condition is gone.
+* **A lane curve belongs to the block it was published for.** The pool writes a
+  lane region and keeps no copy of a shared or per-voice curve, because a
+  real-time host writes the region directly (M4). So the pool cannot rebase a
+  region and the *runtime* -- the only party holding the curve as a value -- does:
+  every published curve is copied into a preallocated master, the pool is handed
+  shifting views of a working copy while a block is split, and a curve a split
+  consumed is put back at the start of the next block. That restores the pool's
+  own promise ("one real per frame of the next block") for the next block, and it
+  is paid for *only* when a split actually consumed something: a page that
+  republishes its curve every block never pays at all.
+* **A constant curve is flagged when it is published**, so a page that sets a lane
+  once and leaves it is neither shifted nor restored: shifting a constant changes
+  nothing.
+* **The arrays are one `:lane-stride` slice long, not one block**, and the stride
+  comes from the artifact rather than from `maxBlockFrames`. `write-region!` writes
+  as much of a slice as it is handed, so a whole slice is what makes the region
+  exactly the curve the page published -- tail included -- instead of leaving a
+  previous curve's tail behind it. A curve shorter than the slice is zero-padded,
+  because a value that was never published would be `undefined`, which is NaN in a
+  float array.
+* **A fixed lane budget, reported rather than silent.** Every array is
+  preallocated for `lane-capacity` (16) distinct lanes, keyed by name, scope, and
+  the voice or channel the scope names; a curve past the budget is refused with a
+  message on the port and counted in `status`'s `droppedLanes`, because a runtime
+  that quietly stops consuming a lane would look exactly like a page that never
+  published one.
+* **Verified differentially, and by a negative control.** The check renders the
+  planar fixture twice for each of the JavaScript and Wasm kernels: with no lane,
+  where the claim is 5b's mono one in two channels (the events land at their exact
+  frames, and the output does not depend on the partition -- replayed at 32, 64,
+  and 128 frames); and with a per-voice lane published once for the whole render,
+  where the claim is that each fragment reads the curve where the previous one
+  stopped. The lane arm compares against an interpreter replay of *that* rule and
+  against one that restarts the curve at every fragment, and requires the two to
+  differ -- so the check cannot pass on a runtime that ignored the lane. R5:
+  withholding the shift makes the runtime equal the restarting replay *exactly*
+  (`restart-diff` 0) and drift from the consuming one by 10.28; copying one plane
+  into both channels fails the lane-free arm by 17.93, which is what shows the
+  comparison reads every channel.
+* **A replay's segmentation is invisible until a value is block-relative**
+  (`src/omkamra/dsp/TRAPS.md` `DSP-T2`). The oracle had rendered event-to-event
+  windows, which no
+  lane-free check could tell from block-aligned ones -- the samples of a
+  concatenation do not depend on how it is cut. A lane does: a window that crosses
+  a block boundary reads a curve the runtime restarts, and the oracle threw
+  `Index out of bounds` before the runtime was ever compared. The oracle now
+  renders blocks and splits each at the events inside it.
+* **A lane arm cannot claim partition independence**, and does not: a curve is
+  written for a block, so a different partition is a different curve rather than a
+  different rendering of the same one. The claim is made where it is true (the
+  lane-free arm) instead of being weakened to fit.
+
+H1's steps 5a-5c are complete with this. What the plan's acceptance list still
+leaves *unchecked* -- implemented over the port, but never compared against the
+pool in a browser -- is channel lanes, shared controls, `:activity`-driven
+tail-aware freeing, per-slot reset, and the lifecycle messages a page can only send
+while rendering: an offline render's message loop stops with it, so those need
+`OfflineAudioContext.suspend` to be made deterministic.

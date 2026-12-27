@@ -44,6 +44,25 @@
    {:main
     {:init-fn omkamra.dsp.harness.testbed/init}}}
 
+  ;; The pool's worklet runtime (H1). An AudioWorklet scope is a module scope
+  ;; with no `document`, no script tags, and no `importScripts`, so the
+  ;; classic-script shape of the page builds cannot load there at all: this is an
+  ;; ES module (`:target :esm`), whose chunks are named by *relative* imports and
+  ;; therefore resolve against the module's own URL. No devtools client and no
+  ;; devtools console are injected -- both are page clients -- and `:runtime
+  ;; :custom` keeps Shadow from adding a browser runtime the scope cannot run.
+  ;; The build has no page: `:omkamra.dev.frontend/asset-path` is what the frontend
+  ;; serves its files under (the `:esm` target has no Shadow `:asset-path`).
+  :omkamra.dsp.pool-worklet
+  {:target :esm
+   :runtime :custom
+   :devtools {:enabled false :console-support false}
+   :output-dir ".dev/esm/omkamra/dsp/pool_worklet"
+   :omkamra.dev.frontend/asset-path "/omkamra/dsp/pool-worklet"
+   :modules
+   {:main
+    {:entries [omkamra.dsp.worklet-adapters.pool-worklet]}}}
+
   ;; The off-audio-thread event producer (M1). A separate, self-contained build
   ;; rather than a module of the page build: in development Shadow's web-worker
   ;; module loading emits `shadow.loader`/`module_loaded` append files that need

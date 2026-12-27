@@ -19,6 +19,14 @@
   "Return all compatible registered browser build descriptors." []
   (shadow/list-builds))
 
+(defn asset-builds
+  "Return every registered build whose output is served as files.
+
+  A page build is served for its page; a module build (`:target :esm`) for the
+  module graph a worklet or worker loads directly."
+  []
+  (shadow/servable-builds))
+
 (defn worker-running?
   "Return whether Shadow is watching `build`."
   [build]

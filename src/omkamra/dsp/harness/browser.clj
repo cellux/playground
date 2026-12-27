@@ -47,6 +47,43 @@
 (def ^:private ready-hook
   "() => !!(window.omkamraDspTestbed && window.omkamraDspTestbed.runConformance)")
 
+(def run-timeout
+  "How long a page's run may take before the driver gives up on it, in
+  milliseconds.
+
+  `:timeout` is how long the page has to *become ready*; this bounds the run
+  itself. `page/evaluate` waits for the page's promise, so a check that never
+  settles -- a worklet's rendering thread spinning in a loop, a message no
+  handler ever answers -- leaves the caller waiting forever, with nothing on the
+  page left to complain. A timeout is reported in the same shape as a failed
+  check, so it cannot be mistaken for a pass."
+  120000)
+
+(defn timed-out
+  "The result shape a timed-out run reports, which is the shape a failure has.
+
+  Public so a test can pin the shape: a timeout that looked like anything else
+  would be a run that silently passed."
+  [milliseconds]
+  {:passed? false :passed 0 :total 1
+   :results [{:name "browser suite"
+              :passed? false
+              :detail (str "the run did not answer within " milliseconds
+                           " ms; a check is still running in the page")}]})
+
+(defn bounded
+  "`thunk`, or `::timeout` after `milliseconds`.
+
+  The thunk's thread is left where it is -- there is no way to interrupt a blocked
+  page call -- but the caller returns, which is what keeps a stuck page from
+  hanging everything that waits on it. Public so a test can pin both halves of
+  that: a value that answers, and a value that is abandoned rather than awaited."
+  [thunk milliseconds]
+  (if (and milliseconds (pos? milliseconds))
+    (let [result (deref (future (thunk)) milliseconds ::timeout)]
+      (if (= result ::timeout) ::timeout result))
+    (thunk)))
+
 (declare keywordize)
 
 (defn- browser-keyword
@@ -315,8 +352,11 @@
   parity check can compare two runs, and the third says which cases failed on which
   target."
   ([] (run! {}))
-  ([{:keys [headless timeout server? autorun? executable-path only views]
-     :or {headless true timeout 60000 server? true autorun? false}}]
+  ([{:keys [headless timeout run-timeout server? autorun? executable-path only
+            views]
+     :or {headless true timeout 60000 run-timeout run-timeout
+          server? true autorun? false}}]
+   (assert (pos? (long run-timeout)))
    (let [base (if server? (ensure-server!) (server-url))
          url (str base testbed-path (when-not autorun? "?autorun=0"))
          launch-options (cond-> {:headless headless}
@@ -329,18 +369,23 @@
          (spel/with-page [p (spel/new-page browser)]
            (page/navigate p url)
            (page/wait-for-function p ready-hook {:timeout timeout})
-           (let [result (if only
-                          (page/evaluate
-                           p "(selection) => window.omkamraDspTestbed.runConformance(selection)"
-                           (into-array String (map str only)))
-                          (page/evaluate
-                           p "() => window.omkamraDspTestbed.runConformance()"))]
-             (if (spel/anomaly? result)
-               result
+           (let [result (bounded
+                         (fn []
+                           (if only
+                             (page/evaluate
+                              p (str "(selection) => window.omkamraDspTestbed"
+                                     ".runConformance(selection)")
+                              (into-array String (map str only)))
+                             (page/evaluate
+                              p "() => window.omkamraDspTestbed.runConformance()")))
+                         run-timeout)]
+             (cond
+               (= result ::timeout) (timed-out run-timeout)
+               (spel/anomaly? result) result
                ;; `:failures` is always attached, so a caller never reads a missing
                ;; key as "nothing failed".
-               (attach-views (decode-result result)
-                             (into [:failures] (remove #{:failures} views)))))))))))
+               :else (attach-views (decode-result result)
+                                   (into [:failures] (remove #{:failures} views)))))))))))
 
 (defn passed?
   "True when `run!` reported that every check passed."

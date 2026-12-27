@@ -70,6 +70,55 @@
       (visit module)
       @order)))
 
+(def ^:private servable-targets
+  "Shadow targets whose output a browser can load as files.
+
+  A `:browser` build is a *page*: scripts the generated HTML names, in dependency
+  order. An `:esm` build is a *module graph* something other than a page loads --
+  a worklet, say -- and it names its own chunks with relative imports, so a
+  worklet's module loader resolves them against the module's own URL. Neither the
+  page rule nor the script order applies to it; only the files do."
+  #{:browser :esm})
+
+(defn- asset-path
+  "The URL prefix a build's output is served at, or nil.
+
+  `:asset-path` is Shadow's own key, and only the `:browser` target has one: an
+  ES module graph needs no prefix, because the module names its chunks relatively.
+  A build whose target has no such key declares the frontend's, the way it can
+  name its page module with `:omkamra.dev.frontend/module`."
+  [build]
+  (or (:omkamra.dev.frontend/asset-path build)
+      (:asset-path build)))
+
+(defn servable-build-descriptor
+  "The asset half of a build descriptor for `build-id` and its config, or nil.
+
+  `:build-id`, `:output-dir`, and `:asset-path`: what serving the build's files
+  needs. A page build needs exactly these plus its module, so `browser-build`
+  merges the two rather than repeating the rules."
+  [build-id build]
+  (let [path (asset-path build)]
+    (when (and (contains? servable-targets (:target build))
+               (seq (:output-dir build))
+               (seq path))
+      {:build-id build-id
+       :output-dir (:output-dir build)
+       :asset-path (str/replace path #"/$" "")})))
+
+(defn servable-builds
+  "Every registered build whose output is served as files, in build-id order.
+
+  This is what the asset route iterates: a page build serves its scripts and
+  runtime chunks, and a module build serves its graph, and only the first of them
+  has a page."
+  []
+  (let [builds (get-in (shadow/get-config) [:builds])]
+    (->> (sort (keys builds))
+         (keep (fn [build-id]
+                 (servable-build-descriptor build-id (get builds build-id))))
+         vec)))
+
 (defn browser-build
   "Return a compatible browser build descriptor for `build-or-namespace`, or nil.
 
@@ -82,15 +131,11 @@
         build (get-in (shadow/get-config) [:builds build-id])]
     (when (= :browser (:target build))
       (let [module (page-module build-id build)]
-        (when (and (:output-dir build)
-                   (:asset-path build)
-                   module)
-          {:build-id build-id
-           :namespace (symbol (name build-id))
-           :output-dir (:output-dir build)
-           :asset-path (str/replace (:asset-path build) #"/$" "")
-           :module module
-           :scripts (module-order (:modules build) module)})))))
+        (when (and module (servable-build-descriptor build-id build))
+          (assoc (servable-build-descriptor build-id build)
+                 :namespace (symbol (name build-id))
+                 :module module
+                 :scripts (module-order (:modules build) module)))))))
 
 (defn configured-build-ids
   "Return the set of all registered Shadow build ids, compatible or not." []
@@ -186,7 +231,7 @@
                :headers {"content-type" (content-type file)
                          "cache-control" "no-store"}
                :body (Files/readAllBytes (.toPath file))})))
-        (list-builds)))
+        (servable-builds)))
 
 (defn page-response
   "Start watching the registered page on its first request and return its HTML."

@@ -377,6 +377,51 @@
   (javascript-response
    (:source (:artifact (browser-synth-bundle :js (requested-precision request))))))
 
+;; The pool worklet's own fixture (H1, 5b). `browser-stereo-description` is
+;; planar, and a planar pool applies its events at the block boundary until 5c
+;; gives it per-channel scratch -- so sample-accurate dispatch is a *mono* claim,
+;; and it is this description that carries it. It is also the fixture with
+;; declared parameters, which is what an AudioWorklet parameter needs.
+
+(defn pool-worklet-bundle
+  "Serve the mono pool-worklet fixture's runtime, ABI, interpreter IR, and, for a
+  Wasm target, its WAT and memory layout."
+  [request]
+  (let [target (requested-target request)]
+    (bundle-response target
+                     (bundle/synth-bundle fixtures/fused-browser-description
+                                          {:target target
+                                           :precision (requested-precision request)}))))
+
+(defn pool-worklet-source
+  "Serve the mono pool-worklet fixture as a JavaScript ES module."
+  [_request]
+  (javascript-response
+   (:source (:artifact (bundle/synth-bundle fixtures/fused-browser-description
+                                            {:target :js :precision :f32})))))
+
+;; The pool worklet's *planar* fixture (5c): `pool-split-description` is stereo and
+;; declares a per-voice lane, so one check can carry both of a split's claims --
+;; events at frames no boundary falls on in *two* channels, and a lane curve the
+;; fragments of a block consume rather than restart.
+
+(defn pool-split-bundle
+  "Serve the planar pool-worklet fixture's runtime, ABI, interpreter IR, and, for
+  a Wasm target, its WAT and memory layout."
+  [request]
+  (let [target (requested-target request)]
+    (bundle-response target
+                     (bundle/synth-bundle fixtures/pool-split-description
+                                          {:target target
+                                           :precision (requested-precision request)}))))
+
+(defn pool-split-source
+  "Serve the planar pool-worklet fixture as a JavaScript ES module."
+  [_request]
+  (javascript-response
+   (:source (:artifact (bundle/synth-bundle fixtures/pool-split-description
+                                            {:target :js :precision :f32})))))
+
 ;; A fused pool: `slots` handles behind one `(poly slots voice)` process (M6c).
 ;; The page renders this pool and the interpreter pool over the *base* voice side
 ;; by side -- the base artifact is the oracle, so the check is differential, and

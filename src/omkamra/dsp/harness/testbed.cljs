@@ -2336,6 +2336,916 @@
             (map (clojure.core/fn [a e] (js/Math.abs (- a e)))
                  (flat actual) (flat expected)))))
 
+;; ---------------------------------------------------------------------------
+;; The pool worklet (H1, D123)
+;; ---------------------------------------------------------------------------
+;;
+;; The pool itself, inside an AudioWorklet: a Shadow ES module (the `:esm` build
+;; `:omkamra.dsp.pool-worklet`) loaded with `audioWorklet.addModule`, rendering
+;; the same scripted notes the host pools do. A worklet scope has no `document`,
+;; no script tags, and no `importScripts`, so a compiled kernel cannot be
+;; imported: a JavaScript one is published on the scope's `globalThis` by a
+;; second module, and a Wasm one is handed over as bytes in the processor
+;; options. The rendered buffer is compared with the interpreter pool's own
+;; replay of the script, which is the same differential the host pools get.
+
+(def pool-worklet-events
+  "The notes the pool worklet renders, by absolute frame.
+
+  The pool's capacity is 2, so the third note-on *steals* -- deterministically, by
+  the pool's own rule. The frames are multiples of the render quantum because this
+  artifact is *planar*: a planar pool applies its events at the block boundary,
+  and splitting a planar block at an event's exact frame needs one scratch per
+  channel, which is 5c. A mono artifact is where 5b's sample accuracy lives, and
+  the differential below states the boundary rule it shares with the oracle."
+  [{:type :note-on :frame 0 :note 69 :velocity 1.0}
+   {:type :note-on :frame 512 :note 72 :velocity 0.5}
+   {:type :note-on :frame 1024 :note 76 :velocity 0.25}
+   {:type :note-off :frame 4096 :note 69}
+   {:type :note-off :frame 5120 :note 72}])
+
+(def ^:private pool-worklet-total 8192)
+(def ^:private pool-worklet-tolerance 1.0e-5)
+
+(defn- apply-event-to-pool!
+  "Apply one scripted event to a pool, the way the runtime applies a message."
+  [pool event]
+  (case (:type event)
+    :note-on (pool/note-on! pool (:note event) (double (:velocity event))
+                            (long (or (:channel event) 0)))
+    :note-off (pool/note-off! pool (:note event) (long (or (:channel event) 0)))
+    :all-notes-off (pool/all-notes-off! pool)))
+
+(defn- pool-worklet-config
+  "The one EDN string a pool worklet reads its whole configuration from.
+
+  One string rather than several structured-cloned objects: reading it is also
+  what proves the scope has a reader, protocol dispatch, and persistent data.
+  The bundle is the *flattened* one (`synth-bundle`), not the artifact: a
+  compiler artifact carries functions, which no EDN route can serve."
+  [target bundle kernel-id]
+  (let [abi (:abi bundle)]
+    (pr-str (cond-> {:runtime (:runtime bundle)
+                     :abi abi
+                     :target target
+                     :precision (get-in abi [:physical-type :precision])
+                     :containment :reset}
+              (= :interpreter target) (assoc :ir (reader/read-string (:ir bundle)))
+              (some? kernel-id) (assoc :kernel-id kernel-id)
+              (= :wasm target) (assoc :memory (:memory bundle))))))
+
+(defn- pool-worklet-oracle
+  "The same events, replayed through the interpreter pool, split at exactly the
+  frames the worklet splits at.
+
+  `block-frames` is the partition to render with. The events land at the same
+  absolute frames either way -- that is the property sample-accurate dispatch
+  claims -- so the output must not depend on it."
+  ([runtime abi ir channels events block-frames]
+   (pool-worklet-oracle runtime abi ir channels events block-frames nil nil))
+  ([runtime abi ir channels events block-frames setup]
+   (pool-worklet-oracle runtime abi ir channels events block-frames setup nil))
+  ([runtime abi ir channels events block-frames setup lanes]
+   (let [pool (pool/voice-pool runtime (interpreter-kernels/interpreter-kernel ir abi))
+         _ (when setup (setup pool))
+         block (render-block channels block-frames)
+         events (vec (sort-by :frame events))]
+     (loop [index 0
+            frame 0
+            samples (vec (repeat channels []))]
+       (if (>= frame pool-worklet-total)
+         {:samples samples
+          :stats (pool/pool-stats pool)
+          :voices (count (pool/voice-snapshot pool))}
+         (let [index (loop [i index]
+                       (if (and (< i (count events))
+                                (<= (:frame (nth events i)) frame))
+                         (do (apply-event-to-pool! pool (nth events i))
+                             (recur (inc i)))
+                         i))
+               ;; The replay renders *blocks*, and splits each one at the events
+               ;; inside it: an event-to-event window would run past the end of
+               ;; the block it started in, which cannot matter to a lane-free
+               ;; render -- the samples of a concatenation do not depend on how it
+               ;; is segmented -- but does matter to a lane, whose curve belongs to
+               ;; one block and is read from the block's own start.
+               block-end (min pool-worklet-total
+                              (+ frame (- block-frames (mod frame block-frames))))
+               next-frame (let [event-frame (when (< index (count events))
+                                              (:frame (nth events index)))]
+                            (if (and event-frame
+                                     (< event-frame block-end)
+                                     (< event-frame pool-worklet-total))
+                              event-frame
+                              block-end))
+               length (- next-frame frame)]
+          ;; A lane curve is published for a *block*, so a fragment reads it at
+          ;; its own offset -- `:values` is the curve's slice for this fragment,
+          ;; which is the rule the worklet runtime implements. A replay whose
+          ;; `:values` ignores the offset models a runtime that restarts the curve
+          ;; at every fragment, and is what the check uses as a control.
+           (doseq [{:keys [lane voices values]} lanes]
+             (let [array (values (mod frame block-frames) length)]
+               (doseq [voice voices]
+                 (pool/set-voice-lane! pool voice lane array))))
+         ;; Render first, then read: `block->vectors` copies, so reading before
+         ;; the render would append the *previous* segment's samples.
+           (pool/render! pool block length 44100.0)
+           (recur index next-frame
+                  (mapv (clojure.core/fn [channel-values acc]
+                          (into acc (subvec channel-values 0 length)))
+                        (block->vectors block channels)
+                        samples))))))))
+
+(defn- pool-worklet-messages
+  "The messages a page posts to render `events`.
+
+  A live page schedules against the runtime's `position` reports, one block ahead
+  of the playhead; a check that renders offline knows the whole timeline and
+  queues it before the first block, waiting for the runtime to confirm it."
+  [events]
+  (mapv (clojure.core/fn [event]
+          (clj->js (cond-> {:type (name (:type event)) :frame (:frame event)}
+                     (:note event) (assoc :note (:note event))
+                     (:velocity event) (assoc :velocity (:velocity event)))))
+        events))
+
+(defn- pool-worklet-render!
+  "Create the node, queue the timeline, wait until the scope holds it, and render.
+
+  The barrier matters. An offline render starts on its first block, so an event
+  message that arrives after that has missed its frame; the runtime answers a
+  `status` with the number of events it has queued, so the page waits for exactly
+  what it sent rather than guessing at a delay."
+  [context {:keys [config channel-count kernel-bytes target processor-name
+                   events parameter debug-segments extra-messages]
+            :or {processor-name "omkamra-dsp-pool"
+                 events pool-worklet-events}}]
+  (let [processor-options (clj->js (cond-> {:config config}
+                                     (= :wasm target)
+                                     (assoc :kernelBytes kernel-bytes)
+                                     debug-segments
+                                     (assoc :debugSegments true)))
+        node (js/AudioWorkletNode.
+              context processor-name
+              #js {:numberOfInputs 0
+                   :numberOfOutputs 1
+                   :channelCount channel-count
+                   :channelCountMode "explicit"
+                   :outputChannelCount #js [channel-count]
+                   :processorOptions processor-options})
+        messages (pool-worklet-messages events)
+        ;; An AudioWorklet parameter is k-rate here: one value per block, which is
+        ;; what the runtime reads (index 0 of the parameter's array).
+        _ (when parameter
+            (set! (.-value (.get (.-parameters node) (:name parameter)))
+                  (:value parameter)))
+        failures (atom [])
+        report (atom nil)
+        last-message (atom nil)
+        ;; The runtime reports every 32 blocks, and a compiled kernel renders
+        ;; 8192 frames in a few milliseconds -- fast enough that the *last*
+        ;; reports are still in the port's queue when `startRendering` resolves.
+        ;; The arm waits for the report that covers the whole context, or the
+        ;; counters it reads are the ones from mid-render.
+        final (js/Promise.
+               (clojure.core/fn [resolve]
+                 (let [handle (volatile! nil)
+                       started (js/Date.now)
+                       watch (js/setInterval
+                              (clojure.core/fn []
+                                (cond
+                                  (and @report
+                                       (= (.-frames @report) pool-worklet-total))
+                                  (do (js/clearInterval @handle) (resolve true))
+
+                                  (> (- (js/Date.now) started) 5000)
+                                  (do (js/clearInterval @handle) (resolve false))))
+                              10)]
+                   (vreset! handle watch))))
+        barrier (js/Promise.
+                 (clojure.core/fn [resolve]
+                   (let [poll (js/setInterval
+                               (clojure.core/fn []
+                                 (.postMessage (.-port node) #js {:type "status"}))
+                               10)
+                         timer (js/setTimeout
+                                (clojure.core/fn []
+                                  (js/clearInterval poll)
+                                  (resolve #js {:type "timeout"
+                                                :lastStatus (when @last-message
+                                                              (.-type @last-message))
+                                                :lastQueued (when @last-message
+                                                              (.-queuedEvents
+                                                               @last-message))}))
+                                5000)]
+                     (set! (.-onmessage (.-port node))
+                           (clojure.core/fn [event]
+                             (let [message (.-data event)]
+                               (reset! last-message message)
+                               (cond
+                                 (= "report" (.-type message))
+                                 (reset! report message)
+
+                                 (= "error" (.-type message))
+                                 (do (swap! failures conj
+                                            (str (.-message message)
+                                                 (when (.-data message)
+                                                   (str " " (.-data message)))
+                                                 (when (.-stack message)
+                                                   (str " | " (.-stack message)))))
+                                     (js/clearTimeout timer)
+                                     (js/clearInterval poll)
+                                     (resolve message))
+
+                                 (and (= "ready" (.-type message))
+                                      (= (count messages)
+                                         (.-queuedEvents message)))
+                                 (do (js/clearTimeout timer)
+                                     (js/clearInterval poll)
+                                     (resolve message)))))))))]
+    ;; A node that dies where no port message says why reports it here instead of
+    ;; going quiet: an exception in `process` reaches the engine before our own
+    ;; boundary can post, and a deactivated node renders silence forever.
+    (set! (.-onprocessorerror node)
+          (clojure.core/fn [_]
+            (swap! failures conj "the scope raised processorerror")))
+    (.connect node (.-destination context))
+    ;; Lanes first: they are the runtime's own state rather than queued events, and
+    ;; the barrier below only counts the events -- so what proves they arrived is
+    ;; that the `status` which resolved it was answered after them, in order.
+    (doseq [message (concat (or extra-messages []) messages)]
+      (.postMessage (.-port node) message))
+    (-> barrier
+        (.then
+         (clojure.core/fn [^js answer]
+           (if (= "ready" (.-type answer))
+             (-> (.startRendering context)
+                 (.then
+                  (clojure.core/fn [buffer]
+                    (-> final
+                        (.then
+                         (clojure.core/fn [_]
+                           {:rendered (mapv (clojure.core/fn [index]
+                                              (real->vector
+                                               (.getChannelData buffer index)))
+                                            (range channel-count))
+                            :failures @failures
+                            :report @report
+                            ;; What the runtime made of the artifact's controls: a
+                            ;; name the description does not declare as a
+                            ;; parameter is not addressable by an AudioParam, and
+                            ;; the runtime says so rather than guessing a scope.
+                            :parameters (js->clj (or (.-parameters answer) #js {}))
+                            :unknown-parameters (js->clj
+                                                 (or (.-unknownParameters answer)
+                                                     #js []))
+                            ;; The lane curves the runtime owns, by name: what a
+                            ;; page can see of what it has been given.
+                            :lanes (js->clj (or (.-lanes answer) #js []))
+                            :dropped-lanes (or (.-droppedLanes answer) 0)
+                            :queued-events (.-queuedEvents answer)}))))))
+             {:failures (conj @failures
+                              (str "the timeline was never queued: "
+                                   (.-type answer)
+                                   " (the scope last answered "
+                                   (.-lastStatus answer)
+                                   " with " (.-lastQueued answer)
+                                   " events queued; "
+                                   (count messages) " were sent)"))}))))))
+
+(defn- pool-worklet-arm
+  "Render the scripted pool inside an AudioWorklet for `target`.
+
+  Returns the rendered sample vectors and post-render diagnostics, and the
+  interpreter's replay of the same events at three block partitions: the worklet's
+  own 128-frame quantum, and two the Web Audio API cannot be asked for."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/synth-bundle" query))
+              (if (= :js target)
+                (response-text (str "/omkamra/dsp/harness/testbed/synth-source"
+                                    "?precision=f32"))
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 context (js/OfflineAudioContext. channels pool-worklet-total 44100)
+                 kernel-id "__omkamra_pool_worklet_kernel"
+                 config (pool-worklet-config target bundle kernel-id)
+                 prepared (case target
+                            :interpreter (js/Promise.resolve nil)
+                            :js (browser-host/add-module-text!
+                                 context
+                                 (browser-host/kernel-registration-module
+                                  {:kernel-id kernel-id
+                                   :kernel-source kernel-source}))
+                            :wasm (compile-wasm (:wat bundle)))
+                 ir (reader/read-string (:ir bundle))
+                 oracle (clojure.core/fn [block-frames]
+                          (pool-worklet-oracle (:runtime bundle) abi ir channels
+                                               pool-worklet-events block-frames))]
+             (-> (js/Promise.all
+                  #js [prepared
+                       (.addModule (.-audioWorklet context)
+                                   "/omkamra/dsp/pool-worklet/main.js")])
+                 (.then
+                  (clojure.core/fn [[kernel-bytes _]]
+                    (-> (pool-worklet-render! context {:config config
+                                                       :channel-count channels
+                                                       :kernel-bytes kernel-bytes
+                                                       :target target})
+                        (.then
+                         (clojure.core/fn [{:keys [rendered failures report]}]
+                           (let [expected (oracle 128)
+                                 report-stats (when report
+                                                (js->clj (.-stats report)
+                                                         :keywordize-keys true))]
+                             {:target target
+                              :diff (when rendered
+                                      (worst-abs-diff rendered (:samples expected)))
+                              :first-diff (when rendered
+                                            (first (keep-indexed
+                                                    (clojure.core/fn [index [a e]]
+                                                      (when (> (js/Math.abs (- a e))
+                                                               pool-worklet-tolerance)
+                                                        [index a e]))
+                                                    (map vector (first rendered)
+                                                         (first (:samples expected))))))
+                              :partition-32 (worst-abs-diff (:samples (oracle 32))
+                                                            (:samples expected))
+                              :partition-64 (worst-abs-diff (:samples (oracle 64))
+                                                            (:samples expected))
+                              :counters (mapv (clojure.core/fn [k]
+                                                [k (get report-stats k)
+                                                 (get (:stats expected) k)])
+                                              (sort (keys (:stats expected))))
+                              :voices (when report (.-voices report))
+                              :oracle-voices (:voices expected)
+                              :frames (when report (.-frames report))
+                              :failures (or failures [])})))))))))))))
+
+;; --- 5b: mono sample-accurate dispatch and AudioWorklet parameters ---------
+
+(def pool-event-timeline
+  "Notes at frames no block boundary can be relied on to fall on.
+
+  The fixture's capacity is 2 and it steals oldest, so the third note-on steals;
+  the note-offs land inside a block (4096 is a boundary, 5003 is not). This is the
+  timeline 5b's sample-accurate claim is about, and it is *mono*: a planar pool
+  applies its events at the block boundary until 5c gives it per-channel scratch."
+  [{:type :note-on :frame 0 :note 69 :velocity 1.0}
+   {:type :note-on :frame 37 :note 72 :velocity 0.5}
+   {:type :note-on :frame 1000 :note 76 :velocity 0.25}
+   {:type :note-off :frame 4096 :note 69}
+   {:type :note-off :frame 5003 :note 72}])
+
+(def ^:private pool-event-parameter "delay")
+(def ^:private pool-event-parameter-value 1.0)
+
+(defn- pool-event-setup
+  "What the page's AudioParam write means to the pool, done to the oracle.
+
+  A parameter is pool-wide in the runtime, so the oracle applies the same value to
+  every voice before the first block -- which is also the moment the runtime reads
+  it."
+  [capacity]
+  (clojure.core/fn [pool]
+    (dotimes [voice capacity]
+      (pool/set-voice-parameter! pool voice pool-event-parameter
+                                 pool-event-parameter-value))))
+
+(defn- pool-event-install!
+  "Load the pool runtime, then a per-artifact shim for it.
+
+  The shim is the P14 one, used for the *pool* processor the runtime publishes: it
+  subclasses it, supplies the artifact's `parameterDescriptors` -- which is what
+  makes `node.parameters` exist at all -- and carries the generated JavaScript
+  kernel into the scope. Order matters: the shim reads the global the runtime
+  sets, so the runtime's module is added first."
+  [context target {:keys [abi runtime]} kernel-id kernel-source]
+  (let [source (browser-host/registration-module
+                {:abi abi}
+                {:base-name "__omkamraDspPoolProcessor"
+                 :processor-name (str "omkamra-dsp-pool-" (name target))
+                 :kernel-id kernel-id
+                 :kernel-source kernel-source
+                 ;; The description's defaults, so an untouched AudioParam starts
+                 ;; where the voice's parameter starts rather than at zero.
+                 :parameter-defaults (into {}
+                                           (map (clojure.core/fn [[name slot]]
+                                                  [(clojure.core/name name)
+                                                   (:default slot)]))
+                                           (:parameters runtime))})]
+    (-> (.addModule (.-audioWorklet context) "/omkamra/dsp/pool-worklet/main.js")
+        (.then (clojure.core/fn [_]
+                 (browser-host/add-module-text! context source))))))
+
+(defn- pool-event-arm
+  "Render the mono timeline inside an AudioWorklet for `target`, and compare it
+  with the interpreter's own replay at three partitions."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/pool-worklet-bundle"
+                              query))
+              (if (= :js target)
+                (response-text "/omkamra/dsp/harness/testbed/pool-worklet-source")
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 capacity (long (:capacity (:runtime bundle)))
+                 context (js/OfflineAudioContext. channels pool-worklet-total 44100)
+                 kernel-id "__omkamra_pool_event_kernel"
+                 config (pool-worklet-config target bundle kernel-id)
+                 ir (reader/read-string (:ir bundle))
+                 oracle (clojure.core/fn [block-frames]
+                          (pool-worklet-oracle (:runtime bundle) abi ir channels
+                                               pool-event-timeline block-frames
+                                               (pool-event-setup capacity)))
+                 prepared (case target
+                            :wasm (compile-wasm (:wat bundle))
+                            (js/Promise.resolve nil))]
+             (-> (js/Promise.all
+                  #js [prepared
+                       (pool-event-install! context target bundle kernel-id
+                                            kernel-source)])
+                 (.then
+                  (clojure.core/fn [[kernel-bytes _]]
+                    (-> (pool-worklet-render!
+                         context
+                         {:config config
+                          :channel-count channels
+                          :kernel-bytes kernel-bytes
+                          :target target
+                          :processor-name (str "omkamra-dsp-pool-" (name target))
+                          :events pool-event-timeline
+                          :debug-segments true
+                          :parameter {:name pool-event-parameter
+                                      :value pool-event-parameter-value}})
+                        (.then
+                         (clojure.core/fn [{:keys [rendered failures report
+                                                   parameters]}]
+                           (let [expected (oracle 128)]
+                             {:target target
+                              :diff (when rendered
+                                      (worst-abs-diff rendered (:samples expected)))
+                              :first-diff (when rendered
+                                            (first (keep-indexed
+                                                    (clojure.core/fn [index [a e]]
+                                                      (when (> (js/Math.abs (- a e))
+                                                               pool-worklet-tolerance)
+                                                        [index a e]))
+                                                    (map vector (first rendered)
+                                                         (first (:samples expected))))))
+                              :partition-32 (worst-abs-diff (:samples (oracle 32))
+                                                            (:samples expected))
+                              :partition-64 (worst-abs-diff (:samples (oracle 64))
+                                                            (:samples expected))
+                              :counters (mapv (clojure.core/fn [k]
+                                                [k (get (when report
+                                                          (js->clj (.-stats report)
+                                                                   :keywordize-keys true))
+                                                        k)
+                                                 (get (:stats expected) k)])
+                                              (sort (keys (:stats expected))))
+                              :voices (when report (.-voices report))
+                              :oracle-voices (:voices expected)
+                              :frames (when report (.-frames report))
+                              :parameters parameters
+                              :segments (when report
+                                          (some->> (.-segments report)
+                                                   js->clj
+                                                   (filter (clojure.core/fn [[frame _]]
+                                                             (< frame 1200)))
+                                                   vec))
+                              :failures (or failures [])})))))))))))))
+
+(defn- pool-event-test
+  "H1's step 5b: sample-accurate mono note dispatch, verified by differential.
+
+  The events land at frames that are not block boundaries, and the runtime splits
+  its block at exactly those frames; the interpreter replays the same timeline
+  with the same rule. The two extra partitions are the claim itself: the output
+  does not depend on where the boundary falls. Only the compiled kernels run here
+  -- the portable interpreter arm is `pool-worklet-test`'s -- because a parameter
+  needs the per-artifact shim, which is the P14 installation path."
+  []
+  (-> (js/Promise.all
+       #js [(-> (pool-event-arm :js)
+                (.catch (clojure.core/fn [error]
+                          {:target :js :error (str error)})))
+            (-> (pool-event-arm :wasm)
+                (.catch (clojure.core/fn [error]
+                          {:target :wasm :error (str error)})))])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target error diff first-diff partition-32 partition-64
+                         counters voices oracle-voices frames failures
+                         parameters segments]} rows]
+           ;; An arm that *throws* (rather than reporting a failed check) must say
+           ;; which arm and why: a rejected `Promise.all` loses both.
+           (require! (nil? error)
+                     (str "the " (name target) " mono pool worklet threw: " error))
+           (require! (empty? failures)
+                     (str "the " (name target) " mono pool worklet reported: "
+                          (pr-str failures)
+                          "; AudioParam controls: " (pr-str parameters)
+                          "; segments [frame length] under 1200: "
+                          (pr-str segments)))
+           (require! (and diff (<= diff pool-worklet-tolerance))
+                     (str "the " (name target) " mono pool worklet drifted from the"
+                          " interpreter replay by " diff
+                          " (the interpreter against itself: 32 frames -> "
+                          partition-32 ", 64 frames -> " partition-64 ")"
+                          "; first difference [frame actual expected]: "
+                          (pr-str first-diff)
+                          "; segments [frame length] under 1200: "
+                          (pr-str segments)))
+           (require! (<= partition-32 pool-worklet-tolerance)
+                     (str "the " (name target) " timeline is not"
+                          " partition-independent at 32 frames: " partition-32))
+           (require! (<= partition-64 pool-worklet-tolerance)
+                     (str "the " (name target) " timeline is not"
+                          " partition-independent at 64 frames: " partition-64))
+           (require! (every? (clojure.core/fn [[_ actual expected]]
+                               (= actual expected))
+                             counters)
+                     (str "the " (name target) " mono pool worklet's counters"
+                          " differ from the interpreter's: " (pr-str counters)))
+           (require! (= voices oracle-voices)
+                     (str "the " (name target) " mono pool worklet has " voices
+                          " voices sounding where the interpreter has "
+                          oracle-voices))
+           (require! (= frames pool-worklet-total)
+                     (str "the " (name target) " mono pool worklet rendered "
+                          frames " frames, not " pool-worklet-total)))
+         {:name "pool worklet events"
+          :passed? true
+          :detail (str "JavaScript and Wasm pools each rendered " (count pool-event-timeline)
+                       " notes at frames no boundary falls on (under a per-artifact"
+                       " shim, so AudioWorklet parameters exist and one is driven),"
+                       " beat-identical to the interpreter's own split replay, with"
+                       " counters and voice count agreeing and the same timeline"
+                       " rendering identically at 32, 64, and 128 frames")}))))
+
+;; --- 5c: planar sample-accurate dispatch, and a lane a split consumes -------
+
+(def pool-split-timeline
+  "Notes at frames no block boundary falls on, in a *planar* artifact.
+
+  The fixture's capacity is 2 and it steals oldest, so the third note-on steals;
+  the note-offs land inside a block (4096 is a boundary, 5003 is not). The
+  artifact has two channels *and* a per-voice lane, so this timeline carries both
+  of 5c's claims: events land where the messages say in every channel, and the
+  lane's curve is consumed by the fragments of the block it was published for."
+  [{:type :note-on :frame 0 :note 69 :velocity 1.0}
+   {:type :note-on :frame 37 :note 72 :velocity 0.5}
+   {:type :note-on :frame 1000 :note 76 :velocity 0.25}
+   {:type :note-off :frame 4096 :note 69}
+   {:type :note-off :frame 5003 :note 72}])
+
+(def pool-split-block-frames
+  "The partition the worklet renders with -- Web Audio's quantum, which is also the
+  fixture's `:max-block-frames`."
+  128)
+
+(def ^:private pool-split-lane "amount")
+
+(defn- pool-split-curve
+  "The lane curve the check publishes, one value per frame of a block.
+
+  It *varies* inside a block, which is the whole point: a fragment that restarts
+  the curve instead of continuing it renders a different sample, so the check can
+  tell a runtime that consumes a curve from one that ignores the fragment's
+  offset. The values are the fixture's own units (its `amount` lane scales the
+  gain as `1 + 2 * amount`)."
+  [frames]
+  (vec (map (clojure.core/fn [frame] (+ 1.0 (* 0.25 (mod frame 8))))
+            (range frames))))
+
+(defn- pool-split-lane-messages
+  "One lane message per voice: the fixture's lane is per voice, and both voices
+  sound, so both curves are part of what the mix follows."
+  [voices curve]
+  (mapv (clojure.core/fn [voice]
+          (clj->js {:type "set-lane" :lane pool-split-lane :scope "voice"
+                    :index voice :values curve}))
+        (range voices)))
+
+(defn- pool-split-lanes
+  "The lane publication an oracle replays, either consuming the block's curve
+  fragment by fragment or restarting it at each one.
+
+  `:consume` is the rule the runtime implements. `:restart` is a runtime that
+  ignores the fragment's offset -- the negative control, so the comparison cannot
+  pass by matching two replays that both ignore the lane."
+  [curve stride rule]
+  (let [slice (clojure.core/fn [offset length]
+                (let [start (if (= :restart rule) 0 offset)
+                      values (subvec curve start (+ start length))
+                      array (js/Float32Array. stride)]
+                  (dotimes [index (count values)]
+                    (aset array index (double (nth values index))))
+                  array))]
+    [{:lane pool-split-lane :voices [0 1] :values slice}]))
+
+(defn- pool-split-render
+  "Render the planar timeline in a fresh context, with `lane-messages` published
+  for it or not.
+
+  A fresh context per arm, because `startRendering` runs once: the lane is
+  published once for the whole render, exactly as a page that sets a curve and
+  leaves it would."
+  [target bundle kernel-source kernel-bytes lane-messages]
+  (let [abi (:abi bundle)
+        channels (or (get-in abi [:channels :count]) 1)
+        context (js/OfflineAudioContext. channels pool-worklet-total 44100)
+        kernel-id "__omkamra_pool_split_kernel"
+        config (pool-worklet-config target bundle kernel-id)]
+    (-> (pool-event-install! context target bundle kernel-id kernel-source)
+        (.then
+         (clojure.core/fn [_]
+           (pool-worklet-render!
+            context
+            {:config config
+             :channel-count channels
+             :kernel-bytes kernel-bytes
+             :target target
+             :processor-name (str "omkamra-dsp-pool-" (name target))
+             :events pool-split-timeline
+             :extra-messages lane-messages}))))))
+
+(defn- pool-split-arm
+  "Render the planar timeline inside an AudioWorklet for `target`, twice -- with
+  no lane, and with one published for every voice -- and compare each render with
+  the interpreter's own split replay.
+
+  The lane-free arm is the planar half of 5b's claim, so it is checked at 32, 64
+  and 128 frames: events land where the messages say whatever the boundary is.
+  The lane arm is checked at the quantum alone, and could not be checked
+  otherwise -- a lane curve is per *block*, so a different partition is a
+  different curve, not a different rendering of the same one."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/pool-split-bundle"
+                              query))
+              (if (= :js target)
+                (response-text "/omkamra/dsp/harness/testbed/pool-split-source")
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 runtime (:runtime bundle)
+                 capacity (long (or (:capacity runtime) 1))
+                 stride (long (or (:lane-stride runtime) pool-split-block-frames))
+                 ir (reader/read-string (:ir bundle))
+                 curve (pool-split-curve pool-split-block-frames)
+                 replay (clojure.core/fn [lanes block-frames]
+                          (pool-worklet-oracle runtime abi ir channels
+                                               pool-split-timeline block-frames
+                                               nil lanes))
+                 expected (replay nil pool-split-block-frames)
+                 consuming (replay (pool-split-lanes curve stride :consume)
+                                   pool-split-block-frames)
+                 restarting (replay (pool-split-lanes curve stride :restart)
+                                    pool-split-block-frames)
+                 prepared (case target
+                            :wasm (compile-wasm (:wat bundle))
+                            (js/Promise.resolve nil))]
+             (-> prepared
+                 (.then
+                  (clojure.core/fn [kernel-bytes]
+                    (-> (pool-split-render target bundle kernel-source
+                                           kernel-bytes nil)
+                        (.then
+                         (clojure.core/fn [plain]
+                           (-> (pool-split-render
+                                target bundle kernel-source kernel-bytes
+                                (pool-split-lane-messages capacity curve))
+                               (.then
+                                (clojure.core/fn [laned]
+                                  (let [counters
+                                        (clojure.core/fn [rendered expected-stats]
+                                          (mapv (clojure.core/fn [k]
+                                                  [k
+                                                   (get (when (:report rendered)
+                                                          (js->clj (.-stats
+                                                                    (:report rendered))
+                                                                   :keywordize-keys
+                                                                   true))
+                                                        k)
+                                                   (get expected-stats k)])
+                                                (sort (keys expected-stats))))]
+                                    {:target target
+                                     :plain {:diff (worst-abs-diff (:rendered plain)
+                                                                   (:samples expected))
+                                             :partition-32
+                                             (worst-abs-diff
+                                              (:samples (replay nil 32))
+                                              (:samples expected))
+                                             :partition-64
+                                             (worst-abs-diff
+                                              (:samples (replay nil 64))
+                                              (:samples expected))
+                                             :counters (counters plain (:stats expected))
+                                             :voices (when (:report plain)
+                                                       (.-voices (:report plain)))
+                                             :oracle-voices (:voices expected)
+                                             :frames (when (:report plain)
+                                                       (.-frames (:report plain)))
+                                             :failures (or (:failures plain) [])}
+                                     :laned
+                                     {:diff (worst-abs-diff (:rendered laned)
+                                                            (:samples consuming))
+                                      :restart-diff (worst-abs-diff
+                                                     (:rendered laned)
+                                                     (:samples restarting))
+                                      :consume-vs-restart
+                                      (worst-abs-diff (:samples consuming)
+                                                      (:samples restarting))
+                                      :counters (counters laned (:stats consuming))
+                                      :voices (when (:report laned)
+                                                (.-voices (:report laned)))
+                                      :oracle-voices (:voices consuming)
+                                      :frames (when (:report laned)
+                                                (.-frames (:report laned)))
+                                      :lanes (or (:lanes laned) [])
+                                      :dropped-lanes (or (:dropped-lanes laned) 0)
+                                      :failures (or (:failures laned) [])}}))))))))))))))))
+
+(defn- pool-split-test
+  "H1's step 5c: a *planar* block split at the events' exact frames, and a lane
+  curve the fragments of a block consume.
+
+  Two arms, because they can claim different things. Without a lane curve, the
+  planar claim is 5b's mono claim in two channels: the events land where the
+  messages say, and the rendered output does not depend on where the block
+  boundary falls -- so the interpreter replays the same timeline at 32, 64 and
+  128 frames. With a lane published once for the whole render, the claim is that
+  a fragment reads the curve *where the previous fragment stopped*: the
+  differential is the interpreter's replay of that same rule, and a replay that
+  restarts the curve at every fragment must differ, or the check would pass on a
+  runtime that had ignored the lane entirely."
+  []
+  (-> (js/Promise.all
+       #js [(-> (pool-split-arm :js)
+                (.catch (clojure.core/fn [error]
+                          {:target :js
+                           :error (str error " | " (.-stack error))})))
+            (-> (pool-split-arm :wasm)
+                (.catch (clojure.core/fn [error]
+                          {:target :wasm
+                           :error (str error " | " (.-stack error))})))])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target error plain laned]} rows]
+           ;; An arm that *throws* (rather than reporting a failed check) must say
+           ;; which arm and why: a rejected `Promise.all` loses both.
+           (require! (nil? error)
+                     (str "the " (name target) " planar pool worklet threw: "
+                          error))
+           ;; The lane-free arm: two channels, events at exact frames, and a
+           ;; result that does not depend on the partition.
+           (require! (empty? (:failures plain))
+                     (str "the " (name target) " lane-free planar pool worklet"
+                          " reported: " (pr-str (:failures plain))))
+           (require! (and (:diff plain) (<= (:diff plain) pool-worklet-tolerance))
+                     (str "the " (name target) " lane-free planar pool worklet"
+                          " drifted from the interpreter replay by " (:diff plain)
+                          " (the interpreter against itself: 32 frames -> "
+                          (:partition-32 plain) ", 64 frames -> "
+                          (:partition-64 plain) ")"))
+           (require! (<= (:partition-32 plain) pool-worklet-tolerance)
+                     (str "the " (name target) " planar timeline is not"
+                          " partition-independent at 32 frames: "
+                          (:partition-32 plain)))
+           (require! (<= (:partition-64 plain) pool-worklet-tolerance)
+                     (str "the " (name target) " planar timeline is not"
+                          " partition-independent at 64 frames: "
+                          (:partition-64 plain)))
+           (require! (every? (clojure.core/fn [[_ actual expected]]
+                               (= actual expected))
+                             (:counters plain))
+                     (str "the " (name target) " lane-free planar pool worklet's"
+                          " counters differ from the interpreter's: "
+                          (pr-str (:counters plain))))
+           (require! (= (:voices plain) (:oracle-voices plain))
+                     (str "the " (name target) " lane-free planar pool worklet has"
+                          " " (:voices plain) " voices sounding where the"
+                          " interpreter has " (:oracle-voices plain)))
+           (require! (= (:frames plain) pool-worklet-total)
+                     (str "the " (name target) " lane-free planar pool worklet"
+                          " rendered " (:frames plain) " frames, not "
+                          pool-worklet-total))
+           ;; The lane arm: the curve is *consumed*, so the fragments of a split
+           ;; block continue it.
+           (require! (empty? (:failures laned))
+                     (str "the " (name target) " lane-driven planar pool worklet"
+                          " reported: " (pr-str (:failures laned))))
+           (require! (and (:diff laned) (<= (:diff laned) pool-worklet-tolerance))
+                     (str "the " (name target) " lane-driven planar pool worklet"
+                          " drifted from the interpreter's consuming replay by "
+                          (:diff laned) "; a replay that restarts the curve at"
+                          " every fragment is " (:restart-diff laned) " away, and"
+                          " the two replays differ from each other by "
+                          (:consume-vs-restart laned)))
+           (require! (> (:restart-diff laned) pool-worklet-tolerance)
+                     (str "the " (name target) " lane-driven planar pool worklet"
+                          " matches a replay that *restarts* the lane curve at"
+                          " every fragment (" (:restart-diff laned) "), so this"
+                          " check cannot tell whether the curve was consumed"))
+           (require! (= 2 (count (:lanes laned)))
+                     (str "the " (name target) " planar pool worklet owns "
+                          (pr-str (:lanes laned)) " lane curves, not one per"
+                          " voice; " (:dropped-lanes laned) " were dropped"))
+           (require! (= (:frames laned) pool-worklet-total)
+                     (str "the " (name target) " lane-driven planar pool worklet"
+                          " rendered " (:frames laned) " frames, not "
+                          pool-worklet-total))
+           (require! (every? (clojure.core/fn [[_ actual expected]]
+                               (= actual expected))
+                             (:counters laned))
+                     (str "the " (name target) " lane-driven planar pool worklet's"
+                          " counters differ from the interpreter's: "
+                          (pr-str (:counters laned)))))
+         {:name "pool worklet planar split"
+          :passed? true
+          :detail (str "JavaScript and Wasm pools each rendered "
+                       (count pool-split-timeline) " notes in two channels at"
+                       " frames no boundary falls on, beat-identical to the"
+                       " interpreter's split replay and partition-independent at"
+                       " 32, 64 and 128 frames; with a per-voice lane published"
+                       " for the whole render, the fragments of each split block"
+                       " consumed the curve where the previous one stopped --"
+                       " matching the consuming replay and differing from one that"
+                       " restarts it")}))))
+
+(defn- pool-worklet-test
+  "H1's pool worklet: one event timeline, inside the scope.
+
+  The differential is the interpreter's own replay of the same messages with the
+  same event rule, and the two extra partitions say the rule is what it claims:
+  the rendered output does not depend on where the block boundary falls.
+
+  An engine-level fault is captured too: a `process` that throws where no port
+  message can explain it still raises `processorerror` on the node."
+  []
+  (-> (js/Promise.all #js [(pool-worklet-arm :interpreter)
+                           (pool-worklet-arm :js)
+                           (pool-worklet-arm :wasm)])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target diff first-diff partition-32 partition-64
+                         counters voices oracle-voices frames failures]} rows]
+           (require! (empty? failures)
+                     (str "the " (name target) " pool worklet reported: "
+                          (pr-str failures)))
+           (require! (and diff (<= diff pool-worklet-tolerance))
+                     (str "the " (name target) " pool worklet drifted from the"
+                          " interpreter replay by " diff
+                          " (the interpreter against itself: 32 frames -> "
+                          partition-32 ", 64 frames -> " partition-64 ")"
+                          "; first difference [frame actual expected]: "
+                          (pr-str first-diff)))
+           ;; The pool declares `:max-block-frames 128`, which is also Web
+           ;; Audio's quantum, so 32 and 64 are the partitions below it that can
+           ;; be asked for -- and being *below* the quantum is the interesting
+           ;; direction: the events land where the messages say regardless.
+           (require! (<= partition-32 pool-worklet-tolerance)
+                     (str "the " (name target) " timeline is not"
+                          " partition-independent at 32 frames: " partition-32))
+           (require! (<= partition-64 pool-worklet-tolerance)
+                     (str "the " (name target) " timeline is not"
+                          " partition-independent at 64 frames: " partition-64))
+           (require! (every? (clojure.core/fn [[_ actual expected]]
+                               (= actual expected))
+                             counters)
+                     (str "the " (name target) " pool worklet's counters differ"
+                          " from the interpreter's: " (pr-str counters)))
+           (require! (= voices oracle-voices)
+                     (str "the " (name target) " pool worklet has " voices
+                          " voices sounding where the interpreter has "
+                          oracle-voices))
+           (require! (= frames pool-worklet-total)
+                     (str "the " (name target) " pool worklet rendered " frames
+                          " frames, not " pool-worklet-total)))
+         {:name "pool worklet"
+          :passed? true
+          :detail (str "interpreter, JavaScript, and Wasm pools each rendered "
+                       (count pool-worklet-events)
+                       " framed messages inside an AudioWorklet ES module; largest"
+                       " sample difference from the interpreter's own replay "
+                       (reduce clojure.core/max (map :diff rows))
+                       ", counters and voice count agree, and the same timeline"
+                       " renders identically at 32, 64, and 128 frames")}))))
+
 (defn- check-fused-reference
   "Compare a fused reference-voice pool against the *plain* pool on the same
   browser kernel.
@@ -3619,6 +4529,23 @@
                                 (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm fused pool")
                      (fn [] (-> (wasm-fused-pool-test)
+                                (.then (fn [r] [r])))))
+                   ;; The pool itself, inside an AudioWorklet (H1, D123): the
+                   ;; `:esm` module is served to the scope, which renders it with
+                   ;; the interpreter, a JavaScript kernel, and a Wasm one.
+                   (when (selected? selection "pool worklet")
+                     (fn [] (-> (pool-worklet-test)
+                                (.then (fn [r] [r])))))
+                   ;; 5b: notes at frames no boundary falls on, under the
+                   ;; per-artifact shim that gives the node AudioWorklet
+                   ;; parameters.
+                   (when (selected? selection "pool worklet events")
+                     (fn [] (-> (pool-event-test)
+                                (.then (fn [r] [r])))))
+                   ;; 5c: a *planar* artifact split at its events' exact frames,
+                   ;; and a lane curve the fragments of a block consume.
+                   (when (selected? selection "pool worklet planar split")
+                     (fn [] (-> (pool-split-test)
                                 (.then (fn [r] [r])))))
 ;; A fused pool whose slots have no state at all (H4): each slot owns an empty
 ;; call partition, so it is an identity and a reset is a no-op.

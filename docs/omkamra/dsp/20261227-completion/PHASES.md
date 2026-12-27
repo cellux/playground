@@ -202,11 +202,28 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
 
 ## C6 — H1 worklet runtime owning a voice pool (`PLAN.md` §5)
 
-- **Dependencies:** C4; gated by the 5a `AudioWorkletGlobalScope` spike.
+- **Dependencies:** C4; the 5a `AudioWorkletGlobalScope` spike was the gate.
 - **Scope:** 5a spike, 5b mono pool worklet, 5c stereo/planar dispatch.
 - **Verification:** `PLAN.md` §5 acceptance; spike result recorded in
-  `DECISIONS.md`.
-- **Status:** **open**.
+  `DECISIONS.md` (`D123`).
+- **Status:** **5a-5c done** (`D123`, `D124`, `D125`). The gate was
+  answered by the spike: the pool itself runs in the scope as a Shadow `:esm`
+  module, and the interpreter, JavaScript, and Wasm kernels all rendered
+  bit-identically to the JVM-side interpreter replay (browser check "pool
+  worklet"). The plan's squint fallback is dropped. 5b added the pool's API over
+  the node's port, AudioWorklet parameters through a per-artifact shim,
+  diagnostics, and sample-accurate *mono* event dispatch, verified at 32, 64, and
+  128 frames against the interpreter's own split replay (check "pool worklet
+  events"). 5c extended that to a *planar* block -- one preallocated scratch plane
+  per channel -- and settled the lane question a split raises: a curve belongs to
+  the block it was published for, so the runtime owns every published curve,
+  shifts a working copy per fragment, and restores a consumed curve for the next
+  block (check "pool worklet planar split", differential against a consuming
+  replay *and* a restarting one, which must differ). What the acceptance list
+  still has unchecked -- channel lanes, shared controls, `:activity` freeing,
+  per-slot reset, and post-render lifecycle messages -- is recorded in
+  `HANDOFF.md`, with `OfflineAudioContext.suspend` as the tool the last group
+  needs.
 
 ## C7 — P16 three-target nREPL suites and release gates (`PLAN.md` §7)
 

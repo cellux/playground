@@ -7,11 +7,35 @@
   nothing — and the two queries over a result that a parity check needs: whether
   one case ran and on which targets, and what a whole run proved per case."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [omkamra.dsp.harness.browser :as browser]
             [omkamra.dsp.harness.conformance :as conformance]
             [omkamra.dsp.harness.diff :as diff]
             [omkamra.dsp.harness.worklet :as worklet]))
+
+(def ^:private bounded #'browser/bounded)
+(def ^:private timed-out #'browser/timed-out)
+
+(deftest a-run-is-bounded
+  ;; `page/evaluate` waits for the page's promise, so a check that never settles
+  ;; -- a worklet's rendering thread in a loop, a message nothing answers -- hangs
+  ;; the caller with it. The driver gives up instead, and reports that in the
+  ;; shape a failure has, so it cannot be mistaken for a pass.
+  (testing "a thunk that answers is its own value"
+    (is (= :done (bounded (fn [] :done) 5000))))
+  (testing "a thunk that does not answer is abandoned, not awaited"
+    (let [started (System/currentTimeMillis)
+          result (bounded (fn [] (Thread/sleep 10000) :late) 100)]
+      (is (not= :late result))
+      (is (< (- (System/currentTimeMillis) started) 5000))))
+  (testing "no bound runs the thunk"
+    (is (= :done (bounded (fn [] :done) 0))))
+  (testing "a timed-out report is a failure with a reason"
+    (let [report (timed-out 120000)]
+      (is (false? (:passed? report)))
+      (is (= 0 (:passed report)))
+      (is (= 1 (:total report)))
+      (is (str/includes? (:detail (first (:results report))) "did not answer")))))
 
 (def ^:private page-result
   "A result shaped the way the page sends it: keys and enums as strings."

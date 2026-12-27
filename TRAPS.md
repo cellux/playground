@@ -265,3 +265,74 @@ facade var (`omkamra.dsp.ir.lowering`, not `omkamra.dsp.ir.lower`). Check the
 invariant rather than remembering it — a facade can assert that none of its
 public names equals a child namespace's last segment, which fails on the JVM,
 where otherwise the first sign is a whole browser suite failing.
+
+## T18 — `js*` splices a local's *source* name, not the name ClojureScript emits
+
+**Symptom:** a class built with `js*` and `~{}` interpolation compiles cleanly and
+then throws `ReferenceError: set is not defined` the instant it is constructed,
+because the interpolated call in the emitted JavaScript reads
+`set-up(this, options)`.
+
+**Cause:** `js*`'s `~{}` interpolation is textual, and what it splices is the
+*source* symbol. A local named `set-up` is written into the JavaScript as
+`set-up` — two identifiers and a minus sign — while the compiler's own reference
+to that local is munged (`set_up`), or uniquified (`process__$1`) when the name
+collides with something. Interpolation and emitted binding agree exactly when the
+local is already spelled the way JavaScript will see it.
+
+**Remedy:** name the locals the `js*` string names with the identifier the splice
+has to be (`setUp`, `runProcess`). When a `js*` form misbehaves, read the emitted
+JavaScript, not the source: the splice is invisible to every linter.
+
+## T19 — an AudioWorklet global scope is not a window and not a worker
+
+**Symptom:** a build added with `audioWorklet.addModule` fails to load at all, or
+a call inside the scope throws `ReferenceError: performance is not defined`.
+
+**Cause:** an `AudioWorkletGlobalScope` has no `document`, no `importScripts`, no
+`performance`, no `requestAnimationFrame`, and no `setTimeout`. `addModule` loads
+an *ES module* only, so Shadow's classic-script output — a script-tag loader
+against `CLOSURE_BASE_PATH`, with a browser devtools client and console in the
+entry list — cannot run there in any form. The scope does have `WebAssembly`,
+`fetch`, `console`, `Date`, `atob`, `setInterval`, and
+`currentFrame`/`currentTime`/`sampleRate`.
+
+**Remedy:** build the scope's code as an ES module (`:target :esm`, `:runtime
+:custom`, `:devtools {:enabled false :console-support false}`) and serve its
+output directory as assets, since an `:esm` build has no Shadow `:asset-path` of
+its own. Keep measurements needing sub-millisecond resolution on the page side,
+around `startRendering()`; a scope's finest clock is `Date.now`. Nothing can be
+imported into a scope — publish a generated kernel on the scope's `globalThis`
+from a second module, or pass its bytes as a `Uint8Array` in `processorOptions`.
+
+## T20 — a worklet node's port messages lag a fast offline render
+
+**Symptom:** a browser check that renders offline and then reads what the scope
+reported sees the *mid-render* state: the last `report` covers half the context,
+its counters miss the events of the final blocks, and the node looks as if it had
+died — while an identical check with a slow kernel reports everything, and no
+`processorerror` ever fires.
+
+**Cause:** `postMessage` delivery from a worklet scope to the page is
+asynchronous, while an `OfflineAudioContext` render with a *compiled* kernel is
+not: 8192 frames of a JavaScript kernel finish in a few milliseconds, so
+`startRendering` resolves before the scope's final messages have been delivered,
+and a check that reads its diagnostics in that moment reads one that is still in
+flight. The portable interpreter, ~35x slower, hides it completely.
+
+**Remedy:** wait for a message that *proves* the render finished — a report whose
+frame count covers the whole context — with a deadline of its own, rather than
+reading the last value the handler happens to hold.
+
+## T21 — `run!`'s `:timeout` bounds readiness, not the run
+
+**Relocated:** this is behavior of *the dsp project's* harness
+(`omkamra.dsp.harness.browser/run!`) rather than of a tool or platform, so its
+canonical entry is [`DSP-T1`](src/omkamra/dsp/TRAPS.md). The number is kept rather
+than reused so the citations already written stay resolvable.
+
+## T22 — a differential replay's segmentation is invisible until a value is block-relative
+
+**Relocated:** this is behavior of *the dsp project's* browser testbed and its
+replay convention, so its canonical entry is
+[`DSP-T2`](src/omkamra/dsp/TRAPS.md), for the same reason as `T21`.

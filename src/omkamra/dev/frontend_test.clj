@@ -1,10 +1,12 @@
 (ns omkamra.dev.frontend-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.set]
+            [clojure.test :refer [deftest is testing]]
             [omkamra.dev.frontend :as frontend]
             [omkamra.dev.frontend.shadow :as shadow]))
 
 (def ^:private page-module #'shadow/page-module)
 (def ^:private module-order #'shadow/module-order)
+(def ^:private servable-build-descriptor #'shadow/servable-build-descriptor)
 
 (deftest browser-builds-are-discoverable
   (let [builds (frontend/list-builds)
@@ -38,6 +40,40 @@
                         :worker {:depends-on #{:shared} :web-worker true}}
                        :worker)))
   (is (= [:main] (module-order {:main {}} :main))))
+
+(deftest assets-are-served-without-a-page
+  (testing "an ES module build is served under the frontend's own prefix"
+    (is (= {:build-id :pool-worklet
+            :output-dir ".dev/esm/x"
+            :asset-path "/x/worklet"}
+           (servable-build-descriptor
+            :pool-worklet
+            {:target :esm
+             :output-dir ".dev/esm/x"
+             :omkamra.dev.frontend/asset-path "/x/worklet/"}))
+        "a trailing slash must not reach the prefix, or assets 404"))
+  (testing "a page build still declares Shadow's own :asset-path"
+    (is (= {:build-id :page :output-dir ".dev/page" :asset-path "/p"}
+           (servable-build-descriptor :page
+                                      {:target :browser
+                                       :output-dir ".dev/page"
+                                       :asset-path "/p/"}))))
+  (testing "a build with nothing to serve is not served"
+    (is (nil? (servable-build-descriptor :x {:target :esm :output-dir ".dev/x"})))
+    (is (nil? (servable-build-descriptor :x {:target :node
+                                             :output-dir ".dev/x"
+                                             :asset-path "/x"})))
+    (is (nil? (servable-build-descriptor :x {:target :browser :asset-path "/x"})))))
+
+(deftest a-module-build-is-served-but-is-not-a-page
+  (let [assets (map :build-id (frontend/asset-builds))
+        pages (map :build-id (frontend/list-builds))]
+    (is (some #{:omkamra.dsp.pool-worklet} assets)
+        "the pool worklet module must be served: a worklet loads it by URL")
+    (is (not (some #{:omkamra.dsp.pool-worklet} pages))
+        "and it is not a page: it has no HTML and no script order")
+    (is (empty? (clojure.set/difference (set pages) (set assets)))
+        "every page is also servable")))
 
 (deftest runtime-discovery-is-safe-before-shadow-starts
   (testing "all builds"

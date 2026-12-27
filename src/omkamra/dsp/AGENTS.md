@@ -1,0 +1,101 @@
+---
+playground-project: omkamra.dsp
+playground-description: Audio DSP compiler for four targets (interpreter, JVM, JavaScript, Wasm), with voice pools, modulation, sequencing, and browser and Worklet hosts.
+---
+
+# `omkamra.dsp`
+
+Read an entrypoint namespace before exploring its implementation. Its public
+functions are the discovery API, and its docstrings point to lower-level
+namespaces when necessary.
+
+The project is two worlds in one tree, and that shapes how you work in it. The
+portable `.cljc` core and the `.clj` JVM host can be required from the running
+development JVM; `hosts/browser.cljs`, `kernels/js.cljs`, `kernels/wasm.cljs`, and
+`worklet_adapters/*.cljs` are ClojureScript — read them from here, but a browser
+check is what runs them (`omkamra.dsp.harness.browser/run!`).
+
+## Project guidance
+
+- [`TRAPS.md`](TRAPS.md) — non-obvious behavior of *this project's own* harness,
+  checks, and testbed, as `DSP-T*`. The repository-wide [`TRAPS.md`](../../../TRAPS.md)
+  is for the tools and platforms the project is built on, and both say which is
+  which when an entry moves.
+- Plans, newest first. Read the newest one first.
+  - [`docs/omkamra/dsp/20261227-completion/`](../../../docs/omkamra/dsp/20261227-completion/)
+    — the active plan. `CURRENT_STATUS.md` is what is open, `PLAN.md` and
+    `PHASES.md` the roadmap and each slice's state, `CURRENT_ARCHITECTURE.md` the
+    shape of the code, `DECISIONS.md` the numbered decisions, `DIARY.md` the
+    narrative (its last entry is the handoff).
+  - [`docs/omkamra/dsp/20261023-mvp/`](../../../docs/omkamra/dsp/20261023-mvp/) — the
+    MVP that got here: `README.md`, `LIBRARY.md`, `MODULATION.md`, `TESTING.md`,
+    and the same set of plan files.
+
+## Feature discovery
+
+Authoring, compiling, and inspecting:
+
+- `omkamra.dsp` — the authoring facade: `defn`/`def` capture a DSP definition as a
+  descriptor, `compile` lowers one for a target, `link` builds a compilation unit,
+  `process!` runs an artifact or an instance against an explicit ABI context, and
+  `dump` returns every stage as pure data.
+- `omkamra.dsp.instrument` — build an instrument value out of a description, a
+  voice, effects, and the modulation matrix (`instrument`, `voice`, `effects`,
+  `routes`).
+- `omkamra.dsp.library-registry` — the DSP library's namespaces in reference order
+  (`library-namespaces`) and a registry seeded with all of them; it is the one
+  inventory, and `omkamra.dsp.library.doc/render` builds the reference page from it.
+- `omkamra.dsp.capabilities` — every compilation target, in one place
+  (`target-ids`), which is the list anything else should read rather than repeat.
+- `omkamra.dsp.debug` — the compile-stage dumps, and `omkamra.dsp.error` the
+  `:dsp/error` envelope and its boundary.
+
+Hosting a voice or a synth:
+
+- `omkamra.dsp.hosts.jvm` — compile and host a synth or instrument on the JVM
+  (`compile-synth`, `compile-instrument`, `synth-pool`, `host-kernel`, `bus-kernel`).
+- `omkamra.dsp.synth.pool` — the voice pool: notes, lanes, parameters, `render!`,
+  stats, and voice snapshots, over the four kernels' one protocol.
+- `omkamra.dsp.modulation` — the modulation matrix: `instrument-step` is the
+  zero-allocation host step and `instrument-reducer` the readable oracle it is held
+  against.
+- `omkamra.dsp.sequencer` with `omkamra.dsp.schedule` — the host render loop and
+  its block segmentation, and with `omkamra.dsp.event` its bounded event queue.
+- `omkamra.dsp.hosts.browser` and `omkamra.dsp.worklet-adapters.*` — the page host
+  and the per-voice and pool AudioWorklet runtimes (ClojureScript).
+
+Checks, fixtures, and measurement:
+
+- `omkamra.dsp.tests.suite` — the entrypoints: `test-namespaces`, `run-jvm`,
+  `run-browser`, and the combined gate `run-everything`, plus `parity`.
+- `omkamra.dsp.harness.browser` — open the testbed and run checks, all of them or a
+  selection (`run!`), time the browser hosts (`bench!`), and read a result
+  (`check-names`, `coverage`, `parity`, `failures`, `assert-passed!`).
+- `omkamra.dsp.harness.conformance` — the case plans and payloads the browser page
+  and the JVM suite share, so one case is one case on both sides.
+- `omkamra.dsp.harness.catalog` and `omkamra.dsp.harness.fixtures` — the catalog of
+  cases and the voices and descriptions the two suites and the testbed share.
+- `omkamra.dsp.harness.emission` — what the JavaScript and Wasm targets emit for
+  one definition, per precision, and `omkamra.dsp.harness.worklet` the standalone
+  source generated for a per-voice worklet adapter.
+- `omkamra.dsp.harness.bench` — the benchmark arms and their report.
+
+## Running things here
+
+- `omkamra.dsp.tests.suite/run-everything` is the gate, and it is the JVM suite
+  plus the browser suite; the repository-wide [`RULES.md`](../../../RULES.md) is what a
+  change owes them.
+- The browser suite needs the testbed page build (`:omkamra.dsp.harness.testbed` in
+  `shadow-cljs.edn`) and, for the pool checks, the `:omkamra.dsp.pool-worklet` ES
+  module. That one is an `:esm` build served as assets, so changing
+  `worklet_adapters/pool_worklet.cljs` is only visible to a check after that build
+  recompiles — a running watcher does it; start the shadow server in-process before
+  compiling by hand.
+- `dsp/defn`, `dsp/fn`, `dsp/defstruct`, and `dsp/def` have clj-kondo hooks in the
+  repository's `.clj-kondo/` config, so the linter understands their bodies. Do not
+  silence a complaint about them with an ignore before checking the hook.
+- Measurements this project has already been burned by: time Wasm in a browser,
+  never through Node, and read allocation at the JIT tier it settles at — the
+  reasons are in the completion plan's decisions (`D116`, `D119`).
+- The library reference page is rendered from the library inventory, not written by
+  hand (`omkamra.dsp.library.doc`).
