@@ -7,19 +7,11 @@
   behaviour — comes from each `dsp/defn` docstring, captured at definition time."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            ;; The library's inventory, and what makes this namespace depend on
+            ;; the library being loaded: the descriptors are read from the
+            ;; namespaces themselves.
+            [omkamra.dsp.library-registry :as library-registry]
             [omkamra.dsp.linker :as linker]))
-
-(def library-namespaces
-  "Library namespaces, in reference order."
-  '[omkamra.dsp.library.math
-    omkamra.dsp.library.pitch
-    omkamra.dsp.library.oscillator
-    omkamra.dsp.library.noise
-    omkamra.dsp.library.envelope
-    omkamra.dsp.library.filter
-    omkamra.dsp.library.delay
-    omkamra.dsp.library.control
-    omkamra.dsp.library.effect])
 
 (defn definition?
   "True for a DSP definition descriptor bound to a Var."
@@ -98,7 +90,7 @@
 
 (defn render
   "Render the reference page for `namespaces` (default `library-namespaces`)."
-  ([] (render library-namespaces))
+  ([] (render library-registry/library-namespaces))
   ([namespaces]
    (str/join
     "\n"

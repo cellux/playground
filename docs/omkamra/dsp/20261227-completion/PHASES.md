@@ -111,10 +111,15 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   in `hosts/jvm`, and the browser gets
   `hosts/browser/compile-instrument!`/`instrument-pool!` plus
   `examples/reference_synth`'s async `build-instrument!`/`reference-synth!`,
-  verified by the two `instrument compilation` checks. Remaining: the `ir.cljc`
-  decomposition (the last C3 item) and the small consolidations folded into
-  P16 (one `library_registry` listing; `sci.cljc` reusing `capture/source-of`;
-  the `channel-slot`/`$channel`/unused-`channels` dead code). The P14 worklet
+  verified by the two `instrument compilation` checks. Started, and the *last*
+  C3 item: the `ir.cljc` decomposition — **done** (`D120`/`D121`). `ir.cljc` is now
+  a 45-line facade over `ir.lowering`, `ir.inline`, `ir.canonical`, `ir.policy`,
+  and `ir.optimize`; the moves were ordered by their dependencies, and only
+  `fail`, `collect-effects`, and `effect-types` had to become public. The small
+  consolidations folded into P16 are also **done**: the library is enumerated once
+  (`D122`), the unused `channels` parameter is out of `targets/js.cljc`, and the
+  rest of that audit list was verified stale or deliberate (see the entry for
+  2026-12-28T02:50Z in [`DIARY.md`](DIARY.md)). The P14 worklet
   installation API is C4, and is done.
 
 ## C4 — P14 artifact-driven worklet installation (`PLAN.md` §4)
@@ -180,7 +185,20 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   measurement of what the option buys per host — **size everywhere, time where
   nothing re-optimizes the code** (the interpreter shows −10…−17%; the JVM's
   ratios are ~1.000 because C2 re-derives the same rewrites — `D114`).
-  Open: the zero-allocation modulation/sequencer/schedule host paths.
+  Also done: the zero-allocation **modulation host step** (`D117`) —
+  `modulation/instrument-step` replaces `instrument-state`/`instrument-reducer`/
+  `publisher` on the host path with one in-place array pass, taking
+  `apply-modulation!` from 89 KB to 48 bytes/step, of which the step's own share is
+  0 (an empty matrix costs the same as the reference one; the 48 is the pool's
+  `read-controls!`). `instrument-reducer` stays as the file's oracle.
+  Also done: the zero-allocation **sequencer/schedule** host paths (`D118`) —
+  `render!` drives the scheduler directly instead of building a context map and two
+  closures per call, the pool list is cached on the identity of the state's
+  `:pools`, the frame counter is a mutable cell, and the event queue's overflow
+  scan and shift read the slot array directly (about 100 KB per full-queue push
+  down to 195 bytes). `schedule/render-block!` stays as the harness's entry with a
+  note saying what it costs. Measured with the minimum over repetitions, since
+  allocation depends on the JIT tier (`D119`).
 
 ## C6 — H1 worklet runtime owning a voice pool (`PLAN.md` §5)
 

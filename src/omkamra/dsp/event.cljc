@@ -227,6 +227,75 @@
       (stat-bump! (.-stats queue) stat-dispatched)
       event)))
 
+;; The overflow path is the one place the queue walks many slots at once, so it
+;; reads the slot array directly. Through `slot-of`/`set-slot!` each step boxes
+;; an index and its `mod`, and a full queue's shift then allocates about 100 KB
+;; per push -- which is not what a full queue, already the worst case, should
+;; cost. Both helpers are written once per platform because the slot array is an
+;; `AtomicReferenceArray` on the JVM and a plain array elsewhere.
+
+#?(:clj
+   (defn- first-future-offset
+     "The offset from the head of the first queued event whose frame is after
+     `now`, or -1 when every queued event is due."
+     [^EventQueue queue ^long count ^long now]
+     (let [^AtomicReferenceArray slots (.-slots queue)
+           capacity (int (.-capacity queue))
+           head-index (long (index-value (.-head queue)))]
+       (loop [offset 0
+              physical (int (mod head-index capacity))]
+         (if (= offset count)
+           -1
+           (let [event (.get slots physical)]
+             (if (> (long (:frame event)) now)
+               offset
+               (recur (inc offset)
+                      (if (= physical (dec capacity)) 0 (inc physical)))))))))
+   :cljs
+   (defn- first-future-offset
+     [^EventQueue queue count now]
+     (let [slots (.-slots queue)
+           capacity (int (.-capacity queue))
+           head-index (index-value (.-head queue))]
+       (loop [offset 0
+              physical (mod head-index capacity)]
+         (if (= offset count)
+           -1
+           (let [event (aget slots physical)]
+             (if (> (long (:frame event)) now)
+               offset
+               (recur (inc offset)
+                      (if (= physical (dec capacity)) 0 (inc physical))))))))))
+
+#?(:clj
+   (defn- shift-slots-down!
+     "Move the `count` queued events that follow the one at `first` down by one
+     slot, wrapping at the capacity."
+     [^EventQueue queue ^long first ^long count]
+     (let [^AtomicReferenceArray slots (.-slots queue)
+           capacity (int (.-capacity queue))]
+       (loop [from (int (mod (inc first) capacity))
+              to (int (mod first capacity))
+              remaining count]
+         (when (pos? remaining)
+           (.set slots to (.get slots from))
+           (recur (if (= from (dec capacity)) 0 (inc from))
+                  (if (= to (dec capacity)) 0 (inc to))
+                  (dec remaining))))))
+   :cljs
+   (defn- shift-slots-down!
+     [^EventQueue queue first count]
+     (let [slots (.-slots queue)
+           capacity (int (.-capacity queue))]
+       (loop [from (mod (inc first) capacity)
+              to (mod first capacity)
+              remaining count]
+         (when (pos? remaining)
+           (aset slots to (aget slots from))
+           (recur (if (= from (dec capacity)) 0 (inc from))
+                  (if (= to (dec capacity)) 0 (inc to))
+                  (dec remaining)))))))
+
 (defn push-event!
   "Enqueue `event`, returning `:accepted`, `:dropped-oldest`, or `:rejected`.
 
@@ -235,7 +304,9 @@
   already due or being dispatched — and accept the new one. If nothing is
   droppable the incoming event is rejected instead, so a burst can never make
   the audio thread lose an event it owes the kernel. Either way a fixed counter
-  is incremented; nothing is logged, allocated, or thrown."
+  is incremented; nothing is logged or thrown. The overflow path does walk the
+  queue, so it is `O(depth)` and boxes a couple of indices -- bounded, and on the
+  producer side, which is why `submit!` is the allocating call."
   [^EventQueue queue event now]
   (let [stats (.-stats queue)]
     (cond
@@ -248,26 +319,18 @@
         :accepted)
 
       :else
-      (let [head-index (index-value (.-head queue))
-            count (queue-count queue)
+      (let [head-index (long (index-value (.-head queue)))
+            count (long (queue-count queue))
             ;; Events are ordered by frame, so the due prefix comes first and
             ;; the oldest droppable event is simply the first future one.
-            droppable (loop [offset 0]
-                        (if (= offset count)
-                          nil
-                          (let [event (slot-of queue (+ head-index offset))]
-                            (if (> (:frame event) now)
-                              offset
-                              (recur (inc offset))))))]
-        (if (nil? droppable)
+            droppable (first-future-offset queue count (long now))]
+        (if (neg? droppable)
           (do (stat-bump! stats stat-rejected)
               :rejected)
           (do
             ;; Shift the tail of the queue down over the evicted event.
-            (loop [position (+ head-index droppable)]
-              (when (< position (dec (+ head-index count)))
-                (set-slot! queue position (slot-of queue (inc position)))
-                (recur (inc position))))
+            (shift-slots-down! queue (+ head-index droppable)
+                               (- count droppable 1))
             (set-slot! queue (+ head-index (dec count)) event)
             (stat-bump! stats stat-dropped)
             :dropped-oldest))))))

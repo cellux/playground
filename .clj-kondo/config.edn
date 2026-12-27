@@ -25,10 +25,11 @@
   ;; lint it as a `def`. Its body has no DSP data, unlike `dsp/defn`/`dsp/fn`.
   omkamra.dsp/def clojure.core/def
 
-  ;; The facade re-exports the instance lifecycle (`dsp/process!` is
-  ;; `omkamra.dsp.instance/process!`), so lint each alias as a `def`: the first
-  ;; argument is the interned name, not a value expression.
-  omkamra.dsp/defalias clojure.core/def
+  ;; The facades re-export rather than wrap (`dsp/process!` is
+  ;; `omkamra.dsp.instance/process!`; `ir/canonical-text` is
+  ;; `omkamra.dsp.ir.canonical/canonical-text`), so lint each alias as a `def`:
+  ;; the first argument is the interned name, not a value expression.
+  omkamra.dsp.re-export/defalias clojure.core/def
 
   ;; Test helper `(with-site [env opts] body...)` binds `env` exactly like a
   ;; `let`, so lint it as one.

@@ -77,9 +77,10 @@
      :matrix matrix
      :scopes scopes
      :capacity (long (pool/pool-capacity pool))
-     :state (modulation/instrument-state matrix scopes)
-     :reduce (modulation/instrument-reducer matrix scopes)
-     :publish (modulation/publisher matrix scopes)}))
+     ;; One call per control step, over arrays the step owns: this is the hot
+     ;; path, and `modulation/instrument-step` is the zero-allocation form of the
+     ;; reducer and publish pair (M3b/M3b').
+     :step (modulation/instrument-step matrix scopes)}))
 
 ;; ---------------------------------------------------------------------------
 ;; Playing it
@@ -141,6 +142,5 @@
   adds its bus through `hosts.instrument`, the browser through its own bus
   runner."
   [host]
-  (let [pool (:pool host)]
-    ((:publish host) pool ((:reduce host) ((:state host) pool)))
-    nil))
+  ((:step host) (:pool host))
+  nil)

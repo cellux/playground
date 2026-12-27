@@ -28,7 +28,14 @@
   browser/lane work.
 
   **Allocation.** `sequencer` allocates the queue, scheduler, and scratch;
-  `render!` allocates nothing; `submit!` is the producer side and may allocate."
+  `submit!` is the producer side and may allocate. `render!`'s own bookkeeping
+  allocates nothing: it writes the segment loop out rather than delegating to
+  `schedule/render-block!`, which builds a context map and two closures per call
+  -- a per-segment map is exactly what a block must not build. What is left is at
+  the API boundary, and the loop is written to leave it there: a `long` handed to
+  a `Var` is boxed *at the call site*, so the scheduler's own values are kept as
+  the objects it returned instead of being unboxed and boxed again. The rest is
+  inside the pool."
   (:require [omkamra.dsp.event :as event]
             [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.schedule :as schedule]
@@ -73,9 +80,13 @@
   [_definition state event]
   (let [name (:name event)
         value (:value event)]
-    (doseq [p (vals (:pools state))]
-      (when (= :shared (:scope (pool/parameter-slot p name)))
-        (pool/set-parameter! p name value))))
+    ;; `reduce-kv` rather than `doseq` over the map: the latter destructures a
+    ;; `MapEntry` per pool, and this handler runs on the audio path.
+    (reduce-kv (fn [_ _ p]
+                 (when (= :shared (:scope (pool/parameter-slot p name)))
+                   (pool/set-parameter! p name value)))
+               nil
+               (:pools state)))
   state)
 
 (def built-in-handlers
@@ -119,9 +130,31 @@
                           {:missing (vec missing)})))))
     routing))
 
+(defn- make-frame-cell
+  "The frame counter: one mutable cell, so advancing the timeline boxes nothing."
+  []
+  #?(:clj (long-array 1)
+     :cljs (js/Float64Array. 1)))
+
+(defn- make-pool-cache
+  "The render order cache: `[the pools map it describes, its ordered pools]`.
+
+  `vals` and `vec` together cost this JVM about 300 bytes a block, which a
+  sequencer rendering thousands of blocks a second cannot spend on a list that
+  almost never changes. The cache is refreshed only when the state's `:pools`
+  map is no longer the one it describes, so a handler that replaces the map is
+  still honoured; the identity check itself allocates nothing."
+  []
+  (object-array 2))
+
 (deftype Sequencer
          [definition state dispatcher queue scheduler frame max-block-frames
-          scratch pool-scratch f64?])
+          scratch pool-scratch f64? pool-cache])
+
+(defn- set-frame!
+  [^Sequencer sequencer frame]
+  #?(:clj (aset ^longs (.-frame sequencer) 0 (long frame))
+     :cljs (aset (.-frame sequencer) 0 frame)))
 
 (defn sequencer
   "Create a sequencer over one pool, or a map of `name -> pool`.
@@ -147,10 +180,10 @@
        (Sequencer. definition (atom state)
                    (merge built-in-handlers handlers)
                    queue (schedule/scheduler queue)
-                   (atom 0) max-block-frames
+                   (make-frame-cell) max-block-frames
                    (numbers/real-array f64? max-block-frames)
                    (numbers/real-array f64? max-block-frames)
-                   f64?)))))
+                   f64? (make-pool-cache))))))
 
 (defn sequencer-pools
   "The `name -> pool` map this sequencer drives."
@@ -175,7 +208,8 @@
 (defn current-frame
   "The absolute frame the sequencer will render next."
   [^Sequencer sequencer]
-  (long @(.-frame sequencer)))
+  #?(:clj (long (aget ^longs (.-frame sequencer) 0))
+     :cljs (aget (.-frame sequencer) 0)))
 
 (defn submit!
   "Enqueue `event`, returning `:accepted`, `:dropped-oldest`, or `:rejected`.
@@ -202,48 +236,89 @@
           (aset out index (+ (aget out index) (aget src index))))))))
 
 (defn- render-pools!
-  "Render every pool into `output`, summing them.
+  "Render every pool in `ordered` into `output`, summing them.
 
   `synth.pool/render!` clears its output before mixing, so the first pool renders
-  straight into `output` and the rest render into `scratch` and are added."
-  [pools scratch f64? output frames sample-rate]
-  (let [ordered (vals pools)]
-    (pool/render! (first ordered) output frames sample-rate)
-    (doseq [p (rest ordered)]
-      (pool/render! p scratch frames sample-rate)
-      (add-into! f64? output scratch frames))))
+  straight into `output` and the rest render into `scratch` and are added.
+
+  `ordered` is a vector the caller has already built once per block: taking it as
+  a sequence would walk a fresh seq per segment."
+  [ordered scratch f64? output frames sample-rate]
+  (pool/render! (nth ordered 0) output frames sample-rate)
+  (let [pools (count ordered)]
+    (loop [index 1]
+      (when (< index pools)
+        (let [p (nth ordered index)]
+          (pool/render! p scratch frames sample-rate)
+          (add-into! f64? output scratch frames))
+        (recur (inc index))))))
+
+(defn- ordered-pools
+  "The pools to render, in order, from `cache`.
+
+  Reads the state every block, as `schedule/render-block!` does -- a handler that
+  replaced `:pools` takes effect on the next block -- but rebuilds the list only
+  when the map is a different one."
+  [^Sequencer sequencer ^objects cache]
+  (let [pools (:pools @(.-state sequencer))
+        seen (aget cache 0)]
+    (if (identical? pools seen)
+      (aget cache 1)
+      (let [ordered (vec (vals pools))]
+        (aset cache 0 pools)
+        (aset cache 1 ordered)
+        ordered))))
+
+(defn- dispatch-segment!
+  "Apply every event due at `segment`, in ingress order, through the dispatcher,
+  updating the handler state in place."
+  [^Sequencer sequencer segment]
+  (let [dispatcher (.-dispatcher sequencer)
+        definition (.-definition sequencer)
+        state-cell (.-state sequencer)]
+    (dotimes [index (long (schedule/segment-event-count segment))]
+      (reset! state-cell
+              (handle! dispatcher definition @state-cell
+                       (schedule/segment-event segment index))))))
 
 (defn render!
   "Render `frames` samples into `output`, starting at the sequencer's frame.
 
   Every event due inside the block is dispatched, through the dispatcher, at its
   exact frame. `output` is a mono array of the pools' precision. The sequencer's
-  frame advances by `frames`, so consecutive calls continue the timeline."
+  frame advances by `frames`, so consecutive calls continue the timeline.
+
+  The segment loop is written out here instead of delegating to
+  `schedule/render-block!`, whose context map is built per segment; the
+  scheduler's primitives are the same ones that entry uses. A segment that does
+  not start the block renders into the sequencer's scratch and is copied back, so
+  a kernel always renders at the start of its buffer either way."
   ([sequencer output frames] (render! sequencer output frames 48000.0))
   ([^Sequencer sequencer output frames sample-rate]
-   (let [start (current-frame sequencer)
-         definition (.-definition sequencer)
-         dispatcher (.-dispatcher sequencer)
-         state-cell (.-state sequencer)
-         pools (:pools @state-cell)
+   (let [scheduler (.-scheduler sequencer)
          f64? (.-f64? sequencer)
+         scratch (.-scratch sequencer)
          pool-scratch (.-pool-scratch sequencer)
-         dispatch! (fn [segment]
-                     (dotimes [index (schedule/segment-event-count segment)]
-                       (let [event (schedule/segment-event segment index)
-                             state @state-cell]
-                         (reset! state-cell
-                                 (handle! dispatcher definition state event)))))
-         process! (fn [{:keys [output frames sample-rate]}]
-                    (render-pools! pools pool-scratch f64? output frames sample-rate))]
-     (schedule/render-block!
-      (.-scheduler sequencer)
-      {:start start
-       :frames frames
-       :output output
-       :sample-rate sample-rate
-       :output-scratch (.-scratch sequencer)
-       :dispatch! dispatch!
-       :process! process!})
-     (reset! (.-frame sequencer) (+ start (long frames)))
+         start (current-frame sequencer)
+         ordered (ordered-pools sequencer (.-pool-cache sequencer))]
+     (schedule/begin-block! scheduler start frames)
+     (loop []
+       (if-let [segment (schedule/next-segment! scheduler)]
+         (let [;; These stay the objects the scheduler returned. Unboxing them
+               ;; with `long` and handing the primitive to a `Var` would box a
+               ;; fresh one per segment, which is the cost this loop exists to
+               ;; avoid; `pos?` and `zero?` read a boxed number for free.
+               offset (schedule/segment-offset segment)
+               segment-frames (schedule/segment-frames segment)]
+           (dispatch-segment! sequencer segment)
+           (when (pos? segment-frames)
+             (if (zero? offset)
+               (render-pools! ordered pool-scratch f64? output segment-frames
+                              sample-rate)
+               (do (render-pools! ordered pool-scratch f64? scratch segment-frames
+                                  sample-rate)
+                   (schedule/copy-range! scratch 0 output offset segment-frames))))
+           (recur))
+         nil))
+     (set-frame! sequencer (+ start (long frames)))
      nil)))

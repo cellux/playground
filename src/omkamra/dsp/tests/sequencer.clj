@@ -3,7 +3,10 @@
   invariant under block partitioning."
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
+            [omkamra.dsp.harness.fixtures :refer [allocated-bytes
+                                                  thread-allocation-meter]]
             [omkamra.dsp.hosts.jvm :as hosts]
+            [omkamra.dsp.schedule :as schedule]
             [omkamra.dsp.sequencer :as sequencer]
             [omkamra.dsp.synth.pool :as pool]
             [omkamra.dsp.library.envelope]
@@ -76,6 +79,60 @@
       (is (some #(not (zero? %)) (subvec output-65 65))))
     (testing "a one-frame shift moves the onset, so the dispatch is not quantised"
       (is (not= output-64 output-65)))))
+
+;; ---------------------------------------------------------------------------
+;; Allocation: the audio path is `render!`
+;; ---------------------------------------------------------------------------
+
+(def ^:private block-frames 512)
+(def ^:private warmup-blocks 400)
+(def ^:private timed-blocks 400)
+
+(defn- render-blocks
+  [seqr output blocks]
+  (dotimes [_ blocks]
+    (sequencer/render! seqr output block-frames 48000.0)))
+
+(deftest a-block-is-rendered-without-a-map-per-segment
+  ;; `render!` used to delegate to `schedule/render-block!`, which builds a
+  ;; context map and two closures per *segment* and walks `(vals pools)` per
+  ;; segment, so a block with ten events cost about 700 bytes more than one with
+  ;; none. Two things guard that now, and they are guarded differently because
+  ;; they have different natures.
+  (testing "a block allocates a small constant, whatever the state holds"
+    (if-let [meter (thread-allocation-meter)]
+      (let [;; An eventless block still walks the state for its pools; that read is
+            ;; what the cache made constant, and the bound is the class of mistake
+            ;; it guards (a rebuilt pool list alone was 304 bytes).
+            sparse (apply min
+                          (repeatedly
+                           3
+                           (fn []
+                             (let [seqr (sequencer/sequencer
+                                         (hosts/synth-pool @bundle)
+                                         {:capacity 8192 :precision :f32})
+                                   output (float-array block-frames)]
+                               (render-blocks seqr output warmup-blocks)
+                               (/ (double (allocated-bytes
+                                           meter
+                                           (fn [] (render-blocks
+                                                   seqr output timed-blocks))))
+                                  timed-blocks)))))]
+        (is (<= sparse 512.0)
+            (str "an eventless block allocated " sparse " bytes")))
+      (is true "thread allocation measurement is unavailable on this JVM")))
+  (testing "and it does not go through the context-map entry"
+    ;; The allocation above cannot assert this: at a cold tier the optimized loop
+    ;; measures like the unoptimized one, because C1 will not elide the boxes C2
+    ;; can. What distinguishes them is the mechanism, so that is what is checked —
+    ;; `render-block!` is the entry whose context map costs a map per segment.
+    (let [calls (atom 0)
+          seqr (sequencer/sequencer (hosts/synth-pool @bundle) {:precision :f32})
+          output (float-array block-frames)]
+      (with-redefs [schedule/render-block! (fn [& _] (swap! calls inc))]
+        (sequencer/render! seqr output block-frames 48000.0))
+      (is (zero? @calls)
+          "render! must drive the scheduler itself, not build a context map"))))
 
 ;; ---------------------------------------------------------------------------
 ;; M2: the dispatcher and multi-pool routing

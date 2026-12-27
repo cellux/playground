@@ -28,6 +28,7 @@
             [omkamra.dsp.library.pitch]
             [omkamra.dsp.linker :as linker]
             [omkamra.dsp.literals :as literals]
+            [omkamra.dsp.library-registry :as library-registry]
             [omkamra.dsp.targets.js :as js-target]))
 
 ;; Definitions captured by the test, in the same shape the library uses: the
@@ -52,11 +53,8 @@
   (* sample detune gate))
 
 (def library-namespaces
-  '[omkamra.dsp.library.control omkamra.dsp.library.delay
-    omkamra.dsp.library.effect omkamra.dsp.library.envelope
-    omkamra.dsp.library.filter omkamra.dsp.library.math omkamra.dsp.library.noise
-    omkamra.dsp.library.oscillator omkamra.dsp.library.pitch
-    omkamra.dsp.harness.fixtures])
+  "The library, plus the fixture namespace whose definitions this suite reads."
+  (conj library-registry/library-namespaces 'omkamra.dsp.harness.fixtures))
 
 (defn bare-floats
   "Every unboxed float literal inside `form`, with the path it sits at."

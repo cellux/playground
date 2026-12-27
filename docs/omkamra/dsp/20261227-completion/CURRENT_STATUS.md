@@ -4,6 +4,13 @@ A complete snapshot of `omkamra.dsp` as of baseline commit **`b0e79fc`** (last
 code commit **`1f99826`**, *P13e dropped*; `b0e79fc` only reorganized docs).
 Read this before starting implementation under [`PLAN.md`](PLAN.md).
 
+> **Since this snapshot.** Section 1's audit bugs and Section 2's option are
+> fixed, P14 and P15 are done, and `ir.cljc` has been split into
+> `omkamra.dsp.ir.*` (`D120`/`D121`) — so every `ir.cljc:NNNN` reference below
+> names `b0e79fc`'s file rather than today's, and the line-numbered inventory no
+> longer describes the tree. [`DIARY.md`](DIARY.md) is the record of what has
+> changed since; the snapshot itself is left as it was.
+
 ---
 
 ## 1. Executive Summary

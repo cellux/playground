@@ -53,6 +53,28 @@
       (is (= [10 20] (mapv :frame (map #(event/event-at queue %) (range 2)))))
       (is (= 1 (:rejected (event/queue-stats queue))))
       (is (= 0 (:dropped (event/queue-stats queue))))))
+  (testing "the overflow shift does not allocate per slot"
+    (if-let [meter (thread-allocation-meter)]
+      (let [queue (event/event-queue 512)
+            ;; Every queued event is in the future, so each incoming one evicts
+            ;; the head and shifts the whole queue: the worst case for the path.
+            future-event {:frame 1000000 :sequence 0 :type :unknown}
+            incoming {:frame 1000000 :sequence 1 :type :unknown}]
+        (dotimes [_ 512] (event/push-event! queue future-event 0))
+        (is (= 512 (:depth (event/queue-stats queue))) "the queue is full")
+        (let [steps 200
+              per-push (double (/ (allocated-bytes
+                                   meter
+                                   (fn [] (dotimes [_ steps]
+                                            (event/push-event! queue incoming 0))))
+                                  steps))]
+          ;; The shift used to reach the slots through `slot-of`/`set-slot!`,
+          ;; each of which boxes an index and its `mod`: a full queue's push
+          ;; allocated about 100 KB. The bound is per *push*, so it cannot be met
+          ;; by making the queue smaller.
+          (is (<= per-push 4096.0)
+              (str "a full-queue push allocated " per-push " bytes"))))
+      (is true "thread allocation measurement is unavailable on this JVM")))
   (testing "the queue reuses its storage and zeroes its counters"
     (let [queue (event/event-queue 2)]
       (event/push-event! queue {:frame 5 :sequence 0} 0)

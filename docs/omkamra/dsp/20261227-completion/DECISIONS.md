@@ -500,3 +500,212 @@ arm's work shrinks — 29% here, on sub-microsecond arms. State a control or sta
 nothing. And measure Wasm in the browser: reading it through Node would have
 reported the 26% as a present-tense win: a Node process runs a V8 dozens of majors
 behind the browser, and whether it inlines Wasm is a version-dependent default.
+
+## D117 — the host step is arrays, not maps; the readable reducer stays as the oracle
+
+`apply-modulation!` is a host's per-control-step call, so "allocates nothing" is a
+requirement rather than a nicety — and it was allocating **89 KB per step**. The
+cause was representational: `instrument-state` built `{:shared {…} :voices [{…}]}`,
+`instrument-reducer` did an `assoc-in` per target per voice, and `publisher` read
+it back with `get-in`. Immutable data in and out is the readable statement of what
+a matrix *means*, and it is the wrong thing to run once per step.
+
+`modulation/instrument-step` is now the host path: one call reads the pool's values
+into `double` arrays the step owns, reduces them in place in the plan's order, and
+publishes the modulated targets. The state is **linear** — the shared names first,
+then the per-voice names as one block per voice — because the plan needs a cell
+index per name, never a map per name. A `:delay n` route reads a ring of the last
+`max-delay` steps, preallocated and seeded with the pool's state when the step
+first sees it. `reference/new-host` holds one `:step` closure instead of
+`:state`/`:reduce`/`:publish`, and `instrument-state`/`publisher` are gone with it.
+
+`instrument-reducer` **stays**, as this file's oracle: the same semantics over
+immutable data, which is what the semantic tests read and what makes a host path
+*checkable* rather than merely plausible. That is the same division of labour as
+the interpreter against the targets.
+
+What made the difference, measured on the reference instrument (8 voices, 29
+controls, 13 modulated targets): 89,058 → 14,930 bytes/step just by moving to
+arrays, then **48** by removing the last of the boxing. The last step is the trap
+worth recording: `read-at`/`write-at` take their index as an `Object`, so *every*
+access through them allocates a box — a few hundred accesses a step, which was the
+entire budget, and the JVM's escape analysis does not rescue it inside a method this
+large. Array access on the audio path is spelled out with hinted `aget`/`aset` at
+each site instead.
+
+The residual 48 bytes/step is the **pool's**, not the step's: `read-controls!`
+allocates ~3 bytes per call (reproducible with no step in sight), and the step calls
+it twice per voice per step. The test says so the only way that cannot be gamed by
+lowering a constant — an *empty* matrix must cost the same as the reference one:
+
+```clojure
+(is (< (- matrix-bytes baseline-bytes) 8.0))
+```
+
+Both assertions fail when one `aset` is left as a `write-at` (2,737 bytes/step
+against a 49-byte empty-matrix baseline), which is what keeps the check honest.
+
+## D118 — the host render loop is written out, and the queue's overflow path stops boxing per slot
+
+`sequencer/render!` used to delegate to `schedule/render-block!`, which builds a
+context map and two closures per call — so a block's allocation grew with the
+*events* it carried. The sequencer now drives `begin-block!`/`next-segment!`
+itself, which is what `render-block!` does internally anyway; that entry stays for
+a host that wants to vary its process per call (the harness and the browser
+testbed do), and its docstring says so.
+
+Three things were worth more than the map:
+
+- **The pool list.** `(vec (vals pools))` per block was 304 of the 496 bytes a
+  block cost, for a list that almost never changes. It is now cached in a
+  two-slot object array keyed on the *identity* of the state's `:pools` map, so a
+  handler that replaces the map is still honoured and the identity check itself
+  allocates nothing.
+- **The frame counter.** An `atom` holding a `long` boxes on every `reset!`; it is
+  now one mutable cell (`long-array`/`Float64Array`), set and read through hinted
+  accessors. This is the same trade as `schedule`'s own counters.
+- **Values that are already boxed.** `segment-offset` and friends return an
+  `Object`, so `(long (segment-offset segment))` and handing the primitive back to
+  the next `Var` boxes a fresh `Long` per segment for nothing. The loop keeps what
+  the scheduler returned and never unboxes it — `pos?`/`zero?` read a boxed number
+  for free. This is D117's rule in the other direction: don't *unbox* at a
+  boundary either.
+
+For the reference-of-record, in the allocation test's own conditions (512-frame
+blocks, an eventless block against one with ten events on distinct frames): the
+eventless block went from **709 to 325 bytes**, and each extra segment from **499
+to 341**. The residual is API-boundary boxing — the `Segment` accessors above, and
+`pop-event!`, whose `AtomicLong.lazySet`/`AtomicReferenceArray.set` take an
+`Object` and so have the caller's index boxed. That is the memory model's price,
+not an oversight: the queue is published between the control thread and the audio
+thread, and measured in isolation `peek-event` and `queue-count` are free while the
+*writes* cost. Chasing it would mean trading the atomics for a plain array.
+
+The event queue's **overflow** path was the real find: reaching the slots through
+`slot-of`/`set-slot!` boxes an index and its `mod` per step, so a full queue's shift
+allocated about **100 KB per push** — on the path whose docstring promised it
+allocated nothing. Both the scan for the first future event and the shift now read
+the slot array directly at a physical index, once per platform, since the array is
+an `AtomicReferenceArray` on the JVM and a plain object array elsewhere. A full
+1024-queue push is now **195 bytes**, and dropping into a small full queue 29. The
+semantics are unchanged: the same evicted event, the same order, the same counters
+(the existing drop test pins `[20 30 40]`). The docstring no longer claims the
+overflow path is allocation-free — it is `O(depth)` and boxes a couple of indices,
+bounded and on the producer side, which is why `submit!` is the allocating call.
+
+## D119 — allocation is measured at the JIT tier it settles at, so the test takes the minimum
+
+The first version of the sequencer allocation test failed on a *better*
+implementation: right after a reload it read 6,140 bytes per dense block, where a
+few thousand more blocks later the same code reads 3,732. The cause is the tier,
+not noise — every reading in that regime is exactly reproducible (708.78125 five
+times over), and C1 will not elide a box or a boxed `Long` that C2's escape
+analysis can, so the audio path genuinely allocates more until the method is
+recompiled. A single measurement therefore reports the *tier*, not the code.
+
+A single measurement therefore reports the *tier*, not the code, so the per-block
+constant is measured by warming up and taking the **minimum** over repetitions --
+the value the path settles at. Asserted that way the pre-fix sequencer reads
+693.84 bytes per eventless block against a bound of 512, and the fixed one 324.78.
+
+The per-*segment* improvement turned out to be measurable this way not at all, and
+that is the sharper lesson. Settled, the pre-fix loop costs 499 bytes per segment
+and the fixed one 341-370. Cold, they cost **514 and 505** -- indistinguishable.
+The difference is precisely the boxing C2 elides and C1 does not, so the fixed
+loop is *only* better once the JIT has seen it, and any bound that separated them
+would be a bound on the runner's tier rather than on the code. So that claim is
+asserted by **mechanism** instead: `render!` must not call
+`schedule/render-block!`, whose context map is what cost the map per segment. A
+spy on that Var fails under a delegation and passes without one, at any tier.
+
+Two lessons, then. A number is only true under the conditions it was taken in, and
+*a* statistic stable under the conditions you cannot control is worth more than a
+bound on the number itself -- here, the minimum where it works and a structural
+check where it does not.
+
+## D120 — the IR decomposition starts with the cluster that depends on nothing
+
+`omkamra.dsp.ir` is 3,476 lines and is to be split into `omkamra.dsp.ir.*` as
+*parts of one compilation*, keeping `omkamra.dsp.ir` as the facade callers know.
+The order of the moves is forced by their dependencies, not by their size:
+`omkamra.dsp.ir.canonical` went first because it is the one cluster that refers to
+nothing else in the IR -- only `omkamra.dsp.numbers`. The inlining/target-prep
+cluster, by contrast, reaches for `constant`, `block`, `collect-effects`, and
+`record-leaves` from the lowering core, and `validate-runtime-policy!` for
+`effect-types` and `constant`; moving either before the core would only produce a
+cycle through the facade. So the core (lowering) goes next, and it is the core
+that will decide which of those helpers become public.
+
+Two mechanisms came with it, and they are the ones the rest of the split will use:
+
+- **The facade re-exports rather than wraps**, through `defalias`, which it now
+  shares with `omkamra.dsp` rather than copying: `(identical? ir/canonical-form
+  ir.canonical/canonical-form)` is true, and the docstring and `:arglists` travel
+  with it, so the discovery API is unchanged. clj-kondo is told the same thing
+  (`:lint-as ... defalias clojure.core/def`), because to a linter the first
+  argument is the interned name and not an expression.
+- **A `.cljc` facade needs the macro twice.** `omkamra.dsp.re-export` lives in a
+  `.clj` file, so ClojureScript can only take it as `:require-macros`, and the
+  ClojureScript compiler *rejects* a plain `:require` of a namespace that has no
+  `.cljs`/`.cljc` file: "Should this be a .cljs file?". This is T2 again, in its
+  other direction -- not a macro invisible to its own side, but a macro namespace
+  invisible to a whole platform.
+
+After the move the JVM suite is 327 / 2,914 / 0 / 0 and the browser suite 64
+checks over 423 cases, both unchanged, which is what "pure move" has to mean here.
+
+## D121 — the IR is four namespaces behind one facade
+
+`omkamra.dsp.ir` is now 45 lines: a docstring that lists its siblings and ten
+re-exports. The 3,476 lines it used to be are:
+
+| namespace | lines | what it holds |
+|---|---|---|
+| `omkamra.dsp.ir.lowering` | 2,954 | lowering, which is most of the IR |
+| `omkamra.dsp.ir.optimize` | 794 | the passes and their bounds (P15) |
+| `omkamra.dsp.ir.inline` | 422 | inlining and target preparation (D47, D112) |
+| `omkamra.dsp.ir.canonical` | 96 | the canonical form (P13c, D77) |
+| `omkamra.dsp.ir.policy` | 45 | the static real-time policy (P15, D107) |
+
+**The order was forced by dependencies, not by size.** Canonical referred to
+nothing else in the IR, so it went first (D120). The core referred to nothing in
+the others, so it went second. Only then could inlining and policy move, because
+they need three things from the core — and those three are the one visibility
+decision the split forced, now named in `ir.lowering`'s docstring: `fail`, so the
+other clusters refuse the same way; `collect-effects`, which inlining uses to
+recompute an expanded body's effects; and `effect-types`, which policy uses to
+refuse an effect the grammar does not know. Nothing else crosses the boundary, in
+either direction, which is what made the moves mechanical: after the core was out,
+`clj-kondo` reported no unresolved symbol, and the JVM suite passed unchanged.
+
+**Re-export, and three assertions instead of trust.** Every public name in `ir` is
+the implementation's own Var (`identical?`), so a wrapper cannot creep in and the
+docstring and `:arglists` travel with the name. Beyond that, `tests/ir.clj`
+asserts the invariant that T17 cost a whole browser suite to learn: **no facade
+name equals a child namespace's last segment**. That check fails on the JVM, which
+is the point — otherwise the first symptom is a browser failure with a stack trace
+that names nothing useful.
+
+`omkamra.dsp.ir.optimize` is the one sibling `ir` does not re-export: its passes
+were always reached qualified, by `ir.lowering` among others, and adding a facade
+name for them would be new API rather than a move.
+
+The facade is also where the naming rule of T17 is recorded, because it is a
+property of being a facade rather than of any one cluster.
+
+## D122 — the library is enumerated once, and its one irreducible duplicate is checked
+
+Nine library namespaces were written down in three files: as the literal
+`ns-publics` calls in `library_registry.cljc`, in `library/doc.clj` (reference
+order), and in `tests/literals.clj` (alphabetical, plus a fixture namespace). The
+literal calls cannot be derived — ClojureScript's `ns-publics` macro needs a
+literal namespace at the call site — but they are the only list that has to be.
+
+So `library-registry/library-namespaces` is the library's inventory, in reference
+order, and it is what the doc renderer and both suites read. The literal list
+stays beside it, and `the-library-is-enumerated-once` asserts that the two name
+the same namespaces and that the count is nine, so a tenth cannot be added to one
+without the other. That test also asserts every inventory namespace is loaded and
+publishes something — which is what `doc.clj` now depends on, since it renders
+descriptors read out of those namespaces and previously relied on its caller
+having loaded the library.

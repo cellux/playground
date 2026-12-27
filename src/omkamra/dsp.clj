@@ -14,6 +14,7 @@
             [omkamra.dsp.instance :as instance]
             [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.readers]
+            [omkamra.dsp.re-export :refer [defalias]]
             [omkamra.dsp.source :as source]
             [omkamra.dsp.targets.jvm :as jvm]))
 
@@ -250,17 +251,8 @@
 ;; implementation, one docstring, one `:arglists`, and a stack frame that names
 ;; `omkamra.dsp.instance`.
 
-(clojure.core/defmacro ^:private defalias
-  "Intern `name` here, holding the function `target` names, and carry its doc
-  and arglists, so the facade re-exports rather than wraps.
-
-  The `:arglists` metadata is quoted because a `def` name's metadata is evaluated
-  by the compiler — the reason `clojure.core/defn` quotes it too."
-  [name target]
-  (let [source (meta (resolve target))
-        m (cond-> (select-keys source [:doc])
-            (:arglists source) (assoc :arglists (list 'quote (:arglists source))))]
-    `(def ~(with-meta name m) ~target)))
+;; `defalias` lives in `omkamra.dsp.re-export` because the IR facade re-exports
+;; through it too, and one macro with one docstring beats two copies.
 
 (defalias dump debug/dump)
 (defalias process-instance? instance/process-instance?)

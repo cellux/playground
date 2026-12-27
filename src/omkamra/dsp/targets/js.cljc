@@ -116,7 +116,7 @@
   (common/mangle name "A-Za-z0-9_$"))
 
 (defn- lower-expression
-  [expression channels]
+  [expression]
   (case (:op expression)
     :const {:op :constant :value (:value expression) :type (:type expression)}
     :local {:op :local :name (:name expression) :type (:type expression)}
@@ -124,8 +124,7 @@
     (cond-> {:op (if (= :array-load (:op expression)) :array-load :state-load)
              :index (:index expression) :type (:type expression)}
       (:element-index expression)
-      (assoc :element-index (lower-expression (:element-index expression)
-                                              channels)))
+      (assoc :element-index (lower-expression (:element-index expression))))
     :frame {:op :frame :type :int}
     ;; The slice base a fused entry hands a lane-reading callee (F4): a value the
     ;; callee adds to every lane read, exactly as it adds a partition base to
@@ -136,34 +135,34 @@
     :frame-offset expression
     :lane-frame-offset expression
     :frame-plus {:op :frame-plus
-                 :offset (lower-expression (:offset expression) channels)
+                 :offset (lower-expression (:offset expression))
                  :type :int}
     :channel {:op :channel :type :int}
     :buffer-load {:op :buffer-load
                   :buffer-id (:buffer-id expression)
                   :channel (if (map? (:channel expression))
-                             (lower-expression (:channel expression) channels)
+                             (lower-expression (:channel expression))
                              (:channel expression))
                   :per-channel? (:per-channel? expression)
-                  :index (lower-expression (:index expression) channels)}
+                  :index (lower-expression (:index expression))}
     :binary {:op :binary :operator (:operator expression) :type (:type expression)
-             :left (lower-expression (:left expression) channels)
-             :right (lower-expression (:right expression) channels)}
+             :left (lower-expression (:left expression))
+             :right (lower-expression (:right expression))}
     :compare {:op :compare :operator (:operator expression) :type :boolean
-              :left (lower-expression (:left expression) channels)
-              :right (lower-expression (:right expression) channels)}
+              :left (lower-expression (:left expression))
+              :right (lower-expression (:right expression))}
     :logical {:op :logical :operator (:operator expression) :type :boolean
-              :args (mapv #(lower-expression % channels) (:args expression))}
+              :args (mapv lower-expression (:args expression))}
     :bitwise {:op :bitwise :operator (:operator expression) :type :int
-              :args (mapv #(lower-expression % channels) (:args expression))}
+              :args (mapv lower-expression (:args expression))}
     :builtin {:op :builtin :builtin (:builtin expression) :type (:type expression)
-              :args (mapv #(lower-expression % channels) (:args expression))}
+              :args (mapv lower-expression (:args expression))}
     :convert {:op :convert :operator (:operator expression) :type (:type expression)
-              :value (lower-expression (:value expression) channels)}
+              :value (lower-expression (:value expression))}
     :call (cond-> {:op :call
                    :function-id (:function-id expression)
                    :base (:state-base expression)
-                   :args (mapv #(lower-expression % channels) (:args expression))
+                   :args (mapv lower-expression (:args expression))
                    :type (:type expression)}
             (contains? *region-ids* (:function-id expression)) (assoc :frame? true)
             ;; A lane-reading callee is handed the lane region (F3); the IR already
@@ -171,46 +170,43 @@
             ;; slice of it this call site reads (F4).
             (:lanes expression) (assoc :lane? true)
             (:lane-base expression) (assoc :lane-base
-                                           (lower-expression (:lane-base expression)
-                                                             channels)))
+                                           (lower-expression (:lane-base expression))))
     (throw (ex-info "unsupported expression in JS lowering"
                     {:expression expression}))))
 
 (defn- lower-statement
-  [statement channels]
+  [statement]
   (case (:op statement)
     :block {:op :block
-            :statements (mapv #(lower-statement % channels) (:statements statement))}
+            :statements (mapv lower-statement (:statements statement))}
     :declare (cond-> (select-keys statement [:op :name :type])
-               (:init statement) (assoc :init (lower-expression (:init statement)
-                                                                channels)))
-    :assign (assoc statement :value (lower-expression (:value statement) channels))
-    :expression (assoc statement :value (lower-expression (:value statement) channels))
-    :return (assoc statement :value (lower-expression (:value statement) channels))
+               (:init statement) (assoc :init (lower-expression (:init statement))))
+    :assign (assoc statement :value (lower-expression (:value statement)))
+    :expression (assoc statement :value (lower-expression (:value statement)))
+    :return (assoc statement :value (lower-expression (:value statement)))
     :if {:op :if
-         :condition (lower-expression (:condition statement) channels)
-         :then (lower-statement (:then statement) channels)
-         :else (lower-statement (:else statement) channels)}
+         :condition (lower-expression (:condition statement))
+         :then (lower-statement (:then statement))
+         :else (lower-statement (:else statement))}
     :while {:op :while
-            :condition (lower-expression (:condition statement) channels)
-            :body (lower-statement (:body statement) channels)
+            :condition (lower-expression (:condition statement))
+            :body (lower-statement (:body statement))
             :bound (:bound statement)}
     :buffer-store {:op :buffer-store
                    :buffer-id (:buffer-id statement)
                    :channel (if (map? (:channel statement))
-                              (lower-expression (:channel statement) channels)
+                              (lower-expression (:channel statement))
                               (:channel statement))
                    :per-channel? (:per-channel? statement)
-                   :index (lower-expression (:index statement) channels)
-                   :value (lower-expression (:value statement) channels)}
+                   :index (lower-expression (:index statement))
+                   :value (lower-expression (:value statement))}
     (:state-store :array-store)
     (cond-> {:op (if (= :array-store (:op statement)) :array-store :state-store)
              :index (:index statement)
              :type (:type statement)
-             :value (lower-expression (:value statement) channels)}
+             :value (lower-expression (:value statement))}
       (:element-index statement)
-      (assoc :element-index (lower-expression (:element-index statement)
-                                              channels)))
+      (assoc :element-index (lower-expression (:element-index statement))))
     (:break :continue) statement
     (throw (ex-info "unsupported statement in JS lowering"
                     {:statement statement}))))
@@ -224,7 +220,7 @@
                ;; Carried to emission: `emit-forms` binds `*float->int*` from here.
                :options (:options ir)
                :params (:params ir)
-               :body (lower-statement (:body ir) 1)}
+               :body (lower-statement (:body ir))}
     :process (binding [*region-ids* (into #{}
                                           (keep (fn [[id definition]]
                                                   (when (or (seq (:region-slots definition))
@@ -247,13 +243,13 @@
                 :sample-rate (:sample-rate ir)
                 :lanes (:lanes ir)
                 :shared (:shared ir)
-                :frame-body (lower-statement (:frame-body ir) (:channels ir))
+                :frame-body (lower-statement (:frame-body ir))
                 ;; Definitions this target was asked to call, in emission order;
                 ;; the rest were copied into their call sites (D47).
                 :definitions (into (array-map)
                                    (map (fn [[id definition]]
                                           [id (merge {:params (:params definition)
-                                                      :body (lower-statement (:body definition) 1)}
+                                                      :body (lower-statement (:body definition))}
                                                      (common/abi-flags definition))]))
                                    (:definitions ir))})
     (throw (ex-info "unsupported IR entry in JS lowering" {:ir ir}))))

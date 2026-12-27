@@ -165,10 +165,13 @@
                    (assoc controls position (:value message))
                    controls)))))))
 
-(defn- copy-range!
+(defn copy-range!
   "Copy `count` elements of `source` from `source-offset` into `target` at
   `target-offset`. Both offsets matter: a segment is rendered at the start of a
-  scratch buffer and copied back to its own place in the block."
+  scratch buffer and copied back to its own place in the block.
+
+  Public because a real-time host writes this slicing into its own segment loop
+  rather than paying for `render-block!`'s context map per segment."
   [source source-offset target target-offset count]
   #?(:clj (System/arraycopy source (int source-offset) target (int target-offset)
                             (int count))
@@ -194,7 +197,13 @@
   can act at the segment boundary.
 
   Returns `{:segments n :controls controls}`; the returned controls carry the
-  parameter changes into the following block, as a host expects."
+  parameter changes into the following block, as a host expects.
+
+  This entry builds a fresh context map per segment and calls `:process!` through
+  a closure, which is the right trade for a harness that wants to vary the
+  process per call. A real-time host should not use it: `omkamra.dsp.sequencer`
+  drives `next-segment!` itself and renders straight into the block, so that a
+  block costs the same whether it holds one segment or a hundred."
   [scheduler context]
   (let [{:keys [input output frames controls control-index dispatch!
                 input-scratch output-scratch process!]} context

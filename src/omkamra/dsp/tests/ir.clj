@@ -6,7 +6,11 @@
             [omkamra.dsp.harness.fixtures :refer [add-bias boolean-gate clip gain
                                                   one-pole shifted-buffer stereo-cross
                                                   stereo-state-ramp sum-count]]
-            [omkamra.dsp.ir :as ir]))
+            [omkamra.dsp.ir :as ir]
+            [omkamra.dsp.ir.canonical :as canonical]
+            [omkamra.dsp.ir.inline :as inline]
+            [omkamra.dsp.ir.lowering :as lowering]
+            [omkamra.dsp.ir.policy :as policy]))
 
 (deftest canonical-form-is-ordered-and-explicit-about-numbers
   ;; The serialization two worlds compare and a cache keys on (D77). Its two
@@ -627,3 +631,37 @@
     (is (str/includes? (:source sat) "__dsp_sat_int"))
     (is (not (str/includes? (:source native) "__dsp_sat_int")))
     (is (str/includes? (:source native) "Math.trunc"))))
+
+(deftest the-ir-facade-re-exports-rather-than-wraps
+  ;; The IR is split across `omkamra.dsp.ir.*` and `omkamra.dsp.ir` is the
+  ;; facade callers know (D120/D121). A re-export, not a wrapper: the name in the
+  ;; facade *is* the implementation's own function, docstring and `:arglists`
+  ;; included. A wrapper would add a stack frame and a second docstring to keep
+  ;; in step, and a missing re-export would break callers silently.
+  (doseq [[name here there]
+          [["lower" ir/lower lowering/lower]
+           ["lower-unit" ir/lower-unit lowering/lower-unit]
+           ["lower-process" ir/lower-process lowering/lower-process]
+           ["effect-types" ir/effect-types lowering/effect-types]
+           ["uncallable-definition-ids" ir/uncallable-definition-ids
+            inline/uncallable-definition-ids]
+           ["inline-calls" ir/inline-calls inline/inline-calls]
+           ["prepare-for-target" ir/prepare-for-target inline/prepare-for-target]
+           ["validate-runtime-policy!" ir/validate-runtime-policy!
+            policy/validate-runtime-policy!]
+           ["canonical-form" ir/canonical-form canonical/canonical-form]
+           ["canonical-text" ir/canonical-text canonical/canonical-text]]]
+    (is (identical? here there) (str "ir/" name " must be the implementation's Var")))
+  (testing "and the documentation travels with them"
+    (let [facade (meta #'ir/prepare-for-target)]
+      (is (string? (:doc facade)))
+      (is (seq (:arglists facade)))))
+  (testing "no facade name collides with a sibling namespace (TRAPS T17)"
+    ;; In ClojureScript a namespace is a property of its parent, so a var of the
+    ;; same name as a child namespace overwrites the child's object and every
+    ;; call into it fails at runtime -- on the JVM the suite stays green, which is
+    ;; how `ir/lower` against `omkamra.dsp.ir.lower` got through.
+    (let [children #{"lowering" "inline" "canonical" "policy" "optimize"}
+          clash (filter children (map (comp name key) (ns-publics 'omkamra.dsp.ir)))]
+      (is (empty? clash)
+          (str "these facade names collide with a child namespace: " (vec clash))))))

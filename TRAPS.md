@@ -243,3 +243,25 @@ a large `:would-reload` beside a short `:changed` is not a refusal (that was T9)
 **Remedy:** reload the affected namespaces by name (`(tools/reload 'the.ns)`) in
 dependency order, or restart the JVM for a fresh baseline. Do not reach for
 `require :reload-all`; `RULES.md` `R3` has the full procedure.
+
+## T17 — a facade var whose name is a child namespace breaks ClojureScript only
+
+**Symptom:** the JVM suite is green, the ClojureScript build compiles with one
+`ns-var-clash` warning — "Namespace `omkamra.dsp.ir.lower` clashes with var
+`omkamra.dsp.ir/lower`" — and then *every* browser case fails at runtime with
+`TypeError: Cannot read properties of undefined (reading
+'cljs$core$IFn$_invoke$arity$2')`.
+
+**Cause:** ClojureScript stores a namespace as a property of its parent
+(`omkamra.dsp.ir.lower = {}`) and a var as a property of its namespace
+(`omkamra.dsp.ir.lower = <the fn>`), so a facade that re-exports `lower` out of
+`omkamra.dsp.ir.lower` writes both to the same path and the var overwrites the
+namespace object. On the JVM the two live in different maps and nothing is wrong,
+which is why only the browser sees it. A re-export is exactly the thing that
+collides, because it interns the implementation's *own* name in the facade.
+
+**Remedy:** name the child namespace so that its last segment is not the name of a
+facade var (`omkamra.dsp.ir.lowering`, not `omkamra.dsp.ir.lower`). Check the
+invariant rather than remembering it — a facade can assert that none of its
+public names equals a child namespace's last segment, which fails on the JVM,
+where otherwise the first sign is a whole browser suite failing.

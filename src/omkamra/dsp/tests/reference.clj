@@ -18,6 +18,7 @@
             [omkamra.dsp.source :as source]
             [omkamra.dsp.hosts.jvm :as host]
             [omkamra.dsp.instrument.program :as inst-program]
+            [omkamra.dsp.modulation :as modulation]
             [omkamra.dsp.instrument :as inst]
             [omkamra.dsp.library.effect]
             [omkamra.dsp.reference :as reference]
@@ -376,15 +377,34 @@
       (is (<= bytes allowance)
           (str "allocated " bytes " bytes over " iterations " cycles ("
                (double (/ bytes (double iterations))) " per cycle)"))
-      (testing "the matrix step, data-based and off the audio thread, stays bounded"
-        (let [modulation-bytes (allocated-bytes
-                                meter
-                                (fn [] (dotimes [_ iterations]
-                                         (reference/apply-modulation! instrument))))]
-          (is (<= modulation-bytes (* 262144 iterations))
-              (str "the matrix step allocated " modulation-bytes " bytes over "
-                   iterations " steps ("
-                   (double (/ modulation-bytes (double iterations))) " per step)"))))
+      (testing "the matrix step allocates nothing of its own (M3b/M3b')"
+        ;; Two claims, and the second is the one with teeth.
+        ;;
+        ;; The step does not allocate per *access*: it reaches for hinted
+        ;; `aget`/`aset` rather than the `Object`-indexed `read-at`/`write-at`,
+        ;; each of which spends a box -- a few hundred a step, which was the
+        ;; entire budget (89 KB/step before this, 11 KB with the arrays but the
+        ;; Var accessors). What is left is the *pool's*: `read-controls!`
+        ;; allocates about 3 bytes per call, measurable with no step at all, and
+        ;; the step calls it twice per voice per step.
+        ;;
+        ;; So the real claim is not "under some constant" -- a constant can be
+        ;; lowered -- but that the matrix's own work adds nothing, whatever the
+        ;; matrix says. An *empty* matrix is that control: same loops, same pool
+        ;; calls, no routes.
+        (let [pool (:pool instrument)
+              empty-step (modulation/instrument-step [] (:scopes instrument))
+              n 20000
+              per-step (fn [f] (/ (double (allocated-bytes meter f)) n))
+              matrix-bytes (per-step (fn [] (dotimes [_ n]
+                                              (reference/apply-modulation! instrument))))
+              baseline-bytes (per-step (fn [] (dotimes [_ n] (empty-step pool))))]
+          (is (<= matrix-bytes 64)
+              (str "the matrix step allocated " matrix-bytes " bytes per step"))
+          (is (< (- matrix-bytes baseline-bytes) 8.0)
+              (str "the reference matrix's step cost " matrix-bytes
+                   " bytes against an empty matrix's " baseline-bytes
+                   " -- the matrix must add nothing per step"))))
       (testing "and the bound has teeth: the interpreter host is far above it"
         (let [interpreter (ref/reference-synth {:target :interpreter})
               ;; The interpreter's IR evaluation allocates gigabytes per cycle,

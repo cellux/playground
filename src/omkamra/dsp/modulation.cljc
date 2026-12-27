@@ -379,6 +379,233 @@
         nil))))
 
 ;; ---------------------------------------------------------------------------
+;; The host step, over preallocated arrays (M3b/M3b')
+;; ---------------------------------------------------------------------------
+;;
+;; `instrument-reducer` above is the readable statement of the matrix's meaning:
+;; immutable state in, immutable state out, in the plan's topological order. It is
+;; also this file's *oracle*. What it cannot be is the host path: it allocates a
+;; persistent map per target per voice, which is right for a test and wrong for a
+;; host that calls it once per control step. `tests/modulation.clj` pins the two
+;; against each other, the way the interpreter is the oracle for the targets.
+;;
+;; `instrument-step` is that host path — the same plan, walked over `double` arrays
+;; the step owns, so a step allocates nothing. The state is *linear*: the shared
+;; names first, then the per-voice names as one block per voice, because the plan
+;; needs a cell index per name and never a map per name. A `:delay n` route reads
+;; its source from a ring of the last `max-delay` steps, preallocated too and
+;; seeded with the pool's own state the first time the step sees it.
+
+(defn- step-routes
+  "One target's routes with every name resolved to a cell index and every depth to
+  a number, so a step does only array work.
+
+  A route's `:depth` is `nil` when the depth is symbolic, which is why the two
+  depth cells are computed unconditionally: `:depth-per-voice?` and
+  `:depth-index` say where to read it."
+  [routes shared-index voice-index]
+  (vec
+   (map (fn [route]
+          (let [source (name* (:from route))
+                depth (:depth route)
+                symbolic (not (number? depth))
+                depth-name (when symbolic (name* depth))]
+            {:src-per-voice? (contains? voice-index source)
+             :src-index (long (get voice-index source (get shared-index source -1)))
+             :offset (double (or (:offset route) 0.0))
+             :delay (long (or (:delay route) 0))
+             :depth (when-not symbolic (double depth))
+             :depth-per-voice? (when symbolic (contains? voice-index depth-name))
+             :depth-index (when symbolic
+                            (long (get voice-index depth-name
+                                       (get shared-index depth-name -1))))}))
+        routes)))
+
+(defn- seed-step-history!
+  "Fill the step's ring with the pool's state, which is what a `:delay n` route
+  reads before `n` steps have run — the oracle's `(repeat max-delay state)`."
+  [history buf size steps]
+  (dotimes [copy steps]
+    (dotimes [i size]
+      (write-at history (+ (* copy size) i) (read-at buf i)))))
+
+(defn instrument-step
+  "Return `(fn [pool] ...)`: the whole per-step host path for `matrix` and
+  `parameters`.
+
+  One call reads the pool's current values for every name the matrix references,
+  reduces them by the matrix in the plan's order, and publishes the modulated
+  targets back to the pool — `instrument-state`, `instrument-reducer`, and
+  `publisher` composed, which is what it replaces on the host path.
+
+  It allocates nothing per step. The values live in `double` arrays the step owns
+  and sizes to the pool the first time it sees it, so a host may call it once per
+  control step on the audio thread. `instrument-reducer` is the same semantics
+  over immutable data; keep it for tests and for reading, not for a host.
+
+  Array access is spelled out at each site rather than routed through `read-at`
+  and `write-at`, and that is deliberate: those two take their index as an
+  `Object`, so every access allocates a box, and at a few hundred accesses a step
+  that *is* the whole per-step budget. Reach for the hinted `aget`/`aset` directly
+  in anything on the audio path."
+  [matrix parameters]
+  (let [{:keys [scopes routes plan]} (validate-routes matrix parameters)
+        order (vec (:order plan))
+        max-delay (long (reduce max 0 (map (comp long :delay) routes)))
+        names (matrix-names routes)
+        shared-names (vec (filter #(= :shared (get scopes %)) names))
+        voice-names (vec (filter #(not= :shared (get scopes %)) names))
+        shared-index (zipmap shared-names (range))
+        voice-index (zipmap voice-names (range))
+        shared-count (long (count shared-names))
+        voice-count (long (count voice-names))
+        target-count (long (count order))
+        targets (mapv (fn [target]
+                        (let [shared? (= :shared (get scopes target))]
+                          {:name target
+                           :per-voice? (not shared?)
+                           :index (long (get voice-index target
+                                             (get shared-index target -1)))
+                           :routes (step-routes (get-in plan [:targets target])
+                                                shared-index voice-index)}))
+                      order)
+        cache (atom {})
+        build (fn [pool]
+                (let [capacity (long (pool/pool-capacity pool))
+                      size (+ shared-count (* voice-count capacity))
+                      positions (control-positions pool)
+                      shared-positions
+                      (mapv (fn [name]
+                              (let [slot (pool/parameter-slot pool name)]
+                                (when-not (= :shared (:scope slot))
+                                  (fail "a :shared modulation name is not a shared parameter"
+                                        {:name name :scope (:scope slot)}))
+                                (long (:index slot))))
+                            shared-names)
+                      buf (pool/make-doubles size)
+                      history (when (pos? max-delay)
+                                (pool/make-doubles (* max-delay size)))
+                      ctx {:shared-positions shared-positions
+                           :voice-positions (mapv #(position! positions %) voice-names)
+                           :target-positions (mapv #(position! positions (:name %)) targets)
+                           :values (pool/make-doubles (pool/control-count pool))
+                           :capacity capacity
+                           :size size
+                           :buf buf
+                           :history history
+                           :head (volatile! 0)}]
+                  (seed-step-history! history buf size max-delay)
+                  ctx))]
+    (fn [pool]
+      (let [ctx (fetch cache pool build)
+            buf (:buf ctx)
+            values (:values ctx)
+            history (:history ctx)
+            head (:head ctx)
+            capacity (long (:capacity ctx))
+            size (long (:size ctx))
+            shared-positions (:shared-positions ctx)
+            voice-positions (:voice-positions ctx)
+            target-positions (:target-positions ctx)
+            shared-params (pool/shared-parameter-values pool)]
+        ;; Read: the pool's current values into this step's own cells.
+        (dotimes [i shared-count]
+          #?(:clj (aset ^doubles buf (int i)
+                        (aget ^doubles shared-params (int (nth shared-positions i))))
+             :cljs (aset buf i (aget shared-params (nth shared-positions i)))))
+        (dotimes [slot capacity]
+          (pool/read-controls! pool slot values)
+          (dotimes [i voice-count]
+            #?(:clj (aset ^doubles buf (int (+ shared-count (* slot voice-count) i))
+                          (aget ^doubles values (int (nth voice-positions i))))
+               :cljs (aset buf (+ shared-count (* slot voice-count) i)
+                           (aget values (nth voice-positions i))))))
+        ;; Reduce: base + the sum of depth x (source + offset), in plan order.
+        (dotimes [index target-count]
+          (let [{per-voice? :per-voice?
+                 target-index :index
+                 target-routes :routes} (nth targets index)
+                slots (if per-voice? capacity 1)
+                route-count (long (count target-routes))]
+            (dotimes [slot slots]
+              (let [cell (if per-voice?
+                           (+ shared-count (* slot voice-count) (long target-index))
+                           (long target-index))]
+                (loop [r 0 sum 0.0]
+                  (if (< r route-count)
+                    (let [{src-per-voice? :src-per-voice?
+                           src-index :src-index
+                           offset :offset
+                           delay :delay
+                           flat-depth :depth
+                           depth-per-voice? :depth-per-voice?
+                           depth-index :depth-index} (nth target-routes r)
+                          source-cell (if src-per-voice?
+                                        (+ shared-count (* slot voice-count)
+                                           (long src-index))
+                                        (long src-index))
+                          source #?(:clj (if (zero? (long delay))
+                                           (aget ^doubles buf (int source-cell))
+                                           (let [h (long @head)
+                                                 d (long delay)
+                                                 at (if (>= (- h d) 0)
+                                                      (- h d)
+                                                      (+ (- h d) max-delay))]
+                                             (aget ^doubles history
+                                                   (int (+ (* at size) source-cell)))))
+                                    :cljs (if (zero? (long delay))
+                                            (aget buf source-cell)
+                                            (let [h @head
+                                                  d (long delay)
+                                                  at (if (>= (- h d) 0)
+                                                       (- h d)
+                                                       (+ (- h d) max-delay))]
+                                              (aget history (+ (* at size) source-cell)))))
+                          depth #?(:clj (if flat-depth
+                                          (double flat-depth)
+                                          (aget ^doubles buf
+                                                (int (if depth-per-voice?
+                                                       (+ shared-count
+                                                          (* slot voice-count)
+                                                          (long depth-index))
+                                                       (long depth-index)))))
+                                   :cljs (if flat-depth
+                                           (double flat-depth)
+                                           (aget buf (if depth-per-voice?
+                                                       (+ shared-count
+                                                          (* slot voice-count)
+                                                          (long depth-index))
+                                                       (long depth-index)))))]
+                      (recur (inc r)
+                             (+ sum (* depth (+ source (double offset))))))
+                    #?(:clj (aset ^doubles buf (int cell)
+                                  (+ (aget ^doubles buf (int cell)) sum))
+                       :cljs (aset buf cell (+ (aget buf cell) sum)))))))))
+        ;; Publish: every target's modulated value, and a shared target goes to
+        ;; every voice, which is the order the plan states them in.
+        (dotimes [slot capacity]
+          (pool/read-controls! pool slot values)
+          (dotimes [index target-count]
+            (let [{per-voice? :per-voice? target-index :index} (nth targets index)
+                  cell (if per-voice?
+                         (+ shared-count (* slot voice-count) (long target-index))
+                         (long target-index))
+                  position (int (nth target-positions index))]
+              #?(:clj (aset ^doubles values position (aget ^doubles buf (int cell)))
+                 :cljs (aset values position (aget buf cell)))))
+          (pool/set-voice-controls! pool slot values))
+        ;; The ring holds the *effective* state, which is what a later `:delay`
+        ;; route reads; the oldest slot is overwritten and the head advances.
+        (when history
+          (let [h (long @head)]
+            (dotimes [i size]
+              #?(:clj (aset ^doubles history (int (+ (* h size) i))
+                            (aget ^doubles buf (int i)))
+                 :cljs (aset history (+ (* h size) i) (aget buf i))))
+            (vreset! head (if (= h (dec max-delay)) 0 (inc h)))))
+        nil))))
+
+;; ---------------------------------------------------------------------------
 ;; The kernel reducer generator (M3c)
 ;; ---------------------------------------------------------------------------
 ;;

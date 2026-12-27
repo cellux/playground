@@ -23,8 +23,29 @@
             [omkamra.dsp.library.pitch]
             [omkamra.dsp.registry :as registry]))
 
+(def library-namespaces
+  "The library's namespaces, in reference order.
+
+  This is the library's inventory, and the one place the nine are written down:
+  `omkamra.dsp.library.doc` renders the reference from it, and the test suites
+  read it. `library-definitions` below names each namespace again, literally,
+  because that is what ClojureScript's `ns-publics` macro needs (see the
+  namespace docstring); `tests/library.clj` asserts the two agree, so naming them
+  twice cannot drift."
+  '[omkamra.dsp.library.math
+    omkamra.dsp.library.pitch
+    omkamra.dsp.library.oscillator
+    omkamra.dsp.library.noise
+    omkamra.dsp.library.envelope
+    omkamra.dsp.library.filter
+    omkamra.dsp.library.delay
+    omkamra.dsp.library.control
+    omkamra.dsp.library.effect])
+
 (def library-definitions
-  "The whole DSP library, as `{qualified-id descriptor}`."
+  "The whole DSP library, as `{qualified-id descriptor}`.
+
+  One `ns-publics` per namespace listed in `library-namespaces`, in that order."
   (into {}
         (mapcat registry/definitions-of
                 [(ns-publics 'omkamra.dsp.library.math)

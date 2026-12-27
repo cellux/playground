@@ -687,10 +687,214 @@ the 26% as a present-tense win.
 
 ---
 
+## 2026-12-28T00:20Z — P15: the modulation host step, zero-allocation (D117)
+
+JVM suite **326 / 2,910 / 0 / 0**; lint/format clean.
+
+`apply-modulation!` ran once per control step and allocated **89,058 bytes** each
+time: `instrument-state` built a nested persistent map, `instrument-reducer` did an
+`assoc-in` per target per voice, and `publisher` read it back with `get-in`.
+Immutable data in and out is the right statement of what a matrix *means* and the
+wrong thing to run per step.
+
+`modulation/instrument-step` replaces all three on the host path: one call reads the
+pool's values into `double` arrays the step owns, reduces them in place in the plan's
+order, and publishes the modulated targets. The state is linear — shared names first,
+then the per-voice names as one block per voice — and a `:delay n` route reads a
+preallocated ring of the last `max-delay` steps, seeded with the pool's own state on
+first use. `reference/new-host` now holds one `:step` closure. `instrument-reducer`
+**stays** as the file's oracle (same semantics over immutable data), the same
+division of labour as the interpreter against the targets.
+
+**89,058 → 14,930 → 48 bytes/step.** The middle step was the arrays; the last was
+the real trap: `read-at`/`write-at` take their index as an `Object`, so every access
+through them boxes — a few hundred accesses a step, and the JVM's escape analysis
+does not rescue it in a method this large. Access on the audio path is now spelled
+out with hinted `aget`/`aset` at each site. Measured, not assumed: `write-at` via the
+Var cost 24 bytes a call, the hinted inline form 0.
+
+The residual 48 is the *pool's* — `read-controls!` allocates ~3 bytes per call,
+reproducible with no step involved, and the step calls it twice per voice. So the
+test claims what cannot be gamed by lowering a constant: the reference matrix's step
+must cost no more than an **empty** matrix's (49.19 vs 49.09 bytes/step). **R5**:
+leaving one `aset` as a `write-at` in the publish loop fails both assertions at
+2,737 bytes/step against a 49-byte baseline.
+
+Open in this slice: `sequencer/render!` and `schedule/render-block!` still allocate
+per block (two per-call closures, a context map, a boxed frame counter).
+
+---
+
+## 2026-12-28T00:50Z — P15: the sequencing host paths, and the queue's overflow path (D118/D119)
+
+JVM suite **327 / 2,914 / 0 / 0**; browser suite **64 checks / 423 cases / 0
+failures**; lint/format clean.
+
+`sequencer/render!` delegated to `schedule/render-block!`, which builds a context
+map and two closures per call, so a block's cost grew with the events it carried.
+It now drives `begin-block!`/`next-segment!` itself. Three smaller things were
+worth more than the map: `(vec (vals pools))` per block was **304** of the 496
+bytes a block cost (now cached on the identity of the state's `:pools`), the frame
+counter's `atom` boxed a `Long` per block (now a mutable cell), and the loop was
+unboxing the `Segment` accessors' return values only to hand the primitives back
+to another `Var` — D117's rule read the other way.
+
+In the allocation test's own conditions: an eventless block **709 → 325 bytes**,
+each extra segment **499 → 341**. The residual is API-boundary boxing, including
+`pop-event!`'s `AtomicLong.lazySet`/`AtomicReferenceArray.set`, which take an
+`Object` and so have the caller's index boxed — the memory model's price, since
+the queue is published across threads. Measured in isolation, `peek-event` and
+`queue-count` are free and the writes cost. Not chased; chasing it means trading
+the atomics away.
+
+The find was the queue's **overflow** path: reaching slots through
+`slot-of`/`set-slot!` boxes an index and its `mod` per step, so a full queue's
+shift allocated about **100 KB per push**, on the one path whose docstring promised
+it allocated nothing. Both the scan and the shift now read the slot array directly
+at a physical index. A full-queue push is **195 bytes**; the drop semantics and
+counters are unchanged (the existing test pins `[20 30 40]`), and the docstring no
+longer overclaims.
+
+Two methodology notes. The overflow path surfaced only because a probe filled the
+queue — a probe of the *intended* path would never have found it. And the first
+version of the new allocation test failed on the *better* implementation: a reload
+reads 6,140 bytes per dense block where a few thousand blocks later the same code
+reads 3,732, because C1 will not elide the boxes C2 can. Every reading in that
+regime is exactly reproducible, so it is the tier, not noise: the test now warms
+up, repeats, and asserts on the minimum (D119).
+
+---
+
+## 2026-12-28T01:30Z — the `ir.cljc` split begins: `ir.canonical` and a shared `defalias` (D120)
+
+JVM suite **327 / 2,914 / 0 / 0**; browser suite **64 checks / 423 cases / 0
+failures**; lint/format clean.
+
+`omkamra.dsp.ir` is 3,476 lines and is to become `omkamra.dsp.ir.*` with `ir` left
+as the facade. The order of the moves is forced by dependencies rather than size,
+and the first cluster out is the canonical form — 87 lines into
+`omkamra.dsp.ir.canonical`, chosen because it is the only cluster that refers to
+nothing else in the IR (only `omkamra.dsp.numbers`). The inlining/target-prep
+cluster reaches for `constant`, `block`, `collect-effects`, and `record-leaves`
+from the lowering core, and `validate-runtime-policy!` for `effect-types` and
+`constant`, so moving either first would only make a cycle through the facade: the
+core goes next, and it decides which of those helpers become public.
+
+`ir/canonical-form` is `identical?` to `ir.canonical/canonical-form` — a re-export,
+not a wrapper — with the docstring and `:arglists` travelling with it, so the
+discovery API is unchanged. `defalias` moved to `omkamra.dsp.re-export` and is
+shared with `omkamra.dsp` rather than copied, and clj-kondo is told the same thing
+the compiler's told (`:lint-as defalias clojure.core/def`).
+
+Two ClojureScript traps on the way, both T2-shaped: a macro-only `.clj` namespace
+cannot be `:require`d from a `.cljc` at all — the compiler asks "Should this be a
+.cljs file?" — so the facade needs `#?(:clj (:require ...) :cljs
+(:require-macros ...))`. The `.cljc` facade is the new thing here; `omkamra.dsp`
+could always just `:require` it.
+
+**D119 was wrong and is corrected.** The per-*segment* allocation win cannot be
+asserted in bytes: settled, the pre-fix loop costs 499 bytes per segment against
+the fixed one's 341-370, but *cold* they cost 514 and 505 — indistinguishable,
+because the difference between them is exactly the boxing C2 elides and C1 does
+not. A bound that separated them would be a bound on the runner's tier. So that
+claim is asserted by mechanism instead — a spy on `schedule/render-block!`, which
+fails under a delegation and passes without one at any tier — while the per-block
+constant is still asserted in bytes, as the minimum over repetitions. R5 for both:
+the temporary delegation measured 613.46 bytes per eventless block against the
+512 bound and counted the spy's one call.
+
+---
+
+## 2026-12-28T02:20Z — the `ir.cljc` decomposition is done (D120/D121, TRAPS T17)
+
+`run-everything` is green: JVM **328 / 2,927 / 0 / 0**, browser **64/64 checks**
+(423 cases), 73.5 s; lint and format clean.
+
+`omkamra.dsp.ir` was 3,476 lines; it is 45 — a docstring that lists its siblings,
+and ten re-exports — over `ir.lowering` (2,954), `ir.optimize` (794), `ir.inline`
+(422), `ir.canonical` (96), and `ir.policy` (45). The order was forced by
+dependencies: canonical depends on nothing else in the IR, the core depends on
+nothing in the others, and only then could inlining and policy move, since they
+need three things from the core — `fail`, `collect-effects`, and `effect-types`,
+which are the split's entire visibility cost. Nothing else crosses the boundary in
+either direction, which is why each move was mechanical: after the core came out,
+clj-kondo reported no unresolved symbol at all and the suite passed unchanged.
+
+Every name in the facade is the implementation's own Var (`identical?`), docstring
+and `:arglists` included; `tests/ir.clj` now asserts that, and asserts the
+invariant that cost a whole browser suite to learn: **no facade name may equal a
+child namespace's last segment** (T17).
+
+That failure is the day's lesson. `(re-export/defalias lower lowering/lower)`
+compiled, linted, and passed the entire JVM suite; the ClojureScript build emitted
+one `ns-var-clash` warning, and then all 423 browser cases failed with "Cannot read
+properties of undefined (reading `cljs$core$IFn$_invoke$arity$2`)" — because in
+ClojureScript the namespace `omkamra.dsp.ir.lower` and the var
+`omkamra.dsp.ir/lower` are *the same property path*, so the re-export overwrote the
+namespace object. Renaming the child to `ir.lowering` fixed it. The trap is
+recorded with its symptom and remedy, and its check is a **JVM** test, so the next
+occurrence fails before the browser has to say anything: with a temporary
+`(re-export/defalias policy ...)` it reports `["policy"]` (R5).
+
+The lesson generalizes past this facade: a green JVM suite says nothing about
+ClojureScript naming, and the two suites are only equivalent where the *tools* are
+equivalent.
+
+---
+
+## 2026-12-28T02:50Z — Section 3's leftovers: one removed, one deduped, three stale (D122)
+
+JVM **329 / 2,947 / 0 / 0**; browser **64/64 checks**; lint and format clean.
+
+I worked the audit's remaining dead-code list item by item, and **four of the six
+turned out to be already done or never true in this tree**:
+
+- `channel-slot` (`targets/jvm.clj`) — live: the `:channel` slot is read to lower
+  `:channel` operations (`185`, `588`) and written at `1295` for a multi-channel
+  process.
+- `$channel` (`targets/wasm.cljc`) — live: the local is declared when
+  `(> channels 1)` (`1303`) and read by the same `:channel` operations (`364`,
+  `471`).
+- `expression-operators` — already gone.
+- `capture/source-of` plus the alias/refer helpers in `sci.cljc` — deliberate:
+  `sci.cljc`'s own docstring says a host macro's `*ns*` is not SCI's and that SCI
+  exports no alias accessor a host could use, so the bootstrap macros *must* be
+  interpreted source reading `(ns-aliases *ns*)`. There is no duplication to
+  remove, and the reason was already written down.
+
+The audit is written against baseline `b0e79fc` and the tree has moved a long way
+since. The cheap check before removing something an audit calls dead is to look
+for its *reader*, not for its definition — two of these were read by code the
+audit could not see from where it stood.
+
+Two were real, and are done:
+
+- **`targets/js.cljc`'s `channels` parameter** was threaded through
+  `lower-expression`/`lower-statement` into 24 call sites and never read; the only
+  reads anywhere were the two call sites passing a literal `1`. Removed. The
+  emitted JS is unchanged, which the browser equivalence check compares form by
+  form — and clj-kondo's arity check caught the two sites a grep for the *symbol*
+  had missed, which is worth remembering about mechanical edits.
+- **The library was enumerated three times** (`D122`): now
+  `library-registry/library-namespaces` is the inventory, read by the doc renderer
+  and both test suites, with the irreducible literal `ns-publics` list checked
+  against it. `doc.clj` also gained an explicit dependency on the library being
+  loaded, which it had been assuming. R5: dropping one namespace from the
+  inventory fails three assertions.
+
+---
+
 ## HANDOFF
 
 **Done:** Section 1, Section 2, all of P14, bug 19, bug 14, Section 3 up to and
-including the portable `instrument/program`, and the optimizer half of P15
+including the portable `instrument/program`, **all of P15** — the optimizer and
+both zero-allocation host paths: the modulation step (`D117`) and the sequencer's
+render loop, with the event queue's overflow path (`D118`/`D119`) — the whole
+`ir.cljc` decomposition — `ir.cljc` is a 45-line facade over `ir.lowering`,
+`ir.inline`, `ir.canonical`, `ir.policy`, and `ir.optimize`, behind the shared
+`re-export/defalias` and its facade-re-export mechanism (`D120`/`D121`) — and
+Section 3's leftovers (`D122`: the library enumerated once; the unused `channels`
+parameter out; the rest of that audit list verified stale or deliberate)
 (`comb/guard` for process-shaped `:void` voices; `:strict-safety?` + the derived
 `:realtime` flags; the `omkamra.dsp.debug` dump API with `compiler/stages`; the
 unified `:dsp/error` envelope and boundary; diagnostics over function entries and
@@ -700,26 +904,35 @@ dead-local and constant-false-loop elimination, local copy propagation,
 size-limited inlining, stateless CSE, and identical-declaration dedup — with its
 bitwise differential on JVM/interpreter/JS/Wasm, its structural tests on
 hand-built IR, and a catalog benchmark that measures size *and* time per host,
-which is how `D114` was found). The JVM suite is **326 / 2,909 / 0 / 0** and the
-full browser suite **64/64**; lint/format clean.
+which is how `D114` was found). The JVM suite is **329 / 2,947 / 0 / 0** and the
+browser suite **64/64 checks over 423 cases**; lint/format clean. The gate for
+both at once is `omkamra.dsp.tests.suite/run-everything`, which is green.
 
 **Next (larger pieces, in order):**
 
-1. **P15 remainder** — the zero-allocation modulation/sequencer/schedule host
-   paths, with `ThreadMXBean` 0-bytes/step assertions. Everything else in P15 is
-   done.
-2. **`ir.cljc` decomposition** — the last Section 3 item; split the 3,400-line
-   namespace into `omkamra.dsp.ir.*` (lowering, inlining/target-prep, canonical
-   serialization, diagnostics/policy) as pure moves, keeping `omkamra.dsp.ir` as
-   a thin facade. `omkamra.dsp.ir.optimize` already exists as the first piece.
-3. **H1 (C4)** — the worklet runtime owning a voice pool (5a spike, 5b mono,
-   5c stereo), then **P16** (three-target nREPL suites, EDN budgets, the CDP
-   worklet-isolate zero-alloc check).
-4. **Section 3 leftovers worth folding into P16:** consolidate `library_registry`
-   so the 9 library namespaces are listed once; reuse `capture/source-of` and the
-   alias/refer helpers in `sci.cljc`'s bootstrap string; the remaining dead-code
-   removals (`channel-slot`, `$channel`, the unused `channels` param in
-   `targets/js.cljc`).
+1. **H1 (C4)** — the worklet runtime owning a voice pool, starting with the
+   **gating 5a spike**: a Shadow `:audio-worklet` module importing
+   `synth/pool.cljc`, loaded with `audioWorklet.addModule` in headless Chromium,
+   instantiating JS (pre-registered on `globalThis`) and Wasm voice kernels
+   *inside* the worklet and rendering with no allocation spike — result recorded
+   in `DECISIONS.md`, with the pre-agreed fallback (a minimal squint-compiled JS
+   pool runtime, differentially checked against `synth/pool.cljc`) if it fails.
+   Editing `shadow-cljs.edn` means a dev-JVM restart (`RULES.md` `R6`). Then 5b
+   (mono pool runtime over the `MessagePort`) and 5c (stereo/planar dispatch).
+2. **P16** — three-target nREPL suites, EDN budgets (allocation as the acceptance
+   gate, since allocation survives every tier), and the CDP worklet-isolate
+   zero-alloc check.
+Section 3 is otherwise closed: its leftovers were worked item by item, one
+removed and one deduped, four verified stale or deliberate. There is nothing else
+outstanding except H1 and P16.
+
+**Where the P15 budgets stand:** `apply-modulation!` is 48 bytes/step, of which
+the step's own share is 0 (an empty matrix costs the same as the reference one;
+the 48 is the pool's `read-controls!`). `render!` is 325 bytes per eventless block
+and 341 per extra segment; the residual is boxed `Long`s at `Var` boundaries,
+including the queue's atomic writes, which are published across threads and thus
+not worth trading away. Both are asserted with `ThreadMXBean`, as the minimum over
+repetitions — allocation depends on the JIT tier (`D119`).
 
 **Where the optimizer's value is:** `:optimize true` buys *size* on every target
 (JS −5.0%, WAT −1.5% over the shared process catalog) and *time* only where no

@@ -452,14 +452,22 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
   - Delete exact duplicate `taylor-exp-coefficients` in `targets/wasm.cljc`.
   - Reuse `capture/source-of` and alias/refer extraction helpers instead of
     duplicating them in `sci.cljc`'s bootstrap string.
-  - Remove dead code: D40 leftover `channel-slot` (`targets/jvm.clj`),
-    `$channel` (`targets/wasm.cljc`), unused `channels` param
-    (`targets/js.cljc`), unused `ir/expression-operators` (or wire into checks).
+  - **Done.** Removed: the unused `channels` parameter threaded through
+    `targets/js.cljc`. Verified *not* dead and deliberately kept: `channel-slot`
+    (`targets/jvm.clj`) and `$channel` (`targets/wasm.cljc`), both read by the
+    `:channel` operations; `ir/expression-operators` was already gone; and
+    `sci.cljc`'s bootstrap macros must stay interpreted source, for the reason its
+    docstring gives. The library is now enumerated once (`D122`).
 - **Decompose monolithic namespaces:**
-  - Split `ir.cljc` (3,391 lines) into focused `.cljc` namespaces under
-    `omkamra.dsp.ir.*`: lowering, inlining/target-prep, canonical
-    serialization, diagnostics/policy, and (for P15) optimization — keeping
-    `omkamra.dsp.ir` as a thin facade if helpful for compatibility.
+  - **Done** (`D120`, `D121`): `ir.cljc` (3,476 lines by then) is split into
+    `omkamra.dsp.ir.lowering` (lowering), `omkamra.dsp.ir.inline` (inlining and
+    target preparation), `omkamra.dsp.ir.canonical` (canonical serialization),
+    `omkamra.dsp.ir.policy` (diagnostics/policy), and `omkamra.dsp.ir.optimize`
+    (P15), with `omkamra.dsp.ir` as a 45-line facade that re-exports through
+    `defalias`. The order was forced by dependencies; only `fail`,
+    `collect-effects`, and `effect-types` had to become public. Note the child
+    namespace is `ir.lowering`, not `ir.lower`: a facade var of the same name as a
+    child namespace breaks ClojureScript only (`TRAPS` `T17`).
   - Split `harness/testbed.clj` (1,002 lines) and `harness/testbed.cljs`
     (3,521 lines) as part of P14 + P16 (see below).
 

@@ -1,6 +1,6 @@
 (ns omkamra.dsp.tests.library
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.library.control :as control]
             [omkamra.dsp.library.delay :as delay]
@@ -12,6 +12,7 @@
             [omkamra.dsp.library.noise :as noise]
             [omkamra.dsp.library.oscillator :as oscillator]
             [omkamra.dsp.library.pitch :as pitch]
+            [omkamra.dsp.library-registry :as library-registry]
             [omkamra.dsp.harness.fixtures :refer [naive-saw stereo-sum]]))
 
 (deftest band-limited-oscillators
@@ -188,9 +189,26 @@
   ;; with `(omkamra.dsp.library.doc/-main)`.
   (is (= (doc/render) (slurp (doc/doc-file)))
       "LIBRARY.md is stale; run omkamra.dsp.library.doc/-main")
-  (doseq [ns-sym doc/library-namespaces
+  (doseq [ns-sym library-registry/library-namespaces
           [name _] (doc/module-definitions ns-sym)]
     (is (str/includes? (doc/render) (str ns-sym "/" name)))))
+
+(deftest the-library-is-enumerated-once
+  ;; `library-namespaces` is the library's inventory, and `library-definitions`
+  ;; names the same namespaces literally because ClojureScript's `ns-publics`
+  ;; macro needs a literal symbol. Naming them twice is unavoidable; drifting is
+  ;; not, so this is the check (D122).
+  (testing "the literal list and the inventory name the same namespaces"
+    (let [inventory (set library-registry/library-namespaces)
+          named (set (map (comp symbol namespace) (keys library-registry/library-definitions)))]
+      (is (= inventory named)
+          (str "inventory " (sort inventory) " against the literals " (sort named)))
+      (is (= 9 (count library-registry/library-namespaces))
+          "a library namespace was added or removed without widening this test")))
+  (testing "and every namespace is one the inventory can read"
+    (doseq [ns-sym library-registry/library-namespaces]
+      (is (some? (find-ns ns-sym)) (str ns-sym " is not loaded"))
+      (is (seq (ns-publics ns-sym)) (str ns-sym " publishes nothing")))))
 
 (deftest pitch-conversion
   ;; The pitch-domain defaults (D35): `cents->ratio` is the ratio, and
