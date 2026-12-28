@@ -22,6 +22,7 @@
   (:require [omkamra.dsp :as dsp]
             [omkamra.dsp.capabilities :as capabilities]
             [omkamra.dsp.combinators :as comb]
+            [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.synth :as synth]))
 
 (def ^:private realtime-requirements
@@ -96,8 +97,38 @@
                                   {:fusion options}))
                     {:slots slots
                      :guard (not (false? (:guard options)))}))
+         ;; How each control is bound (N7): a definition may carry bindings of
+         ;; its own -- a fixture does -- and the description's `:lane`
+         ;; parameters, `:scope :shared` ones, and `:runtime-lanes` *supplement*
+         ;; rather than replace them (D19).
+         ;;
+         ;; The two halves spell a control name differently: a description is
+         ;; normalized, so its `:parameters` and `:runtime-lanes` are keyed by
+         ;; *keyword*, while a captured definition's `:process :controls` and
+         ;; `:options :control-bindings` are keyed by *symbol*. Folding them to
+         ;; one spelling before merging is what makes the description's bindings
+         ;; survive -- `(contains? #{'cutoff} :cutoff)` is always false, so the
+         ;; filter below would otherwise drop every one of them.
+         definition-bindings (descriptor/normalize-control-bindings
+                              (get-in (if (var? resolved) @resolved resolved)
+                                      [:options :control-bindings]))
+         voice-controls (set (map (fn [control]
+                                    (descriptor/control-name
+                                     (if (map? control) (:name control) control)))
+                                  (get-in (if (var? resolved) @resolved resolved)
+                                          [:process :controls])))
+         ;; The definition's own bindings win, and the description's supplement
+         ;; them: a DSP unit decides how *its* controls are driven (D15), while a
+         ;; description is the patch around it. `merge`'s right-hand side wins,
+         ;; so the definition is second.
+         bindings (into {}
+                        (filter (fn [[name _]] (contains? voice-controls name)))
+                        (merge (descriptor/normalize-control-bindings
+                                (synth/control-bindings normalized))
+                               definition-bindings))
          base-options (assoc (dissoc compile-options :containment :fusion)
-                             :target target)
+                             :target target
+                             :control-bindings bindings)
          base-artifact (dsp/compile resolved (assoc base-options :entry :process))
          abi (:abi base-artifact)
          ;; The specials a *pool* reads per voice are the voice's, from the base
@@ -111,28 +142,48 @@
          ;; parameters. A shared control is written once for the whole pool, so
          ;; hoisting it is already what it means (D50).
          per-slot (when fusion
-                    (mapv (comp keyword :control)
-                          (filter #(#{:runtime :per-voice} (get-in % [:storage :kind]))
-                                  (synth/control-plan normalized (:controls abi)
-                                                      (:shared abi)))))
+                    ;; A lane-only control has no scalar in the ABI, so it is not
+                    ;; in the plan; it is still per voice (a shared lane is
+                    ;; hoisted and written once), and the entry has to expand it
+                    ;; to give each slot its own slice (N7/F4).
+                    (let [scope (fn [control]
+                                  (:scope (get (:parameters normalized)
+                                               (keyword (name control)))))
+                          lane-only (keep (fn [[control binding]]
+                                            (when (and (= :lane (:mode binding))
+                                                       (not= :shared (scope control)))
+                                              (keyword (name control))))
+                                          bindings)]
+                      (vec (distinct
+                            (concat
+                             lane-only
+                             (map (comp keyword :control)
+                                  (filter #(#{:runtime :per-voice}
+                                            (get-in % [:storage :kind]))
+                                          (synth/control-plan normalized (:controls abi)
+                                                              (:shared abi)))))))))
          ;; Per-slot *skipping* (M6b): a slot that has never been gated is not
          ;; evaluated at all, so a fused process with a sparse patch does not pay
          ;; for every slot it was compiled with. `guard` owns a per-call-site
          ;; latch, so a reset clears it; it is applied only to a voice that
-         ;; actually declares `gate`, which is the control a pool opens. A
-         ;; module-shaped voice is skipped by reproducing its sample; a
-         ;; process-shaped (`:void`) one by zeroing its output region, which is
-         ;; what `guard` does when the voice declares `:process :channels` (F2).
+         ;; actually declares `gate`, which is the control a pool opens. A voice
+         ;; returns a value, so a skipped slot selects one: zero for a scalar
+         ;; voice, a tuple of zeros for a `[left right]` voice (N6/R7d).
          guarded? (and fusion (:guard fusion)
                        (some #(= 'gate (:name %)) (:controls abi)))
          voice (if guarded?
                  (comb/guard (value-of resolved))
                  (value-of resolved))
          artifact (if fusion
+                    ;; The fused definition carries its own expanded bindings
+                    ;; (`poly` puts them on its `:options`), so the base-name form
+                    ;; must not be passed beside them.
                     (dsp/compile (comb/poly voice
                                             {:count (:slots fusion)
-                                             :per-slot per-slot})
-                                 (assoc base-options :entry :process))
+                                             :per-slot per-slot
+                                             :control-bindings bindings})
+                                 (assoc (dissoc base-options :control-bindings)
+                                        :entry :process))
                     base-artifact)
          ;; A callee may publish a special (M6 seam 4), so a fused slot carries
          ;; the voice's `:activity`. Every slot must carry the same set the base
@@ -169,6 +220,14 @@
       :runtime (cond-> (assoc (synth/runtime-config normalized (:controls abi)
                                                     (:shared abi))
                               :channels abi-channels
+                              ;; The element type travels with the runtime config
+                              ;; too: a pool's buffers are floats or doubles, and
+                              ;; a host that drives it (the sequencer, N3) has to
+                              ;; agree before audio starts. It comes from the
+                              ;; artifact, so the runtime and the kernel cannot
+                              ;; disagree.
+                              :precision (get-in artifact
+                                                 [:physical-type :precision])
                               ;; The specials the pool reads are the voice's: a
                               ;; fused slot republishes them from its partition
                               ;; (M6 seam 4), so `:activity` is readable whether

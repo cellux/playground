@@ -25,7 +25,8 @@
   `note-off!`, and `render!` never throw, never allocate, and never consult a map
   (see `omkamra.dsp.synth.pool`). Anything that can fail is checked once, at
   pool construction, before audio starts."
-  (:require [omkamra.dsp.error :as error]))
+  (:require [omkamra.dsp.error :as error]
+            [omkamra.dsp.graph :as graph]))
 
 ;; ---------------------------------------------------------------------------
 ;; Vocabulary
@@ -94,6 +95,35 @@
   exponentially. Declaration metadata; the DSP path reads the value, not the
   curve, so a physical value is stored."
   #{:linear :log :exp})
+
+(declare fail)
+
+(def lane-modes
+  "How a parameter's control is bound to the per-frame lane region (N7).
+
+  `:scalar` is the default block-rate parameter; `:lane` *replaces* the scalar
+  with a per-frame curve; `:additive-lane` keeps the scalar and adds an optional
+  curve, summed before the body reads the control. A lane belongs to the control,
+  not to a value, so it is declared beside the parameter, orthogonal to `:scope`."
+  #{:scalar :lane :additive-lane})
+
+(defn- lane-mode
+  "Normalize a parameter's `:lane` declaration to a binding mode.
+
+  Accepts `false`/`:scalar` (the default), `true`/`:lane`, `:additive-lane`, and
+  the already-normalized `:lane-mode`, so normalizing twice changes nothing."
+  [lane lane? normalized context]
+  (cond
+    (contains? lane-modes normalized) normalized
+    (contains? #{false :scalar} lane) :scalar
+    (contains? #{true :lane} lane) :lane
+    (= :additive-lane lane) :additive-lane
+    (and (nil? lane) (some? lane?)) (if lane? :lane :scalar)
+    :else (if (nil? lane)
+            :scalar
+            (fail "a synth parameter lane mode is not supported"
+                  (assoc context :lane lane
+                         :supported (vec (sort lane-modes)))))))
 
 (def runtime-parameters
   "The names the runtime itself supplies (`DECISIONS.md` D35), each with the
@@ -213,9 +243,11 @@
     ;; normalising twice changes nothing (`runtime-config` normalises too).
     (closed-keys! declaration
                   #{:name :scope :default :min :max :enum :step :unit :curve
-                    :lane :lane?}
+                    :lane :lane? :lane-mode}
                   context)
-    (let [scope (or (:scope declaration) :per-voice)
+    (let [lane-mode (lane-mode (:lane declaration) (:lane? declaration) (:lane-mode declaration)
+                               (assoc context :lane (:lane declaration)))
+          scope (or (:scope declaration) :per-voice)
           _ (when-not (contains? parameter-scopes scope)
               (fail "a synth parameter scope is not supported"
                     (assoc context :scope scope
@@ -257,7 +289,8 @@
               (fail "a synth parameter step must be positive"
                     (assoc context :step (:step declaration))))]
       (cond-> {:name name :scope scope :default default :curve curve
-               :lane? (boolean (or (:lane? declaration) (:lane declaration)))}
+               :lane-mode lane-mode
+               :lane? (not= :scalar lane-mode)}
         minimum (assoc :min minimum)
         maximum (assoc :max maximum)
         enum (assoc :enum enum)
@@ -280,9 +313,18 @@
                      (let [{:keys [ns name]} (meta definition)]
                        (symbol (str (ns-name ns)) (str name)))
 
+                     ;; A captured descriptor may be handed over directly, so a
+                     ;; static ClojureScript description needs no `:definitions`
+                     ;; map to name its own voice (N1/R6d).
+                     (map? definition)
+                     (do (when-not (= :function (:dsp/kind definition))
+                           (fail "a synth voice definition map must be a dsp/defn value"
+                                 (assoc context :definition definition)))
+                         definition)
+
                      :else definition)
-        _ (when-not (symbol? definition)
-            (fail "a synth voice definition must be a Var or a qualified symbol"
+        _ (when-not (or (symbol? definition) (map? definition))
+            (fail "a synth voice definition must be a Var, a qualified symbol, or a descriptor"
                   (assoc context :definition (:definition voice))))
         bindings (:bindings voice)
         _ (when-not (or (nil? bindings) (map? bindings))
@@ -316,7 +358,8 @@
   [description]
   (closed-keys! description
                 #{:id :capacity :mode :stealing :tuning :max-block-frames
-                  :channels :held-notes :bend-range :parameters :voice}
+                  :channels :held-notes :bend-range :parameters :runtime-lanes
+                  :voice}
                 {})
   (let [capacity (or (:capacity description) 8)
         _ (when-not (and (positive-integer? capacity) (<= capacity max-capacity))
@@ -362,9 +405,32 @@
                                (normalize-parameter name declaration
                                                     {:path [:parameters name]}))))
                     {}
-                    (or parameters {}))]
+                    (or parameters {}))
+        ;; `:runtime-lanes` names the *runtime* parameters that also carry a
+        ;; per-frame curve -- `bend` is the common one -- which `:parameters`
+        ;; cannot, because a runtime name is reserved there (N7).
+        runtime-lanes (:runtime-lanes description)
+        _ (when-not (or (nil? runtime-lanes) (map? runtime-lanes))
+            (fail "synth runtime lanes must be a map"
+                  {:runtime-lanes runtime-lanes}))
+        runtime-lanes (reduce-kv
+                       (fn [result name mode]
+                         (let [name (parameter-name name)]
+                           (when-not (contains? runtime-parameter-names name)
+                             (fail (str "a synth runtime lane must name a runtime"
+                                        " parameter")
+                                   {:runtime-lane name
+                                    :supported (vec (sort runtime-parameter-names))}))
+                           (when-not (contains? lane-modes mode)
+                             (fail "a synth runtime lane mode is not supported"
+                                   {:runtime-lane name :lane mode
+                                    :supported (vec (sort lane-modes))}))
+                           (assoc result name mode)))
+                       {}
+                       (or runtime-lanes {}))]
     {:id (:id description)
      :parameters parameters
+     :runtime-lanes runtime-lanes
      :capacity capacity
      :mode mode
      :held-notes held-notes
@@ -430,7 +496,7 @@
                        {:control control-name :type (:type control) :parameter parameter
                         :storage nil
                         :inferred {:name parameter :scope :per-voice :curve :linear
-                                   :lane? false
+                                   :lane-mode :scalar
                                    :default (double (or (:default control) 0.0))}}
 
                        :else
@@ -459,7 +525,7 @@
                        :else
                        {:control control-name :parameter parameter
                         :inferred {:name parameter :scope :shared :curve :linear
-                                   :lane? false :default 0.0}})))
+                                   :lane-mode :scalar :default 0.0}})))
                  shared-controls)
            parameters (reduce (fn [acc {:keys [parameter inferred]}]
                                 (if inferred (assoc acc parameter inferred) acc))
@@ -503,13 +569,37 @@
   ([description controls shared-controls]
    (:plan (binding-plan description controls shared-controls))))
 
+(defn control-bindings
+  "How each control a description names is bound (N7).
+
+  A parameter's `:lane` mode *is* its binding; a `:scope :shared` parameter with
+  no lane reads the pool-wide `:shared` region, unless it is an enum (a shared
+  region is float-only, so an integer-valued control stays a scalar);
+  `:runtime-lanes` adds the runtime names that carry a curve. Only declared names
+  appear -- every other control is a plain block-rate scalar."
+  [description]
+  (let [description (normalize-description description)]
+    (into {}
+          (concat
+           (keep (fn [[name declaration]]
+                   (let [mode (:lane-mode declaration)]
+                     (cond
+                       (not= :scalar mode) [name {:mode mode}]
+                       (and (= :shared (:scope declaration))
+                            (nil? (:enum declaration)))
+                       [name {:mode :shared}]
+                       :else nil)))
+                 (:parameters description))
+           (map (fn [[name mode]] [name {:mode mode}])
+                (:runtime-lanes description))))))
+
 (defn runtime-config
   "The serialisable sequencing configuration for a description and a voice ABI.
 
   This is the half of a compiled synth that is *not* a kernel: capacities,
   policies, tuning, the parameter declarations, and the control plan. It contains
-  only keywords, numbers, strings, sets, and nil, so it can be written to a file
-  or sent to a browser and rebuilt there without a compiler."
+  only keywords, numbers, strings, symbols, sets, and nil, so it can be written
+  to a file or sent to a browser and rebuilt there without a compiler."
   ([description controls] (runtime-config description controls nil))
   ([description controls shared-controls]
   ;; Normalising is idempotent, so an already-normalised description is fine.
@@ -526,7 +616,13 @@
       :tuning (:tuning description)
       :max-block-frames (:max-block-frames description)
       :channels (:channels description)
-      :voice-definition (get-in description [:voice :definition])
+      ;; Only the normalized id reaches `:runtime`, never a descriptor map or a
+      ;; JVM Var, so the config stays pure EDN a browser can `read-string`
+      ;; (N1/R6d); `synth-bundle` compiles from `:description :voice :definition`.
+      :voice-definition (let [definition (get-in description [:voice :definition])]
+                          (if (map? definition)
+                            (graph/definition-id definition)
+                            definition))
       :parameters parameters
       :per-voice-parameters per-voice-parameters
       :shared-parameters shared-parameters

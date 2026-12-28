@@ -28,6 +28,7 @@
                      lane-only-description
                      lane-voice-description
                      shared-voice-description
+                     sine-voice
                      sine-voice-description
                      stateless-voice-description
                      thread-allocation-meter]]))
@@ -467,7 +468,8 @@
                 {:max-block-frames 0}]
                ["missing definition" #"must name a definition"
                 {:voice {:definition nil}}]
-               ["definition that is not a name" #"must be a Var or a qualified symbol"
+               ["definition that is not a name"
+                #"must be a Var, a qualified symbol, or a descriptor"
                 {:voice {:definition 42}}]
                ["bindings that are not a map" #"bindings must be a map"
                 {:voice {:definition #'filter/filter-voice :bindings []}}]
@@ -486,6 +488,20 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo fragment
                               (synth/normalize-description (merge description malformed)))
             label)))))
+
+(deftest a-descriptor-voice-is-accepted-and-the-runtime-names-only-its-id
+  ;; N1/R6d: a static `.cljs` description may carry the voice's descriptor
+  ;; directly, so it needs no `:definitions` map; `:runtime` still carries only
+  ;; the normalized id, so it stays pure EDN a browser can `read-string`.
+  (let [definition @#'sine-voice
+        description (assoc-in sine-voice-description [:voice :definition] definition)
+        normalized (synth/normalize-description description)
+        runtime (:runtime (compiled description))]
+    (is (map? (get-in normalized [:voice :definition]))
+        "a descriptor map is accepted and kept")
+    (is (= 'omkamra.dsp.harness.fixtures/sine-voice (:voice-definition runtime))
+        "the runtime names the id, not the descriptor")
+    (is (not (map? (:voice-definition runtime))))))
 
 (deftest control-plan-follows-the-abi-not-the-declaration-order
   (let [abi-controls (:controls (:abi (:artifact (compiled sine-voice-description))))
@@ -1599,18 +1615,18 @@
       (is (= (:fusion (:runtime guarded)) (:fusion (:runtime bare)))
           "but nothing about the runtime configuration"))))
 
-(deftest a-fused-process-shaped-voice-is-guarded
-  ;; M6b for a process-shaped (`:void`) voice. The guard used to be skipped for
-  ;; it, because a skipped slot zeroes a *region* rather than replacing a value;
-  ;; now the gate applies, so `:guard false` really is the bare one.
-  (let [description fixtures/gated-process-description
+(deftest a-fused-tuple-voice-is-guarded
+  ;; M6b for a tuple-returning (`[left right]`) voice. A skipped slot selects a
+  ;; tuple of zeros rather than zeroing a *region*, so the gate applies, and
+  ;; `:guard false` really is the bare one (N6/R7d).
+  (let [description fixtures/gated-stereo-description
         options {:target :jvm :precision :f32 :containment :off}
         guarded (host/compile-synth description (assoc options :fusion {:slots 2}))
         bare (host/compile-synth description (assoc options
                                                     :fusion {:slots 2 :guard false}))]
     (is (not= (alength ^bytes (:bytes (:artifact guarded)))
               (alength ^bytes (:bytes (:artifact bare))))
-        "guarding a process-shaped voice changes the compiled artifact")))
+        "guarding a tuple voice changes the compiled artifact")))
 
 (deftest a-fused-pool-frees-a-released-slot-from-its-own-activity
   ;; M6 seam 4: a fused slot publishes the voice's `:activity` from its call
@@ -1814,3 +1830,319 @@
     (is (= [0.0 0.5 0.75 0.875 0.9375 0.96875 0.984375 0.9921875] plain)
         "the plain voice's ramp is a single pole, so the check below is not vacuous")
     (is (= plain fused) "a fused voice renders the plain voice's samples")))
+
+;; ---------------------------------------------------------------------------
+;; N7: a description says how its controls are bound
+;; ---------------------------------------------------------------------------
+
+(deftest a-description-derives-how-its-controls-are-bound
+  ;; How a control is bound is a compile-time decision (N7), and a synth
+  ;; description is where a patch makes it: a parameter's `:lane` mode, a
+  ;; `:scope :shared` parameter, and a `:runtime-lanes` name. Only declared
+  ;; names appear -- every other control is a plain block-rate scalar.
+  (is (= {:cutoff {:mode :lane}
+          :tilt {:mode :additive-lane}
+          :pool-gain {:mode :shared}
+          :bend {:mode :additive-lane}}
+         (synth/control-bindings
+          {:id :bindings
+           :voice {:definition 'omkamra.dsp.examples.demo-synth/voice}
+           :parameters {:cutoff {:lane :lane}
+                        :tilt {:lane :additive-lane}
+                        :pool-gain {:scope :shared}
+                        :resonance {}}
+           :runtime-lanes {:bend :additive-lane}}))
+      "an undeclared mode is absent, so a scalar control is a plain argument")
+  (is (= {}
+         (synth/control-bindings
+          {:id :enum
+           :voice {:definition 'omkamra.dsp.examples.demo-synth/voice}
+           :parameters {:step {:scope :shared :enum #{0.0 1.0}}}}))
+      "a shared integer-valued control stays a scalar: a shared region is float-only"))
+
+(deftest the-same-voice-compiles-under-every-binding
+  ;; The point of moving the binding out of the definition: one voice, four ways
+  ;; to drive it, no edit between them. A `:scalar` control is an argument; a
+  ;; `:lane` one is a region read and leaves the argument list; an
+  ;; `:additive-lane` one is both; a `:shared` one leaves the list for the pool.
+  (let [voice (dsp/fn [sample amount]
+                {:process {:controls [{:name amount}]}}
+                (* sample amount))
+        shape (fn [mode]
+                (let [abi (:abi (dsp/compile voice {:target :interpreter
+                                                    :entry :process
+                                                    :control-bindings {'amount mode}}))]
+                  {:controls (count (:controls abi))
+                   :lanes (count (:lanes abi))
+                   :shared (count (:shared abi))}))]
+    (is (= {:controls 1 :lanes 0 :shared 0} (shape :scalar)))
+    (is (= {:controls 0 :lanes 1 :shared 0} (shape :lane)))
+    (is (= {:controls 1 :lanes 1 :shared 0} (shape :additive-lane)))
+    (is (= {:controls 0 :lanes 0 :shared 1} (shape :shared)))))
+
+(dsp/defn description-bound-voice
+  "A plain voice with no bindings of its own, so a *description* is the only
+  place how its controls are bound can come from."
+  [cutoff tilt pool-gain]
+  {:process {:input false
+             :controls [{:name cutoff} {:name tilt} {:name pool-gain}]}}
+  (+ cutoff tilt pool-gain))
+
+(def description-bound-description
+  {:id :description-bound
+   :capacity 1
+   :max-block-frames 8
+   :voice {:definition #'description-bound-voice}
+   :parameters {:cutoff {:lane :lane}
+                :tilt {:lane :additive-lane}
+                :pool-gain {:scope :shared}}
+   :runtime-lanes {:bend :lane}})
+
+(deftest a-descriptions-bindings-reach-the-bundled-abi
+  ;; N7: how a control is bound is a *description* decision, and the bundle is
+  ;; what carries it to a host. A description is normalized, so its `:parameters`
+  ;; and `:runtime-lanes` are keyed by keyword while a captured voice's controls
+  ;; are symbols; folding those spellings is what keeps the derived bindings from
+  ;; being silently filtered away.
+  (let [shape (fn [options]
+                (let [abi (:abi (:artifact
+                                 (bundle/synth-bundle
+                                  description-bound-description
+                                  (merge {:target :interpreter} options))))]
+                  {:controls (mapv :name (:controls abi))
+                   :lanes (mapv :name (:lanes abi))
+                   :shared (mapv :name (:shared abi))}))]
+    (is (= {:controls '[tilt] :lanes '[cutoff tilt] :shared '[pool-gain]}
+           (shape {}))
+        "a lane-only control leaves the scalar list, an additive one stays, a
+         shared one moves to the pool-wide region, and `:bend` -- not a control
+         of this voice -- is not invented")
+    (testing "and the derived bindings survive fusion"
+      (is (= {:controls '[tilt_0 tilt_1] :lanes '[cutoff tilt]
+              :shared '[pool-gain]}
+             (shape {:fusion {:slots 2}}))
+          "each slot gets its own additive-lane copy and shares one base lane"))))
+
+(deftest a-region-binding-requires-a-float-control
+  ;; N7: a lane and a shared region are float-only. A shorthand control map
+  ;; always says `:float`, even when its parameter is `:int`, so the check has to
+  ;; read the parameter's declared type -- and `:shared` is a region like a lane
+  ;; (F3).
+  (let [compile (fn [params controls binding]
+                  (dsp/compile {:dsp/kind :function
+                                :name 'int-mode
+                                :params params
+                                :process {:controls controls}
+                                :body ['sample]}
+                               {:target :interpreter :entry :process
+                                :control-bindings {'mode binding}}))
+        refused? (fn [params controls binding]
+                   (try (compile params controls binding) false
+                        (catch clojure.lang.ExceptionInfo e
+                          (= :invalid-definition (:dsp/error (ex-data e))))))
+        typed '[sample {:name mode :type :int}]]
+    ;; The *parameter* says :int, the control is shorthand (so it says :float).
+    (doseq [controls [[{:name 'mode :type :int}] [{:name 'mode}]]]
+      (doseq [binding [:lane :additive-lane :shared]]
+        (is (refused? typed controls binding)
+            (str "an :int parameter cannot be " binding " in " controls))))
+    ;; The mirror: the *control port* says :int and the parameter is shorthand.
+    (doseq [binding [:lane :additive-lane :shared]]
+      (is (refused? '[sample mode] [{:name 'mode :type :int}] binding)
+          (str "an :int control port cannot be " binding)))
+    (is (false? (refused? typed [{:name 'mode :type :int}] :scalar))
+        "a scalar block-rate control may be an int: it is an argument, not a
+         region")))
+
+;; ---------------------------------------------------------------------------
+;; N2: one multi-channel post-mix bus
+;; ---------------------------------------------------------------------------
+
+(defn- planar-block
+  "A planar `channels` x `frames` block of f32 samples — the shape a stereo
+  instrument's `render!` is handed."
+  [channels frames]
+  (into-array (Class/forName "[F")
+              (repeatedly channels (fn [] (float-array frames)))))
+
+(defn- render-planar
+  "Render four frames through `live` and return the per-channel sample vectors."
+  [live channels]
+  (let [block (planar-block channels 4)]
+    (instrument-program/render! live block 4)
+    (mapv (fn [channel]
+            (mapv double (vec (aget ^objects block (int channel)))))
+          (range channels))))
+
+(deftest a-cross-channel-post-mix-stage-mixes-the-channels
+  ;; N2: one bus instance over the pooled frame is what makes a cross-channel
+  ;; stage possible at all. The fixture voice renders [1.0, 2.0], so a stage
+  ;; that crosses part of each channel into the other is legible in the samples.
+  (doseq [target [:interpreter :jvm]]
+    (testing (name target)
+      (let [program (instrument-program/compile-instrument
+                     fixtures/cross-bus-instrument
+                     {:target target :containment :off})
+            live (instrument-program/instrument-pool program {:containment :off})]
+        (is (= 2 (:bus-channels program))
+            "the chain returns a stereo frame")
+        (is (= 2 (get-in program [:bus :abi :input-channels]))
+            "and it takes the stereo frame whole, not one channel at a time")
+        (instrument-program/note-on! live 60 1.0)
+        (is (= [[1.0 1.0 1.0 1.0] [2.0 2.0 2.0 2.0]] (render-planar live 2))
+            "cross 0 passes each channel through")
+        (instrument-program/set-bus-control! live 'cross 1.0)
+        (is (= [[2.0 2.0 2.0 2.0] [1.0 1.0 1.0 1.0]] (render-planar live 2))
+            "cross 1 swaps them: each output depends on the other channel")
+        (instrument-program/set-bus-control! live 'cross 0.5)
+        (is (= [[1.5 1.5 1.5 1.5] [1.5 1.5 1.5 1.5]] (render-planar live 2))
+            "and in between both outputs are a mix of both channels")))))
+
+(deftest a-mono-post-mix-stage-widens-the-instrument-to-stereo
+  ;; N2: the chain's *output* width is whatever the last stage returns, so a mono
+  ;; pool through a mono-to-stereo stage ends at two channels. A dual-mono bus
+  ;; has no place for this: it is handed one channel and must return one.
+  (doseq [target [:interpreter :jvm]]
+    (testing (name target)
+      (let [program (instrument-program/compile-instrument
+                     fixtures/widen-bus-instrument
+                     {:target target :containment :off})
+            live (instrument-program/instrument-pool program {:containment :off})]
+        (is (= 2 (:bus-channels program)) "the chain returns two channels")
+        (is (= 1 (get-in program [:bus :abi :input-channels]))
+            "fed by a one-channel input")
+        (is (= 2 (get-in program [:bus :abi :output-channels]))
+            "and returning two, which the mono pool never had")
+        (instrument-program/note-on! live 60 1.0)
+        (is (= [[1.0 1.0 1.0 1.0] [0.0 0.0 0.0 0.0]] (render-planar live 2))
+            "spread 0.5 puts the sample in one channel and its negative in the other")
+        (instrument-program/set-bus-control! live 'spread 0.0)
+        (is (= [[1.0 1.0 1.0 1.0] [1.0 1.0 1.0 1.0]] (render-planar live 2))
+            "spread 0 is mono in both channels")
+        (instrument-program/set-bus-control! live 'spread 1.0)
+        (is (= [[1.0 1.0 1.0 1.0] [-1.0 -1.0 -1.0 -1.0]] (render-planar live 2))
+            "and spread 1 is anti-phase")))))
+
+(deftest a-mono-post-mix-stage-is-lifted-with-state-per-channel
+  ;; N2: a mono effect on a multi-channel bus is *lifted*, one call site per
+  ;; channel, each with its own state partition. The stage returns its running
+  ;; total, so channels that shared one partition would show one sequence.
+  (doseq [target [:interpreter :jvm]]
+    (testing (name target)
+      (let [program (instrument-program/compile-instrument
+                     fixtures/lift-bus-instrument
+                     {:target target :containment :off})
+            live (instrument-program/instrument-pool program {:containment :off})]
+        (instrument-program/note-on! live 60 1.0)
+        (is (= [[0.0 1.0 2.0 3.0] [0.0 2.0 4.0 6.0]] (render-planar live 2))
+            "the two channels accumulate independently — inputs 1.0 and 2.0")))))
+
+(deftest a-chain-stage-meets-the-previous-stages-output-width
+  ;; N2: a mono-to-stereo stage updates the *folded* definition's return type
+  ;; while the root keeps its one `:float` parameter, so the next stage has to
+  ;; meet the chain's output width, not its input port.
+  (doseq [target [:interpreter :jvm]]
+    (testing (name target)
+      (testing "a stereo-to-stereo stage after a widening one"
+        (let [program (instrument-program/compile-instrument
+                       fixtures/widen-cross-instrument
+                       {:target target :containment :off})
+              live (instrument-program/instrument-pool program
+                                                       {:containment :off})]
+          (is (= 1 (get-in program [:bus :abi :input-channels])))
+          (is (= 2 (get-in program [:bus :abi :output-channels])))
+          (instrument-program/note-on! live 60 1.0)
+          (is (= [[1.0 1.0 1.0 1.0] [0.0 0.0 0.0 0.0]] (render-planar live 2))
+              "spread 0.5 and cross 0 hand the widened frame on unchanged")))
+      (testing "a mono stage after a widening one is lifted per channel"
+        (let [program (instrument-program/compile-instrument
+                       fixtures/widen-lift-instrument
+                       {:target target :containment :off})
+              live (instrument-program/instrument-pool program
+                                                       {:containment :off})]
+          (instrument-program/note-on! live 60 1.0)
+          (is (= [[0.0 1.0 2.0 3.0] [0.0 0.0 0.0 0.0]] (render-planar live 2))
+              "the mono stage accumulates once per channel, not once per chain"))))))
+
+(deftest a-runaway-post-mix-stage-is-contained-once-for-the-whole-bus
+  ;; N2: the containment policy is applied once for the bus, not once per
+  ;; channel, and `:reset` re-seeds the one instance. The `:off` twin keeps the
+  ;; counter from passing vacuously.
+  (doseq [target [:interpreter :jvm]]
+    (testing (name target)
+      (let [program (instrument-program/compile-instrument
+                     fixtures/bus-runaway-instrument
+                     {:target target})
+            block (float-array 8)
+            live (instrument-program/instrument-pool program
+                                                     {:containment :reset})]
+        (is (= 0 (:containment (instrument-program/bus-stats live)))
+            "nothing has been contained yet")
+        (instrument-program/note-on! live 60 1.0)
+        (instrument-program/render! live block 8)
+        (is (= 1 (:containment (instrument-program/bus-stats live)))
+            "the block that went non-finite is counted once, for the whole bus")
+        (is (every? zero? (vec block))
+            "and the whole bus is zeroed, not only the channel that ran away")
+        (testing "with the policy off, nothing is contained"
+          (let [quiet (instrument-program/instrument-pool program
+                                                          {:containment :off})
+                quiet-block (float-array 8)]
+            (instrument-program/note-on! quiet 60 1.0)
+            (instrument-program/render! quiet quiet-block 8)
+            (is (= 0 (:containment (instrument-program/bus-stats quiet))))))))))
+
+(deftest a-stereo-bus-is-contained-once-when-one-channel-runs-away
+  ;; N2: containment is one decision for the whole bus, so a non-finite sample on
+  ;; *one* channel zeroes both and bumps one counter. A per-channel bus would
+  ;; leave the healthy channel holding whatever the runaway one handed it.
+  (doseq [target [:interpreter :jvm]]
+    (testing (name target)
+      (let [program (instrument-program/compile-instrument
+                     fixtures/stereo-runaway-instrument
+                     {:target target})
+            block (planar-block 2 8)
+            live (instrument-program/instrument-pool program
+                                                     {:containment :reset})]
+        (is (= 0 (:containment (instrument-program/bus-stats live)))
+            "nothing has been contained yet")
+        (instrument-program/note-on! live 60 1.0)
+        (instrument-program/render! live block 8)
+        (is (= 1 (:containment (instrument-program/bus-stats live)))
+            "one channel going non-finite is one decision for the whole bus")
+        (is (every? zero? (concat (vec (aget ^objects block 0))
+                                  (vec (aget ^objects block 1))))
+            "both channels are zeroed, not only the one that ran away")
+        (testing "and only the runaway channel is what the reset reacted to"
+          (let [quiet (instrument-program/instrument-pool program
+                                                          {:containment :off})
+                quiet-block (planar-block 2 8)]
+            (instrument-program/note-on! quiet 60 1.0)
+            (instrument-program/render! quiet quiet-block 8)
+            (is (= 0 (:containment (instrument-program/bus-stats quiet))))
+            (is (every? #(= 2.0 %) (vec (aget ^objects quiet-block 1)))
+                "the healthy channel rendered, so the zeroing above is not
+                 vacuous")
+            (is (some #(not (Double/isFinite %))
+                      (vec (aget ^objects quiet-block 0)))
+                "and the left channel really did run away")))))))
+
+(deftest a-post-mix-stage-of-the-wrong-width-is-refused
+  ;; N2: a stage's input width must match the chain's, and the refusal names
+  ;; both, so a mismatch is legible rather than a surprise at the first render.
+  (let [dsp-error (fn [f] (try (f) nil (catch Exception e (:dsp/error (ex-data e)))))
+        wrong (-> (inst/instrument fixtures/bus-lane-description)
+                  (inst/with-bus-effect fixtures/channel-cross [:cross]))
+        widening (-> (inst/instrument fixtures/stereo-unity-description)
+                     (inst/with-bus-effect fixtures/stereo-widen [:spread]))]
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"input width does not match"
+         (instrument-program/lower-bus wrong 1))
+        "a stereo-input stage cannot be placed on a mono chain")
+    (is (= :invalid-definition
+           (dsp-error (fn [] (instrument-program/lower-bus wrong 1))))
+        "and the refusal is a DSP validation failure, not a raw exception")
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"can only lift a mono effect"
+         (instrument-program/lower-bus widening 2))
+        "a widening stage cannot be lifted onto a multi-channel chain")))

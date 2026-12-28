@@ -52,7 +52,7 @@
 (deftest the-payload-is-the-catalog-the-browser-can-compile
   (let [{:keys [cases uncompilable]} (conformance/equivalence-payload)
         library (filter (comp :library? val) cases)]
-    (is (= 63 (count cases)))
+    (is (= 69 (count cases)))
     (is (empty? uncompilable))
     (is (every? (fn [[id entry]]
                   (and (string? id)
@@ -64,5 +64,5 @@
     (testing "the cases whose unit reaches a library definition are marked"
       ;; They are exactly the ones the browser cannot link until P13d gives it
       ;; a registry, so the mark is what keeps the check honest about the gap.
-      (is (= 8 (count library)))
+      (is (= 9 (count library)))
       (is (every? (fn [[_ entry]] (contains? entry :library?)) cases)))))

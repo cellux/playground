@@ -21,14 +21,22 @@
            [#'dsp/destroy! #'instance/destroy!]
            [#'dsp/invoke #'instance/invoke]
            [#'dsp/process! #'instance/process!]
-           [#'dsp/process-checked! #'instance-jvm/process-checked!]
-           [#'dsp/process-unchecked! #'instance-jvm/process-unchecked!]
            [#'dsp/initialize! #'instance/initialize!]
            [#'dsp/reset! #'instance/reset!]]]
     (is (identical? @facade @implementation)
         (str (:name (meta facade)) " must be the instance namespace's function"))
     (is (= (:doc (meta implementation)) (:doc (meta facade))))
     (is (= (:arglists (meta implementation)) (:arglists (meta facade))))))
+
+(deftest jvm-raw-abis-are-not-facade-vocabulary
+  ;; N5: `process-checked!` and `process-unchecked!` are the JVM target's raw
+  ;; ABIs. They are deliberately *not* re-exported on the portable facade —
+  ;; `dsp.clj` and `dsp.cljs` name the same lifecycle — but stay on
+  ;; `omkamra.dsp.instance.jvm`, where the JVM host and backend reach them.
+  (is (fn? instance-jvm/process-checked!))
+  (is (fn? instance-jvm/process-unchecked!))
+  (is (nil? (ns-resolve 'omkamra.dsp 'process-checked!)))
+  (is (nil? (ns-resolve 'omkamra.dsp 'process-unchecked!))))
 
 (deftest process-abi-runs-single-channel-blocks
   (doseq [target [:interpreter :jvm]]

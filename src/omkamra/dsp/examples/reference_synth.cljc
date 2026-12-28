@@ -158,17 +158,16 @@
   the pool's counterpart), so a voice can be placed either by the host or by its
   own DSP."
   [gate note bend detune pan
-   velocity mod-wheel brightness
    osc-mix pulse-width pwm-depth sync-mix sync-ratio
    noise-level
    cutoff resonance filter-amount
    attack decay sustain release
    filter-attack filter-decay filter-sustain filter-release
    lfo-rate lfo-shape vibrato-depth drive]
-  {:return-type :void
-   ;; The width is declared so `poly` can sum the fused slots' regions channel by
-   ;; channel (F2); the body would otherwise infer the same stereo width.
-   :process {:input false :channels 2
+  ;; A stereo voice returns its two lanes as a tuple (N6/R7d): there is no
+  ;; buffer to write, and `poly`/`guard` sum and skip it component-wise.
+  {:return-type [:tuple 2 :float]
+   :process {:input false
              ;; The continuous controls the matrix modulates are smoothed per
              ;; frame (D27): the host sets them once per block, and a bare step
              ;; would click (zipper noise). Each starts at its declared default,
@@ -177,10 +176,11 @@
              ;; already smooth across the field.
              :controls [{:name gate} {:name note} {:name bend} {:name detune}
                         {:name pan}
-                        ;; Modulation sources the matrix reads (D45/M3): the voice
-                        ;; does not use them in DSP, but a kernel-local source
-                        ;; must be a control.
-                        {:name velocity} {:name mod-wheel} {:name brightness}
+                        ;; The matrix's sources are *not* declared here (N11): a
+                        ;; kernel-local source would have to be a control, but the
+                        ;; host step reads `:velocity` from the pool and
+                        ;; `:mod-wheel`/`:brightness` from its shared parameters, so
+                        ;; the voice declares only what its DSP body uses.
                         {:name osc-mix} {:name pulse-width :smooth 0.02 :default 0.5}
                         {:name pwm-depth}
                         {:name sync-mix} {:name sync-ratio}
@@ -203,8 +203,7 @@
                filter-attack filter-decay filter-sustain filter-release
                lfo-rate lfo-shape vibrato-depth drive)
               pan)]
-    (buffer-store :output 0 0 (:left pair))
-    (buffer-store :output 1 0 (:right pair))))
+    [(:left pair) (:right pair)]))
 
 ;; ---------------------------------------------------------------------------
 ;; The description
@@ -270,17 +269,17 @@
   the modulation matrix, and a post-mix chain of three global effects.
 
   The chain is Clojure-level. The effects are library definitions; the lowering
-  (`omkamra.dsp.instrument.program`) decides that they become one mono bus kernel
-  per output channel, run once over the summed voices. Their controls are named
-  by the arguments, so they are global — not per voice — and the host sets them.
-  The delay is last, so its feedback tail continues after the voices stop."
+  (`omkamra.dsp.instrument.program`) decides that they become one stereo bus
+  kernel (N2), run once over the summed voices. Their controls are named by the
+  arguments, so they are global — not per voice — and the host sets them. The
+  delay is last, so its feedback tail continues after the voices stop."
   (-> (inst/instrument description)
       (inst/routes reference/modulation-matrix)
-      (inst/with-effect omkamra.dsp.library.delay/chorus
+      (inst/with-bus-effect omkamra.dsp.library.delay/chorus
         [:chorus-rate :chorus-depth :chorus-mix])
-      (inst/with-effect omkamra.dsp.library.effect/distortion
+      (inst/with-bus-effect omkamra.dsp.library.effect/distortion
         [:post-drive])
-      (inst/with-effect omkamra.dsp.library.delay/feedback-delay
+      (inst/with-bus-effect omkamra.dsp.library.delay/feedback-delay
         [:delay-time :delay-feedback :delay-mix])))
 
 (def definitions
@@ -314,11 +313,10 @@
               live (inst-program/instrument-pool
                     program (select-keys compile-options [:containment]))
               live-pool (inst-program/pool-of live)
-              plan (vec (:control-plan (get-in program [:bundle :runtime])))
               matrix (or (:routes value) reference/modulation-matrix)]
           ;; The post-mix controls default from the description's `:shared`
           ;; parameters, which `instrument-pool` wires the bus to.
-          (merge live (reference/new-host live-pool plan matrix)))))
+          (merge live (reference/new-host live-pool matrix)))))
 
      (defn reference-synth
        "Build the reference instrument (see `reference-instrument`)."
@@ -352,9 +350,8 @@
                (clojure.core/fn [program]
                  (let [live (browser/instrument-pool! program)
                        live-pool (inst-program/pool-of live)
-                       plan (vec (:control-plan (get-in program [:bundle :runtime])))
                        matrix (or (:routes value) reference/modulation-matrix)]
-                   (merge live (reference/new-host live-pool plan matrix)))))))))
+                   (merge live (reference/new-host live-pool matrix)))))))))
 
      (defn reference-synth!
        "Build the reference instrument (see `reference-instrument`) in the

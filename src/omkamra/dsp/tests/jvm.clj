@@ -11,6 +11,7 @@
                      raw-process-noop sine-voice stereo-cross
                      thread-allocation-meter]]
             [omkamra.dsp.hosts.jvm :as hosts]
+            [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.synth.bundle :as bundle]
             [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.kernels.jvm :as jvm-kernels]
@@ -98,19 +99,19 @@
         (is (if f64?
               (instance? omkamra.dsp.targets.jvm.DspProcessD64 (:unchecked artifact))
               (instance? omkamra.dsp.targets.jvm.DspProcess (:unchecked artifact))))
-        (is (nil? (dsp/process-checked! artifact input output 2 48000.0
-                                        float-controls int-controls)))
+        (is (nil? (instance-jvm/process-checked! artifact input output 2 48000.0
+                                                 float-controls int-controls)))
         (is (= [2.0 -4.0] (vec output)))
         (java.util.Arrays/fill output (if f64? 0.0 (float 0.0)))
-        (is (nil? (dsp/process-unchecked! artifact input output 2 48000.0
-                                          float-controls int-controls)))
+        (is (nil? (instance-jvm/process-unchecked! artifact input output 2 48000.0
+                                                   float-controls int-controls)))
         (is (= [2.0 -4.0] (vec output)))
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
              #"float controls have the wrong size"
-             (dsp/process-checked! artifact input output 2 48000.0
-                                   (if f64? (double-array 0) (float-array 0))
-                                   int-controls)))))))
+             (instance-jvm/process-checked! artifact input output 2 48000.0
+                                            (if f64? (double-array 0) (float-array 0))
+                                            int-controls)))))))
 
 (deftest jvm-unchecked-process-adapter-supports-multichannel-arrays
   (doseq [precision [:f32 :f64]]
@@ -133,11 +134,11 @@
         (is (if f64?
               (instance? omkamra.dsp.targets.jvm.DspMultiProcessD64 (:unchecked artifact))
               (instance? omkamra.dsp.targets.jvm.DspMultiProcess (:unchecked artifact))))
-        (dsp/process-checked! artifact input output 2 48000.0
-                              float-controls int-controls)
+        (instance-jvm/process-checked! artifact input output 2 48000.0
+                                       float-controls int-controls)
         (is (= [[4.0 6.0] [-2.0 -2.0]] (mapv vec output)))
-        (dsp/process-unchecked! artifact input output 2 48000.0
-                                float-controls int-controls)
+        (instance-jvm/process-unchecked! artifact input output 2 48000.0
+                                         float-controls int-controls)
         (is (= [[4.0 6.0] [-2.0 -2.0]] (mapv vec output)))))))
 
 (deftest jvm-unchecked-process-adapter-does-not-allocate-after-warmup
@@ -152,8 +153,8 @@
       (dotimes [_ calls]
         (raw-process-noop artifact input output 64 48000.0
                           float-controls int-controls)
-        (dsp/process-unchecked! artifact input output 64 48000.0
-                                float-controls int-controls))
+        (instance-jvm/process-unchecked! artifact input output 64 48000.0
+                                         float-controls int-controls))
       (let [baseline (allocated-bytes
                       meter
                       #(dotimes [_ calls]
@@ -162,8 +163,8 @@
             processed (allocated-bytes
                        meter
                        #(dotimes [_ calls]
-                          (dsp/process-unchecked! artifact input output 64 48000.0
-                                                  float-controls int-controls)))
+                          (instance-jvm/process-unchecked! artifact input output 64 48000.0
+                                                           float-controls int-controls)))
             ;; Comparing the two totals for exact equality passes with no
             ;; headroom at all: the measured no-op loop already reports a few
             ;; bytes of its own, so a single stray byte anywhere in the measured

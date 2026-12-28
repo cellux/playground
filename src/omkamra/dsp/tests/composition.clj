@@ -1,6 +1,7 @@
 (ns omkamra.dsp.tests.composition
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
+            [omkamra.dsp.ir :as ir]
             [omkamra.dsp.library.delay :as delay]
             [omkamra.dsp.library.envelope]
             [omkamra.dsp.library.filter :as filter]
@@ -133,7 +134,9 @@
     (is (apply <= (subvec jvm 4)))))
 
 (deftest multi-output-module-composition
-  ;; A module returning a named record: one local per output, projected by field.
+  ;; A module returning a named record is *called*, not copied: it writes its
+  ;; lanes into the out-slots of its call partition, which the caller reads back
+  ;; (R7c).
   (let [render (fn [target]
                  (let [artifact (dsp/compile #'filter/svf-voice
                                              {:target target :entry :process})
@@ -148,9 +151,11 @@
         jvm (render :jvm)
         artifact (dsp/compile #'filter/svf-voice
                               {:target :interpreter :entry :process})]
-    ;; The callee owns the filter record; the three outputs are erased to locals.
-    (is (= 2 (count (:state (:ir artifact)))))
+    ;; The callee owns the filter record (two slots) plus one out-slot per
+    ;; returned field, all in the call site's partition, and it stays a call.
+    (is (= 5 (count (:state (:ir artifact)))))
     (is (= 1 (count (:records (:ir artifact)))))
+    (is (empty? (ir/uncallable-definition-ids (:ir artifact))))
     (is (= interpreter jvm))
     (is (every? #(Float/isFinite %) jvm))
     (is (some #(not= 0.0 %) jvm))))
@@ -407,3 +412,227 @@
   (is (thrown-with-msg?
        clojure.lang.ExceptionInfo #"bind exactly the callee's output buffers"
        (dsp/compile #'map-two-outputs {:target :interpreter :entry :process}))))
+
+;; ---------------------------------------------------------------------------
+;; N6/R7a: tuple values
+;; ---------------------------------------------------------------------------
+
+(omkamra.dsp/defn tuple-pair
+  "A module that returns a fixed-width tuple: two lanes, no `buffer-store`
+  (N6)."
+  [l r]
+  {:return-type [:tuple 2 :float]}
+  [l r])
+
+(omkamra.dsp/defn tuple-voice
+  "A voice that composes a tuple-returning module, destructures one result with
+  a `let` pattern, and reads a second back with `nth`."
+  [sample r]
+  {:process {:controls [{:name r}]}}
+  (let [[a b] (tuple-pair sample r)
+        t (tuple-pair b a)]
+    (+ a (* 0.5 (nth t 1)))))
+
+(deftest tuple-returning-module-composition
+  ;; A tuple is the multi-output product a named record already is, with
+  ;; positional lanes instead of fields (N6). The callee is inlined for a source
+  ;; target and evaluated directly by the interpreter, and both must agree.
+  (let [render (fn [target]
+                 (let [artifact (dsp/compile #'tuple-voice
+                                             {:target target :entry :process})
+                       frames 8
+                       input (float-array (repeat frames 1.0))
+                       output (make-array Float/TYPE frames)]
+                   (dsp/process! artifact {:input input :output output :frames frames
+                                           :sample-rate 44100.0
+                                           :controls [2.0]})
+                   (vec output)))
+        interpreter (render :interpreter)
+        jvm (render :jvm)
+        artifact (dsp/compile #'tuple-voice {:target :interpreter :entry :process})]
+    ;; The stereo module is *called*, not copied: its two lanes go to out-slots
+    ;; (R7c), so it is not in the uncallable set.
+    (is (empty? (ir/uncallable-definition-ids (:ir artifact))))
+    (is (= interpreter jvm))
+    ;; `a = sample`, `b = r`; `t = (tuple-pair b a)`, so `(nth t 1) = a = sample`,
+    ;; and the result is `1.5 * sample`.
+    (is (= (vec (repeat 8 1.5)) interpreter))
+    (is (some #(not= 0.0 %) jvm))))
+
+(deftest tuple-lowering-refuses-malformed-shapes
+  (let [compile (fn [body return-type]
+                  (dsp/compile {:dsp/kind :function
+                                :name 'tuple-probe
+                                :params [{:name 'sample :type :float}]
+                                :return-type return-type
+                                :body [body]}
+                               {:target :interpreter :entry :function}))]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must contain at least one element"
+                          (compile '[] [:tuple 2 :float])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"out of range"
+                          (compile '(let [t [sample sample]] (nth t 4)) :float)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"constant non-negative integer"
+                          (compile '(let [t [sample sample]] (nth t sample)) :float)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive element count"
+                          (compile '[sample] [:tuple 0 :float])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"elements must be :float"
+                          (compile '[sample sample] [:tuple 2 :int])))))
+
+(omkamra.dsp/defn tuple-guard
+  "A tuple-producing `if` whose branches are a tuple-returning call and a literal
+  tuple (R7b)."
+  [sample open]
+  {:process {:controls [{:name open}]}}
+  (let [[a b] (if (> open 0.0) (tuple-pair sample sample) [0.0 0.0])]
+    (+ a b)))
+
+(deftest if-producing-a-tuple-joins-its-branches
+  (let [render (fn [target open]
+                 (let [artifact (dsp/compile #'tuple-guard
+                                             {:target target :entry :process})
+                       frames 4
+                       input (float-array (repeat frames 1.0))
+                       output (make-array Float/TYPE frames)]
+                   (dsp/process! artifact {:input input :output output :frames frames
+                                           :sample-rate 44100.0 :controls [open]})
+                   (vec output)))]
+    (doseq [target [:interpreter :jvm]]
+      (is (= [2.0 2.0 2.0 2.0] (render target 1.0)) (str (name target) ": open"))
+      (is (= [0.0 0.0 0.0 0.0] (render target -1.0)) (str (name target) ": closed")))))
+
+;; ---------------------------------------------------------------------------
+;; N6/R7d: the process wrapper owns multi-channel (tuple) output
+;; ---------------------------------------------------------------------------
+
+(omkamra.dsp/defn stereo-generator
+  "A process whose body returns a tuple: the wrapper writes one output channel
+  per lane, and the channel count follows the return width (N6/R7d)."
+  [c]
+  {:process {:input false :controls [{:name c}]}
+   :return-type [:tuple 2 :float]}
+  [c (* -0.5 c)])
+
+(deftest a-tuple-returning-process-writes-one-channel-per-lane
+  (let [render (fn [target]
+                 (let [artifact (dsp/compile #'stereo-generator
+                                             {:target target :entry :process})
+                       frames 4
+                       output (make-array Float/TYPE 2 frames)]
+                   (dsp/process! artifact {:output output :frames frames
+                                           :sample-rate 44100.0 :controls [2.0]})
+                   [(vec (aget output 0)) (vec (aget output 1))]))]
+    (doseq [target [:interpreter :jvm]]
+      (is (= [[2.0 2.0 2.0 2.0] [-1.0 -1.0 -1.0 -1.0]] (render target))
+          (str (name target) ": one channel per lane")))))
+
+;; ---------------------------------------------------------------------------
+;; N6/R7e: asymmetric input/output channel widths
+;; ---------------------------------------------------------------------------
+
+(omkamra.dsp/defn asymmetric-up
+  "One input channel, two output channels: `[right left]`, so a dropped or
+  reused channel changes a value."
+  [sample pan]
+  {:process {:input :sample :input-channels 1 :output-channels 2
+             :controls [{:name pan}]}
+   :return-type [:tuple 2 :float]}
+  [(* sample pan) (* sample (- 1.0 pan))])
+
+(omkamra.dsp/defn asymmetric-cross
+  "Two input channels, two output channels: each lane depends on both inputs."
+  {:params [{:name in :type [:tuple 2 :float]} {:name amount :type :float}]
+   :process {:input :in :controls [{:name amount}]}
+   :return-type [:tuple 2 :float]}
+  [(+ (nth in 0) (* amount (nth in 1)))
+   (- (nth in 1) (* amount (nth in 0)))])
+
+(omkamra.dsp/defn asymmetric-down
+  "Two input channels, one output channel."
+  {:params [{:name in :type [:tuple 2 :float]}]
+   :process {:input :in}
+   :return-type :float}
+  (* 0.5 (+ (nth in 0) (nth in 1))))
+
+(defn- render-asymmetric [definition target input-channels controls]
+  (let [artifact (dsp/compile definition {:target target :entry :process})
+        frames 2
+        input (if (= 1 (long input-channels))
+                (float-array (repeat frames 1.0))
+                (let [array (make-array Float/TYPE input-channels frames)]
+                  (dotimes [channel input-channels]
+                    (dotimes [frame frames]
+                      (aset ^floats (aget array channel) frame
+                            (float (+ channel (* 2 frame))))))
+                  array))
+        output-channels (long (or (get-in artifact [:abi :output-channels]) 1))
+        output (if (= 1 output-channels)
+                 (float-array frames)
+                 (make-array Float/TYPE output-channels frames))]
+    (dsp/process! artifact {:input input :output output :frames frames
+                            :sample-rate 48000.0 :controls controls})
+    [(mapv (fn [channel]
+             (vec (if (= 1 output-channels)
+                    output
+                    (aget ^objects output channel))))
+           (range output-channels))
+     (select-keys (:abi artifact) [:input-channels :output-channels])]))
+
+(deftest asymmetric-channel-widths-compile-and-run
+  ;; N6/R7e: the input and output widths are independent. Every shape -- one to
+  ;; two, two to two, two to one -- runs identically on the interpreter and the
+  ;; JVM and compiles for JavaScript and Wasm.
+  (doseq [target [:interpreter :jvm]]
+    (testing (str (name target) ": mono -> stereo")
+      (let [[[left right] abi] (render-asymmetric #'asymmetric-up target 1 [0.25])]
+        (is (= [0.25 0.25] left) (str (name target) ": left is `sample * pan`"))
+        (is (= [0.75 0.75] right) (str (name target) ": right is `sample * (1 - pan)`"))
+        (is (= {:input-channels 1 :output-channels 2} abi))))
+    (testing (str (name target) ": stereo -> stereo")
+      (let [[[left right] abi] (render-asymmetric #'asymmetric-cross target 2 [0.5])]
+        ;; Input channel c frame f = c + 2f: ch0 = [0 2], ch1 = [1 3].
+        (is (= [0.5 3.5] left) (str (name target) ": out0 = in0 + 0.5 in1"))
+        (is (= [1.0 2.0] right) (str (name target) ": out1 = in1 - 0.5 in0"))
+        (is (= {:input-channels 2 :output-channels 2} abi))))
+    (testing (str (name target) ": stereo -> mono")
+      (let [[[mono] abi] (render-asymmetric #'asymmetric-down target 2 [])]
+        (is (= [0.5 2.5] mono) (str (name target) ": the mean of the two lanes"))
+        (is (= {:input-channels 2 :output-channels 1} abi)))))
+  (doseq [target [:js :wasm]]
+    (doseq [definition [#'asymmetric-up #'asymmetric-cross #'asymmetric-down]]
+      (is (= :process (:entry (dsp/compile definition
+                                           {:target target :entry :process})))
+          (str (name target) ": " (:name @definition) " compiles")))))
+
+(omkamra.dsp/defn input-channel-out-of-range
+  "A one-channel input whose body reads channel 1: the access is out of range."
+  [sample]
+  {:process {:input :sample :input-channels 1}}
+  (buffer-load :input 1 0))
+
+(deftest a-buffer-width-mismatch-refuses
+  ;; N6/R7e: a width is a contract, so an access beyond it and a declared buffer
+  ;; that disagrees with its direction both fail loudly.
+  (is (thrown-with-msg?
+       clojure.lang.ExceptionInfo #"outside the declared channel range"
+       (dsp/compile #'input-channel-out-of-range
+                    {:target :interpreter :entry :process})))
+  (let [voice (dsp/fn
+                [sample]
+                {:process {:input :sample
+                           :input-channels 1
+                           :output-channels 2
+                           :buffers [{:name :input :direction :input :channels 2}]}}
+                sample)]
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"input buffers must match the input channel"
+         (dsp/compile voice {:target :interpreter :entry :process}))))
+  (let [voice (dsp/fn
+                [sample]
+                {:process {:input :sample
+                           :input-channels 1
+                           :output-channels 2
+                           :buffers [{:name :output :direction :output :channels 1}]}}
+                sample)]
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"output buffers must match the output channel"
+         (dsp/compile voice {:target :interpreter :entry :process})))))

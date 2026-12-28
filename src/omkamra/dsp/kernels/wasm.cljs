@@ -40,6 +40,22 @@
                          frame-capacity)))
       block)))
 
+(defn- copy-channels!
+  "Copy one block across the module boundary, channel by channel.
+
+  The host block and the module's views have the same *shape* — a single array
+  when the region is mono, one array per channel otherwise — so this is the only
+  place the planar case is spelled, and it serves both directions (N2)."
+  [target source channels frames]
+  (if (= 1 channels)
+    (dotimes [index frames]
+      (aset target index (aget source index)))
+    (dotimes [channel channels]
+      (let [^js to (aget target channel)
+            ^js from (aget source channel)]
+        (dotimes [index frames]
+          (aset to index (aget from index)))))))
+
 (defn- check-frames!
   "Refuse a block longer than the module's own declared capacity.
 
@@ -336,13 +352,15 @@
 (defn wasm-bus-kernel
   "A post-mix bus over a Wasm module.
 
-  A Wasm kernel writes into its own linear memory, so a bus copies the channel
+  A Wasm kernel writes into its own linear memory, so a bus copies the block
   into the module's input region, calls `process(input-offset, output-offset,
   frames, sample-rate, controls…)`, then copies the output region back. The
-  input and output views are made once per instance.
+  input and output views are made once per instance — one array per channel when
+  the region is multi-channel, a single array when it is mono — and the input and
+  output widths are independent (N2).
 
   The chain is instrument-level, so its regions are: one lane region and one
-  shared region for the whole instrument, handed to every channel's instance.
+  shared region for the whole instrument, read by the chain's one instance.
   The host writes them with `:write-lane!` / `:write-shared!`, and each call
   copies the frames it can read into the instance's own memory, because a Wasm
   instance owns its memory (M5's handoff, one level up).
@@ -353,6 +371,9 @@
   [module abi memory-layout precision]
   (let [f64? (= :f64 precision)
         frame-capacity (long (:frame-capacity memory-layout))
+        channel-stride (long (:channel-stride memory-layout))
+        input-channels (long (get-in memory-layout [:regions :input :channels] 1))
+        output-channels (long (get-in memory-layout [:regions :output :channels] 1))
         input-offset (long (get-in memory-layout [:regions :input :offset] 0))
         output-offset (long (get-in memory-layout [:regions :output :offset] 0))
         control-count (clojure.core/count (:controls abi))
@@ -390,8 +411,10 @@
           :memory memory
           :process (gobj/get exports "process")
           :reset reset
-          :input-view (real-view memory f64? input-offset frame-capacity)
-          :output-view (real-view memory f64? output-offset frame-capacity)
+          :input-view (output-views memory f64? input-channels input-offset
+                                    channel-stride frame-capacity)
+          :output-view (output-views memory f64? output-channels output-offset
+                                     channel-stride frame-capacity)
           :lanes (when (pos? lane-count)
                    (real-view memory f64? lanes-offset (* lane-stride lane-count)))
           :shared (when (pos? shared-count)
@@ -404,8 +427,7 @@
        (copy-region! (:shared bus) shared-region shared-stride shared-count frames)
        (let [in-view (:input-view bus)
              out-view (:output-view bus)]
-         (dotimes [index frames]
-           (aset in-view index (aget input index)))
+         (copy-channels! in-view input input-channels frames)
          (let [arguments (:arguments bus)]
            (aset arguments 0 input-offset)
            (aset arguments 1 output-offset)
@@ -414,8 +436,7 @@
            (dotimes [position control-count]
              (aset arguments (+ 4 position) (aget controls position)))
            (.apply (:process bus) nil arguments))
-         (dotimes [index frames]
-           (aset output index (aget out-view index)))))
+         (copy-channels! output out-view output-channels frames)))
      :reset-bus!
      (clojure.core/fn [bus]
        (when-let [reset (:reset bus)] (.call reset)))

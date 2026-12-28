@@ -177,7 +177,8 @@
                   :name 'automation-lane
                   :params ['sample 'amount]
                   :return-type :float
-                  :process {:controls [{:name 'amount :lane true}]}
+                  :process {:controls [{:name 'amount}]}
+                  :options {:control-bindings {'amount :lane}}
                   :body ['(* sample amount)]}
      :precisions [:f32 :f64]
      :controls []
@@ -189,7 +190,8 @@
                   :name 'automation-lane-in-callee
                   :params ['sample 'amount]
                   :return-type :float
-                  :process {:controls [{:name 'amount :lane true}]}
+                  :process {:controls [{:name 'amount}]}
+                  :options {:control-bindings {'amount :lane}}
                   :body ['(omkamra.dsp.harness.call-fixture/lane-in-callee
                            sample amount)]}
      :precisions [:f32 :f64]
@@ -358,9 +360,9 @@
                :size 3
                :fields [{:name :phase :type :float :init 0.0}
                         {:name :gain :type :float :init 1.0}]}]
-      :body '(let [previous (field voices i :phase)]
+      :body '(let [previous (get-field voices i :phase)]
                (do (set-field! voices i :phase (+ previous sample))
-                   (* (field voices i :gain) previous)))
+                   (* (get-field voices i :gain) previous)))
       :params [{:name 'sample :type :float}]
       :controls [{:name 'i :type :int :default 1}]
       :input-samples sine-input-samples})
@@ -371,10 +373,10 @@
                         {:name :inner
                          :fields [{:name :b :type :float :init 0.0}
                                   {:name :c :type :int :init 0}]}]}]
-      :body '(let [previous (field n :inner :b)]
+      :body '(let [previous (get-field n :inner :b)]
                (do (set-field! n :inner :b (+ previous sample))
                    (set-field! n :a previous)
-                   (+ (field n :a) (field n :inner :b))))
+                   (+ (get-field n :a) (get-field n :inner :b))))
       :params [{:name 'sample :type :float}]
       :input-samples sine-input-samples})
     (process-case
@@ -382,13 +384,92 @@
       :state [{:name 'store
                :fields [{:name :line :type :float :size 4}
                         {:name :cursor :type :int :init 0}]}]
-      :body '(let [previous (field store :line index)]
+      :body '(let [previous (get-field store :line index)]
                (do (set-field! store :line index sample)
-                   (set-field! store :cursor (+ (field store :cursor) 1))
+                   (set-field! store :cursor (+ (get-field store :cursor) 1))
                    previous))
       :params [{:name 'sample :type :float}]
       :controls [{:name 'index :type :int :default 2}]
       :input-samples sine-input-samples})
+    (process-case
+     ;; Tuple values, N6: construction and `let` destructuring, self-contained so
+     ;; the case runs on all four targets.
+     {:id :tuple-destructuring
+      :body '(let [[a b] [sample c]] (+ a (* #dsp/float 0.5 b)))
+      :params [{:name 'sample :type :float}]
+      :controls [{:name 'c :type :float :default 0.25}]
+      :input-samples sine-input-samples})
+    (process-case
+     ;; The same, read back with the constant-index reader `(nth t i)`.
+     {:id :tuple-nth
+      :body '(let [t [sample c]] (+ (nth t 0) (* #dsp/float 0.5 (nth t 1))))
+      :params [{:name 'sample :type :float}]
+      :controls [{:name 'c :type :float :default 0.25}]
+      :input-samples sine-input-samples})
+    (process-case
+     ;; An `if` selecting between matching tuple shapes joins the branches lane
+     ;; by lane (R7b). `c` sweeps both sides over the input samples.
+     {:id :tuple-if
+      :body '(let [[a b] (if (> c #dsp/float 0.0)
+                           [sample sample]
+                           [c (- #dsp/float 0.0 sample)])]
+               (+ a (* #dsp/float 0.5 b)))
+      :params [{:name 'sample :type :float}]
+      :controls [{:name 'c :type :float :default 0.25}]
+      :input-samples sine-input-samples})
+    ;; A tuple-returning *process* entry (N6/R7d): the wrapper writes one output
+    ;; channel per returned lane, so `:channels 2` and the tuple return agree.
+    {:id :tuple-process-output
+     :entry :process
+     :definition {:dsp/kind :function
+                  :name 'dsp_tuple_process_output
+                  :params [{:name 'sample :type :float}
+                           {:name 'c :type :float}]
+                  :process {:input :sample
+                            :channels 2
+                            :controls [{:name 'c :type :float}]}
+                  :return-type [:tuple 2 :float]
+                  :body ['[sample (* #dsp/float 0.25 sample)]]}
+     :precisions [:f32 :f64]
+     :controls [0.5]
+     :input-samples sine-input-samples}
+    ;; Asymmetric input/output widths (N6/R7e): one input channel, two output
+    ;; channels. The two lanes differ, so an output that dropped or reused a
+    ;; channel changes a value.
+    {:id :asymmetric-channels
+     :entry :process
+     :definition {:dsp/kind :function
+                  :name 'dsp_asymmetric_channels
+                  :params [{:name 'sample :type :float}
+                           {:name 'c :type :float}]
+                  :process {:input :sample
+                            :input-channels 1
+                            :output-channels 2
+                            :controls [{:name 'c :type :float}]}
+                  :return-type [:tuple 2 :float]
+                  :body ['[(+ sample c) (- sample c)]]}
+     :precisions [:f32 :f64]
+     :controls [0.25]
+     :input-samples sine-input-samples}
+    ;; A *tuple parameter* (N6/R7d): the caller passes a tuple value, which is
+    ;; flattened into the callee's two lane parameters, and reads the returned
+    ;; tuple back lane by lane. The callee swaps the lanes and scales one by the
+    ;; same control, so a reordered, dropped, or duplicated lane changes the sum.
+    {:id :tuple-parameter
+     :entry :process
+     :definition {:dsp/kind :function
+                  :name 'dsp_tuple_parameter
+                  :params [{:name 'sample :type :float}
+                           {:name 'c :type :float}]
+                  :process {:input :sample
+                            :controls [{:name 'c :type :float}]}
+                  :return-type :float
+                  :body ['(let [out (omkamra.dsp.harness.call-fixture/tuple-swap
+                                     [sample c] c)]
+                            (+ (nth out 0) (nth out 1)))]}
+     :precisions [:f32 :f64]
+     :controls [0.5]
+     :input-samples sine-input-samples}
     (process-case
      {:id :array-place
       :state [{:name 'store
@@ -424,7 +505,7 @@
                          :type :float
                          :size 4
                          :init [0.0 0.25 0.5 0.75]}]}]
-      :body '(field tables bank :samples index)
+      :body '(get-field tables bank :samples index)
       :params [{:name 'sample :type :float}]
       :controls [{:name 'bank :type :int :default 2}
                  {:name 'index :type :int :default 3}]
@@ -441,7 +522,7 @@
       :body '(let [previous (aget lines bank index)]
                (do (aset lines bank index sample)
                    (set-field! lines bank :cursor
-                               (+ (field lines bank :cursor) 1))
+                               (+ (get-field lines bank :cursor) 1))
                    previous))
       :params [{:name 'sample :type :float}]
       :controls [{:name 'bank :type :int :default 1}

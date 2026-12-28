@@ -239,6 +239,11 @@
 (defn- memory-layout
   [ir]
   (let [channels (:channels ir)
+        ;; The input and output widths are independent (N6/R7e), so each
+        ;; direction gets its own byte range; a mono->stereo voice reserves one
+        ;; input channel and two output channels.
+        input-channels (long (or (:input-channels ir) channels))
+        output-channels (long (or (:output-channels ir) channels))
         element-bytes (float-bytes)
         ;; Capacity is declared, not assumed: the IR carries the longest block a
         ;; host may render (P12), and every per-frame region is a whole number of
@@ -247,9 +252,9 @@
         ;; half the frames of f32 ones and ignored the declared option entirely.
         frame-capacity (long (:frame-capacity ir))
         channel-stride (* frame-capacity element-bytes)
-        input-bytes (* channels channel-stride)
+        input-bytes (* input-channels channel-stride)
         output-offset input-bytes
-        output-bytes input-bytes
+        output-bytes (* output-channels channel-stride)
         ;; Host-supplied per-frame automation: one flat region, one block per
         ;; lane, so any number of lanes costs one pointer rather than one
         ;; parameter per lane (D28). A process with no lanes contributes no bytes
@@ -298,11 +303,11 @@
          :state-layout (merge (:entries state-layout) (:entries scratch-layout))
          :regions
          {:input (region :input {:offset 0
-                                 :channels channels
+                                 :channels input-channels
                                  :frame-capacity frame-capacity
                                  :bytes input-bytes})
           :output (region :output {:offset output-offset
-                                   :channels channels
+                                   :channels output-channels
                                    :frame-capacity frame-capacity
                                    :bytes output-bytes})
           :lanes (region :lanes {:offset lanes-offset
@@ -342,16 +347,6 @@
               :frame-offset (wat-form "i32.add"
                                       (wat-form "local.get" (wat-symbol "$frame"))
                                       (wat-form "i32.const" (:offset index)))
-              ;; A lane read in a fused artifact resolves inside the slice its call
-              ;; site was handed, so the base the callee was given is added before
-              ;; the frame (F4) -- and all three are frames, scaled once below.
-              :lane-frame-offset (wat-form "i32.add"
-                                           (wat-form "i32.add"
-                                                     (wat-form "local.get"
-                                                               (wat-symbol "$lbase"))
-                                                     (wat-form "local.get"
-                                                               (wat-symbol "$frame")))
-                                           (wat-form "i32.const" (:offset index)))
               :frame-plus (wat-form "i32.add"
                                     (wat-form "local.get" (wat-symbol "$frame"))
                                     (emit-expression (:offset index)))
@@ -465,7 +460,6 @@
     (:state-load :array-load) (wat-form (str (wasm-type (:type expression)) ".load")
                                         (emit-state-address expression))
     :frame (wat-form "local.get" (wat-symbol "$frame"))
-    :lane-base (wat-form "local.get" (wat-symbol "$lbase"))
     :frames (wat-form "local.get" (wat-symbol "$frames"))
     :sample-rate (wat-form "local.get" (wat-symbol "$sampleRate"))
     :channel (wat-form "local.get" (wat-symbol "$channel"))
@@ -530,13 +524,8 @@
                      (wat-form "local.get" (wat-symbol "$sampleRate"))]
                     ;; Something a callee needs by frame is handed the current
                     ;; frame (F2, F3), and one that reads a lane the lane region
-                    ;; (F3) — the caller's own, the one region a shared lane has.
                     (when (:frame? definition)
                       [(wat-form "local.get" (wat-symbol "$frame"))])
-                    (when (:lane? definition)
-                      [(wat-form "local.get" (wat-symbol "$lanes"))])
-                    (when (:lane-base? definition)
-                      [(emit-expression (:lane-base expression))])
                     (map emit-expression (:args expression)))))
     :bitwise (if (= :bit-not (:operator expression))
                (wat-form "i32.xor" (emit-expression (first (:args expression)))
@@ -1570,24 +1559,19 @@
   (binding [*callee* (wat-form "local.get" (base-local))
             *state-layout* (definition-layout definition)
             *temps* (atom [])]
-    (let [void? (= :void (:return-type definition))
+    ;; A record/tuple return is written into the callee's out-slots, so the
+    ;; function itself returns nothing (R7c).
+    (let [void? (or (= :void (:return-type definition))
+                    (seq (:out-slots definition)))
           params (concat
                   [(wat-form "param" (base-local) (wat-symbol "i32"))
                    (wat-form "param" (wat-symbol "$frames") (wat-symbol "i32"))
                    (wat-form "param" (wat-symbol "$sampleRate")
                              (wat-symbol (float-type)))]
                   ;; Something a callee needs by frame is handed the current frame
-                  ;; (F2, F3), and one that reads a lane the lane region (F3), in
-                  ;; the order the call site passes them.
-                  (when (or (seq (:region-slots definition))
-                            (:lane-region? definition))
+                  ;; (F2), in the order the call site passes it.
+                  (when (seq (:region-slots definition))
                     [(wat-form "param" (wat-symbol "$frame") (wat-symbol "i32"))])
-                  (when (:lane-region? definition)
-                    [(wat-form "param" (wat-symbol "$lanes") (wat-symbol "i32"))])
-                  ;; ... and, in a fused artifact, the slice of it this call site
-                  ;; reads, in frames like the frame counter it is added to (F4).
-                  (when (:lane-base? definition)
-                    [(wat-form "param" (wat-symbol "$lbase") (wat-symbol "i32"))])
                   (map #(wat-form "param" (local-name (:name %))
                                   (wat-symbol (wasm-type (:type %))))
                        (:params definition)))

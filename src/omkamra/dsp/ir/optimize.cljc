@@ -82,7 +82,7 @@
   The distinction matters to the walks: a statement's `:op` must never be treated
   as foldable, however deeply it nests."
   #{:const :local :state-load :array-load :frame :frames :sample-rate
-    :frame-offset :lane-frame-offset :lane-base :buffer-load :call :record
+    :frame-offset :buffer-load :call :record
     :project :binary :convert :compare :logical :bitwise :builtin})
 
 (defn- expression? [value]

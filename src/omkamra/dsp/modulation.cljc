@@ -301,6 +301,47 @@
       (fail "a modulation name is not a control of the voice"
             {:name name :controls (vec (sort (keys positions)))})))
 
+(declare read-at)
+
+(defn- voice-source-readers
+  "One reader per per-voice modulation name, resolved against `pool`.
+
+  A name may be a control of the voice (read from its resolved control array), a
+  pool runtime source (N11 — `:velocity`, `:note`, `:frequency`, …), or a
+  declared `:per-voice` parameter. A runtime source and a declared parameter that
+  is not a control have storage but no ABI position, which is what lets the matrix
+  read a source the voice never declares; a *target*, by contrast, must still be a
+  control, because the voice has to read what is modulated."
+  [pool names positions]
+  (mapv (fn [name]
+          (cond
+            (contains? positions name)
+            {:kind :control :position (long (get positions name))}
+
+            (pool/runtime-code name)
+            {:kind :runtime :code (long (pool/runtime-code name))}
+
+            (when-let [slot (pool/parameter-slot pool name)]
+              (= :per-voice (:scope slot)))
+            {:kind :parameter
+             :slot (long (:index (pool/parameter-slot pool name)))}
+
+            :else
+            (fail "a modulation source is not a control or a parameter of the voice"
+                  {:name name :controls (vec (sort (keys positions)))})))
+        names))
+
+(defn- read-voice-source
+  "Read one resolved source value for voice `slot` through its `reader`."
+  ^double [pool slot reader values]
+  (case (:kind reader)
+    :control (read-at values (:position reader))
+    :runtime (pool/runtime-value pool slot (:code reader))
+    :parameter
+    (aget ^doubles (pool/per-voice-parameter-values pool)
+          (+ (* (long slot) (pool/per-voice-parameter-count pool))
+             (long (:slot reader))))))
+
 (defn- read-at
   "Read `index` from a real-valued array. The JVM hint keeps `aget` primitive:
   an unhinted `aget` compiles to a reflective `RT.aget`, about 24 KB a call."
@@ -337,17 +378,22 @@
         shared (vec (filter #(= :shared (get scopes %)) names))
         cache (atom {})]
     (fn [pool]
-      (let [{:keys [positions values]}
+      (let [{:keys [readers values]}
             (fetch cache pool
                    (fn [pool]
-                     {:positions (control-positions pool)
-                      :values (pool/make-doubles (pool/control-count pool))}))]
+                     (let [positions (control-positions pool)]
+                       {:readers (voice-source-readers pool per-voice positions)
+                        :values (pool/make-doubles (pool/control-count pool))})))]
         {:shared (into {} (for [name shared]
                             [name (pool/parameter-value pool name)]))
          :voices (mapv (fn [voice]
                          (pool/read-controls! pool voice values)
-                         (into {} (for [name per-voice]
-                                    [name (read-at values (position! positions name))])))
+                         (into {}
+                               (map-indexed
+                                (fn [index name]
+                                  [name (read-voice-source
+                                         pool voice (nth readers index) values)])
+                                per-voice)))
                        (range (pool/pool-capacity pool)))}))))
 
 (defn publisher
@@ -485,8 +531,41 @@
                       buf (pool/make-doubles size)
                       history (when (pos? max-delay)
                                 (pool/make-doubles (* max-delay size)))
+                      ;; One flat reader list per kind, each carrying its cell
+                      ;; index in the per-voice block. Three loops with no
+                      ;; per-name `case` or `when`: a branch that has to yield a
+                      ;; value through a common type boxes the sample it read,
+                      ;; and the allocation budget measures exactly that (N11).
+                      readers (voice-source-readers pool voice-names positions)
+                      by-kind (fn [kind]
+                                (vec (keep-indexed
+                                      (fn [index reader]
+                                        (when (= kind (:kind reader))
+                                          (assoc reader :index index)))
+                                      readers)))
+                      ;; A runtime source has to be read from the pool's own
+                      ;; array: a call cannot return a primitive when one of its
+                      ;; arguments is a reference, so one read per voice per step
+                      ;; through a function would box a double every time (N11).
+                      runtime (vec (keep-indexed
+                                    (fn [index reader]
+                                      (when (= :runtime (:kind reader))
+                                        (merge (pool/runtime-reader
+                                                pool (:code reader))
+                                               {:index index})))
+                                    readers))
+                      runtime-of-kind (fn [kind]
+                                        (vec (filter #(= kind (:kind %))
+                                                     runtime)))
                       ctx {:shared-positions shared-positions
-                           :voice-positions (mapv #(position! positions %) voice-names)
+                           :per-voice-params (pool/per-voice-parameter-values pool)
+                           :pv-count (pool/per-voice-parameter-count pool)
+                           :control-readers (by-kind :control)
+                           :runtime-double (runtime-of-kind :double)
+                           :runtime-long (runtime-of-kind :long)
+                           :runtime-gate (runtime-of-kind :gate)
+                           :runtime-bend (runtime-of-kind :bend)
+                           :parameter-readers (by-kind :parameter)
                            :target-positions (mapv #(position! positions (:name %)) targets)
                            :values (pool/make-doubles (pool/control-count pool))
                            :capacity capacity
@@ -505,7 +584,20 @@
             capacity (long (:capacity ctx))
             size (long (:size ctx))
             shared-positions (:shared-positions ctx)
-            voice-positions (:voice-positions ctx)
+            control-readers (:control-readers ctx)
+            control-count (long (count control-readers))
+            runtime-double (:runtime-double ctx)
+            runtime-double-count (long (count runtime-double))
+            runtime-long (:runtime-long ctx)
+            runtime-long-count (long (count runtime-long))
+            runtime-gate (:runtime-gate ctx)
+            runtime-gate-count (long (count runtime-gate))
+            runtime-bend (:runtime-bend ctx)
+            runtime-bend-count (long (count runtime-bend))
+            parameter-readers (:parameter-readers ctx)
+            parameter-count (long (count parameter-readers))
+            per-voice-params (:per-voice-params ctx)
+            pv-count (long (:pv-count ctx))
             target-positions (:target-positions ctx)
             shared-params (pool/shared-parameter-values pool)]
         ;; Read: the pool's current values into this step's own cells.
@@ -515,11 +607,77 @@
              :cljs (aset buf i (aget shared-params (nth shared-positions i)))))
         (dotimes [slot capacity]
           (pool/read-controls! pool slot values)
-          (dotimes [i voice-count]
-            #?(:clj (aset ^doubles buf (int (+ shared-count (* slot voice-count) i))
-                          (aget ^doubles values (int (nth voice-positions i))))
-               :cljs (aset buf (+ shared-count (* slot voice-count) i)
-                           (aget values (nth voice-positions i))))))
+          ;; Control sources, straight out of the resolved control array.
+          (dotimes [i control-count]
+            (let [reader (nth control-readers i)]
+              #?(:clj (aset ^doubles buf
+                            (int (+ shared-count (* slot voice-count)
+                                    (long (:index reader))))
+                            (aget ^doubles values (int (:position reader))))
+                 :cljs (aset buf (+ shared-count (* slot voice-count)
+                                    (long (:index reader)))
+                             (aget values (:position reader))))))
+          ;; A source the voice does not declare is read from the pool's own
+          ;; arrays — the same values a `:runtime` control resolves to (N11).
+          ;; One flat loop per array shape, so every `aset` is a primitive write:
+          ;; a single loop dispatching per name would have to yield one value
+          ;; through a common type, and an Object value boxes the index and the
+          ;; sample on every read — which is what the allocation budget measures.
+          (dotimes [j runtime-double-count]
+            (let [reader (nth runtime-double j)
+                  ^doubles array (:array reader)]
+              #?(:clj (aset ^doubles buf
+                            (int (+ shared-count (* slot voice-count)
+                                    (long (:index reader))))
+                            (aget array slot))
+                 :cljs (aset buf (+ shared-count (* slot voice-count)
+                                    (long (:index reader)))
+                             (aget array slot)))))
+          (dotimes [j runtime-long-count]
+            (let [reader (nth runtime-long j)
+                  ^longs array (:array reader)]
+              #?(:clj (aset ^doubles buf
+                            (int (+ shared-count (* slot voice-count)
+                                    (long (:index reader))))
+                            (double (aget array slot)))
+                 :cljs (aset buf (+ shared-count (* slot voice-count)
+                                    (long (:index reader)))
+                             (aget array slot)))))
+          (dotimes [j runtime-gate-count]
+            (let [reader (nth runtime-gate j)
+                  ^longs array (:array reader)
+                  active (long (:active reader))]
+              #?(:clj (aset ^doubles buf
+                            (int (+ shared-count (* slot voice-count)
+                                    (long (:index reader))))
+                            (if (== active (aget array slot)) 1.0 0.0))
+                 :cljs (aset buf (+ shared-count (* slot voice-count)
+                                    (long (:index reader)))
+                             (if (== active (aget array slot)) 1.0 0.0)))))
+          (dotimes [j runtime-bend-count]
+            (let [reader (nth runtime-bend j)
+                  ^doubles array (:array reader)
+                  ^longs channels (:channels reader)
+                  cents (double (:range reader))]
+              #?(:clj (aset ^doubles buf
+                            (int (+ shared-count (* slot voice-count)
+                                    (long (:index reader))))
+                            (* cents (aget array (aget channels slot))))
+                 :cljs (aset buf (+ shared-count (* slot voice-count)
+                                    (long (:index reader)))
+                             (* cents (aget array (aget channels slot)))))))
+          (dotimes [j parameter-count]
+            (let [reader (nth parameter-readers j)]
+              #?(:clj (aset ^doubles buf
+                            (int (+ shared-count (* slot voice-count)
+                                    (long (:index reader))))
+                            (aget ^doubles per-voice-params
+                                  (int (+ (* slot pv-count)
+                                          (long (:slot reader))))))
+                 :cljs (aset buf (+ shared-count (* slot voice-count)
+                                    (long (:index reader)))
+                             (aget per-voice-params
+                                   (+ (* slot pv-count) (long (:slot reader)))))))))
         ;; Reduce: base + the sum of depth x (source + offset), in plan order.
         (dotimes [index target-count]
           (let [{per-voice? :per-voice?

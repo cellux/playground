@@ -12,6 +12,7 @@
             [omkamra.dsp.graph :as graph]
             [omkamra.dsp.harness.conformance :as conformance]
             [omkamra.dsp.harness.fixtures :refer [allocated-bytes
+                                                  follow-amount
                                                   thread-allocation-meter]]
             [omkamra.dsp.ir :as ir]
             [omkamra.dsp.library-registry :as library]
@@ -60,9 +61,12 @@
         definition 'dsp.reference-source/reference-voice
         build (fn [evaluator]
                 (let [{evaluated :definition definitions :definitions}
-                      (source/evaluate source-text {:definition definition
-                                                    :evaluator evaluator
-                                                    :library library/library-definitions})
+                      (case evaluator
+                        :native (conformance/native-evaluate source-text
+                                                             {:definition definition})
+                        :sci (source/evaluate source-text
+                                              {:definition definition
+                                               :library library/library-definitions}))
                       unit (source/link-definition evaluated {:definitions definitions})]
                   (ir/canonical-text (ir/lower-process unit {:channels 2}))))]
     (is (= (build :native) (build :sci))
@@ -247,10 +251,18 @@
                                 [[:on 60 0.8] [:effect 'chorus-mix 1.0]
                                  [:render 128] [:render 128]]))))))
 
-(deftest the-post-mix-chain-is-one-instance-per-channel
+(deftest the-post-mix-chain-is-one-multi-channel-instance
+  ;; N2: a stereo voice used to get one independent mono bus per channel, so no
+  ;; effect could ever cross channels — and a mono-to-stereo effect had nowhere
+  ;; to widen. It is now one instance whose input and output are both the pooled
+  ;; frame's width.
   (let [synth (ref/reference-synth {:target :interpreter})]
-    (is (= 2 (count (:buses synth)))
-        "a stereo voice gets one bus instance per channel")
+    (is (some? (:bus synth))
+        "a stereo voice gets **one** bus instance, not one per channel")
+    (is (= 2 (:bus-output-channels synth))
+        "whose output is the stereo frame")
+    (is (= 2 (count (:pool-scratch synth)))
+        "and the pool renders into a scratch of its own width")
     (is (= 7 (count (:bus-control-names synth)))
         "the chain exposes the effects' global controls")))
 
@@ -330,19 +342,19 @@
     (is (= 0.5 (graph/normalize-control-argument 0.5)))
     (is (= '(+ rate 1.0) (graph/normalize-control-argument '(+ rate 1.0))))))
 
-(deftest with-effect-accepts-a-keyword-or-a-symbol-alike
+(deftest with-bus-effect-accepts-a-keyword-or-a-symbol-alike
   ;; The surface lets the reader choose; the stored value is canonical either
   ;; way. Keywords are safe here because the DSP language has no keyword literal
   ;; (`ir` lowers only numbers and booleans as constants), so a keyword in an
   ;; argument is unambiguously a control reference.
   (let [build (fn [argument]
                 (-> (inst/instrument {:id :test})
-                    (inst/with-effect omkamra.dsp.library.effect/distortion
+                    (inst/with-bus-effect omkamra.dsp.library.effect/distortion
                       [argument])))
         keyword-value (build :drive)
         symbol-value (build 'drive)]
     (is (= ['drive] (:arguments (first (inst/effects keyword-value))))
-        "with-effect stores the canonical symbol, whatever the spelling")
+        "with-bus-effect stores the canonical symbol, whatever the spelling")
     (is (= symbol-value keyword-value)
         "the two spellings build the same instrument value")
     (let [bus (inst-program/lower-bus keyword-value)]
@@ -395,7 +407,15 @@
         (let [pool (:pool instrument)
               empty-step (modulation/instrument-step [] (:scopes instrument))
               n 20000
-              per-step (fn [f] (/ (double (allocated-bytes meter f)) n))
+              ;; Warm each path before measuring it. This is a *steady-state*
+              ;; budget, and the first several thousand calls of a fresh closure
+              ;; run interpreted, where a box the matrix never keeps inflates the
+              ;; number without saying anything about the matrix. The loop is the
+              ;; measured one, so a real per-step allocation -- which no compiler
+              ;; can eliminate, because it escapes -- is still caught.
+              per-step (fn [f]
+                         (f)                      ; warm, then measure the same loop
+                         (/ (double (allocated-bytes meter f)) n))
               matrix-bytes (per-step (fn [] (dotimes [_ n]
                                               (reference/apply-modulation! instrument))))
               baseline-bytes (per-step (fn [] (dotimes [_ n] (empty-step pool))))]
@@ -526,3 +546,118 @@
       (inst-program/render! live block 128)
       (is (all-finite? (block-samples block))
           "the block after a contained runaway must be finite: the bus was re-seeded"))))
+
+;; ---------------------------------------------------------------------------
+;; N11: a matrix source need not be a voice control
+;; ---------------------------------------------------------------------------
+
+(deftest the-reference-voice-declares-only-the-controls-it-uses
+  ;; N11: `:velocity`, `:mod-wheel`, and `:brightness` used to be declared as
+  ;; voice controls merely so the matrix could read them. `:velocity` is a pool
+  ;; runtime source, and the other two are `:shared` parameters, so the host step
+  ;; reads them from the pool and the voice declares nothing its DSP does not use.
+  (let [live (ref/reference-synth {:target :interpreter})
+        controls (set (map (comp keyword :name)
+                           (get-in live [:program :bundle :artifact :abi
+                                         :controls])))]
+    (is (not (contains? controls :velocity))
+        "velocity is not a control of the voice")
+    (is (not (contains? controls :mod-wheel)) "nor mod-wheel")
+    (is (not (contains? controls :brightness)) "nor brightness")
+    (is (contains? controls :cutoff) "and the controls it does use are still there")
+    (doseq [source [:velocity :note :gate :bend :detune :pan
+                    :mod-wheel :brightness :cutoff]]
+      (is (contains? (:scopes live) source)
+          (str source " is still a name the matrix may reference")))))
+
+(deftest a-runtime-modulation-source-reaches-the-render
+  ;; N11: velocity is no longer a control of the voice, so the only thing that can
+  ;; carry it into the render is the host step reading the pool's own array. Two
+  ;; velocities must give two renders — otherwise nothing would notice the source
+  ;; had been dropped rather than rerouted.
+  (let [phrase (fn [velocity] [[:on 60 velocity] [:render 128] [:render 128]])
+        quiet (render-phrase :interpreter (phrase 0.2))
+        loud (render-phrase :interpreter (phrase 1.0))]
+    (is (audible? (:left loud)) "the loud render sounds, so the check is not silence")
+    (is (not= quiet loud)
+        "velocity modulates the render without being a control of the voice")))
+
+(deftest the-modulation-step-does-not-mutate-the-base-parameters
+  ;; N11/M3: the step reads the pool's base values and publishes *effective*
+  ;; controls, so a second and third call see the same base and the modulated
+  ;; value does not compound. A voice target and a `:shared` source are both
+  ;; checked, because a `:shared` name is read from the parameter array and a
+  ;; voice name from a control cell.
+  (let [live (ref/reference-synth {:target :interpreter})
+        instrument-pool (:pool live)
+        voice (ref/note-on! live 60 0.8)]
+    (ref/set-controller! live 1 0.7)
+    (let [cutoff-before (pool/voice-parameter-value instrument-pool voice :cutoff)
+          wheel-before (pool/parameter-value instrument-pool :mod-wheel)]
+      (reference/apply-modulation! live)
+      (reference/apply-modulation! live)
+      (reference/apply-modulation! live)
+      (is (= cutoff-before (pool/voice-parameter-value instrument-pool voice :cutoff))
+          "the base cutoff parameter is untouched by three steps")
+      (is (= wheel-before (pool/parameter-value instrument-pool :mod-wheel))
+          "and so is the shared source the matrix reads"))))
+
+(deftest a-matrix-name-that-is-not-a-pool-name-is-refused
+  ;; N11's failure mode: a `:from` that is neither a runtime source nor a declared
+  ;; parameter nor a control fails loudly rather than silently reading zero.
+  (let [live (ref/reference-synth {:target :interpreter})]
+    (try
+      (reference/new-host (:pool live)
+                          [{:from :nope :to :cutoff :depth 1.0}])
+      (is false "a matrix naming an unknown source must be refused")
+      (catch clojure.lang.ExceptionInfo e
+        (let [data (ex-data e)]
+          (is (= :invalid-matrix (:dsp/error data)))
+          (is (= :nope (:source data)))
+          (is (contains? (set (:known data)) :velocity)
+              "and the names it lists are the pool's, runtime sources included")
+          (is (contains? (set (:known data)) :mod-wheel)))))))
+
+(deftest a-declared-parameter-the-voice-does-not-read-is-a-source
+  ;; N11: a declared `:per-voice` parameter has a storage cell even when the voice
+  ;; never reads it as a control, so the matrix may use it as a source. The fixture
+  ;; voice outputs its `amount` control, so the modulated value *is* the render.
+  (let [description {:id :declared-source
+                     :capacity 1
+                     :max-block-frames 4
+                     :parameters {:depth {:default 0.5}
+                                  :amount {:default 1.0}}
+                     :voice {:definition #'follow-amount}}
+        bundle (host/compile-synth description {:target :interpreter})
+        instrument-pool (pool/voice-pool (:runtime bundle) (:kernel bundle))
+        matrix [{:from :depth :to :amount :depth 2.0}]
+        host (reference/new-host instrument-pool matrix)
+        block (float-array 4)]
+    (is (= '[amount] (mapv :name (get-in bundle [:artifact :abi :controls])))
+        "the voice declares only the control it reads")
+    (is (contains? (:scopes host) :depth)
+        "and a declared parameter it never reads is still a matrix name")
+    (pool/note-on! instrument-pool 60 1.0)
+    (reference/apply-modulation! host)
+    (pool/render! instrument-pool block 4 48000.0)
+    (is (= [2.0 2.0 2.0 2.0] (mapv double (vec block)))
+        "amount = base 1.0 + depth 2.0 x source 0.5, read from the parameter cell")))
+
+(deftest the-instrument-state-oracle-reads-the-pool-directly
+  ;; N11: `instrument-state` is the readable half of the host step, so it reads
+  ;; the same pool arrays. `:velocity` is a runtime source and `:mod-wheel` a
+  ;; `:shared` parameter, and neither is a control of the reference voice now.
+  (let [live (ref/reference-synth {:target :interpreter})
+        instrument-pool (:pool live)]
+    (ref/note-on! live 60 0.8)
+    (ref/set-controller! live 1 0.7)
+    (let [state ((modulation/instrument-state reference/modulation-matrix
+                                              (:scopes live))
+                 instrument-pool)
+          voice (first (:voices state))]
+      (is (= 0.8 (get voice :velocity))
+          "velocity is read from the pool's own array")
+      (is (= 60.0 (get voice :note)) "and note from its control")
+      (is (= 0.7 (get-in state [:shared :mod-wheel]))
+          "mod-wheel is read from the shared parameter store")
+      (is (contains? (:shared state) :brightness) "as is brightness"))))

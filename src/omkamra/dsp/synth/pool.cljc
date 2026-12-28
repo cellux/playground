@@ -46,7 +46,8 @@
   The control values of a note-on are resolved into one preallocated double array
   in ABI order, so no control write boxes a number and no plan map is walked in
   the audio path."
-  (:require [omkamra.dsp.synth :as synth]))
+  (:require [omkamra.dsp.render-target :as render-target]
+            [omkamra.dsp.synth :as synth]))
 
 ;; ---------------------------------------------------------------------------
 ;; The kernel seam
@@ -790,6 +791,81 @@
   [^VoicePool pool]
   (.-shared-params pool))
 
+(defn per-voice-parameter-values
+  "The pool's per-voice parameter array: `per-voice-parameter-count` cells per
+  voice, indexed by `:index` in `parameter-slot`. A host that walks many
+  parameters reads it directly rather than through `voice-parameter-value`."
+  [^VoicePool pool]
+  (.-per-voice-params pool))
+
+(defn per-voice-parameter-count
+  "The number of cells one voice's parameter block holds."
+  ^long [^VoicePool pool]
+  (.-pv-count pool))
+
+(defn runtime-code
+  "The storage code of runtime source `name`, or nil when `name` is not one.
+
+  A host that evaluates modulation sources resolves each name once here, rather
+  than per control step (N11)."
+  [name]
+  (get synth/runtime-parameters
+       (if (keyword? name) name (keyword (clojure.core/name name)))))
+
+(defn runtime-reader
+  "How a host reads runtime source `code` for one voice **without a call**.
+
+  A function cannot return a primitive when one of its arguments is a reference,
+  so routing one read per voice per step through `runtime-value` would box a
+  `double` every time (N11) — which the allocation budget measures. A host that
+  walks a source for every voice therefore reads the pool's own array, and this
+  says which array and in what shape:
+
+  * `{:kind :double :array a}` — `a[voice]`, as a `double`;
+  * `{:kind :long :array a}` — `a[voice]`, as a `double`;
+  * `{:kind :gate :array states}` — 1 while the voice is active, else 0;
+  * `{:kind :bend :array bends :channels cs :range cents}` —
+    `cents x bends[cs[voice]]`.
+
+  Returns nil for a code that is not a runtime source."
+  [^VoicePool pool code]
+  (let [slot (long code)]
+    (cond
+      (== slot runtime-gate) {:kind :gate :array (.-states pool)
+                              :active voice-active}
+      (== slot runtime-note) {:kind :long :array (.-notes pool)}
+      (== slot runtime-velocity) {:kind :double :array (.-velocities pool)}
+      (== slot runtime-frequency) {:kind :double :array (.-frequencies pool)}
+      (== slot runtime-bend) {:kind :bend :array (.-bends pool)
+                              :channels (.-channels pool)
+                              :range (.-bend-range pool)}
+      (== slot runtime-detune) {:kind :double :array (.-detunes pool)}
+      (== slot runtime-pan) {:kind :double :array (.-pans pool)}
+      :else nil)))
+
+(defn runtime-value
+  "The current value of runtime source `code` for voice `index`, as a double.
+
+  This reads the pool's own arrays rather than the voice's resolved controls, so
+  a host can evaluate a source the voice never declares (N11). The values are the
+  same ones a `:runtime` control resolves to: `:gate` is 1 while the voice is
+  active and 0 otherwise, `:bend` is the voice's channel bend scaled by the
+  declared range, and the rest are the per-voice cells a note-on wrote."
+  ^double [^VoicePool pool ^long index ^long code]
+  (let [slot code]
+    (cond
+      (== slot runtime-gate)
+      (if (= voice-active (aget ^longs (.-states pool) index)) 1.0 0.0)
+      (== slot runtime-note) (double (aget ^longs (.-notes pool) index))
+      (== slot runtime-velocity) (aget ^doubles (.-velocities pool) index)
+      (== slot runtime-frequency) (aget ^doubles (.-frequencies pool) index)
+      (== slot runtime-bend)
+      (* (double (.-bend-range pool))
+         (aget ^doubles (.-bends pool) (aget ^longs (.-channels pool) index)))
+      (== slot runtime-detune) (aget ^doubles (.-detunes pool) index)
+      (== slot runtime-pan) (aget ^doubles (.-pans pool) index)
+      :else 0.0)))
+
 (defn set-voice-parameter!
   "Set a `:per-voice` parameter for voice `index`.
 
@@ -1440,3 +1516,31 @@
      :closed-calls (stat-value stats stat-closed-calls)
      :invalid-indices (stat-value stats stat-invalid-indices)
      :clamped-blocks (stat-value stats stat-clamped-blocks)}))
+
+;; ---------------------------------------------------------------------------
+;; The sequencing seam
+;; ---------------------------------------------------------------------------
+
+;; A pool is a render target (`omkamra.dsp.sequencer`): what it declares about
+;; itself is what the sequencer allocates and validates against, so a mono pool
+;; and a stereo one differ only in the numbers the pool reports.
+(extend-type VoicePool
+  render-target/RenderTarget
+  (target-channels [pool]
+    (long (or (:channels (.-config pool)) 1)))
+  (target-f64? [pool]
+    (= :f64 (:precision (.-config pool))))
+  (target-max-block-frames [pool]
+    (.-max-block-frames pool))
+  (target-note-on! [pool note velocity channel]
+    (note-on! pool note velocity channel))
+  (target-note-off! [pool note channel]
+    (note-off! pool note channel))
+  (target-set-shared-parameter! [pool name value]
+    ;; An event is broadcast to every target, so a parameter this pool does not
+    ;; declare as `:shared` is a no-op rather than an error -- the sequencer
+    ;; cannot ask each target what it knows (N3).
+    (when (= :shared (:scope (parameter-slot pool name)))
+      (set-parameter! pool name value)))
+  (target-render! [pool output frames sample-rate]
+    (render! pool output frames sample-rate)))

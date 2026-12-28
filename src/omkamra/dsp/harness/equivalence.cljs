@@ -212,11 +212,14 @@
    (mapcat
     (fn [precision]
       (let [compile (fn [target]
+                      ;; The facade no longer seeds the library (N1/R6d), so a
+                      ;; source string that calls it supplies the library here.
                       (dsp/compile (:source entry)
                                    {:definition (:definition entry)
                                     :entry (:entry entry)
                                     :precision precision
                                     :channels (:channels entry)
+                                    :library library/library-definitions
                                     :target target}))
             compare-to (fn [target label actual expected]
                          (when-let [difference (diff/text-difference actual expected)]
@@ -246,10 +249,12 @@
     (let [{captured :definition captured-definitions :definitions}
           (source/evaluate (:source entry)
                            {:definition (:definition entry)
-                            :evaluator :sci
                             :library library/library-definitions})
+          ;; The linked unit needs the library the source called as supplied
+          ;; definitions, not only SCI's seed of it (N1/R6b).
           unit (source/link-definition captured
-                                       {:definitions captured-definitions
+                                       {:definitions (merge library/library-definitions
+                                                            captured-definitions)
                                         :resolve (registry/resolver definitions)})
           ir-value (if (= :function (:entry entry))
                      (ir/lower-unit unit)

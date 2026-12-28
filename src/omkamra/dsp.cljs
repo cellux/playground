@@ -15,40 +15,46 @@
   synchronous `:interpreter` instance lifecycle, so a browser names the same
   vocabulary as the JVM.
 
-  The world's two defaults differ from the JVM's only because ClojureScript has
-  no runtime namespace resolution (`find-ns`/`ns-resolve` are macros here): a
-  registry resolver stands in for the Var lookup, and the DSP library is seeded
-  into both the resolver and the SCI front end."
+  The world's default differs from the JVM's because ClojureScript has no
+  runtime namespace resolution (`find-ns`/`ns-resolve` are macros here): the
+  default resolver is empty, and a definition reaches its calls through
+  `:dsp/dependencies` or an explicit `:definitions`/`:library` (N1). The DSP
+  library is not required here; `omkamra.dsp.library-registry` is the opt-in
+  leaf that names it."
   ;; Only `reset!`: `cljs.core` has no `compile`/`defstruct`, and `defn`/`fn` are
   ;; the macro side's, so excluding those here would name vars that do not exist
   ;; (clj-kondo's "unresolved excluded var").
   (:refer-clojure :exclude [reset!])
   (:require [omkamra.dsp.debug :as debug]
             [omkamra.dsp.instance :as instance]
-            [omkamra.dsp.library-registry :as library]
             [omkamra.dsp.registry :as registry]
             [omkamra.dsp.source :as source]))
 
 (def ^:private world
-  "The browser world's defaults: the library descriptors the SCI front end seeds
-  from, and a resolver over them, because a ClojureScript build has no runtime
-  namespace to look a call up in."
-  (let [definitions library/library-definitions]
-    {:library definitions
-     :resolve (registry/resolver (registry/seed definitions))}))
+  "The browser world's default resolver: empty.
+
+  A ClojureScript build has no runtime namespace to look a call up in, so a
+  static definition reaches its calls through `:dsp/dependencies` (N1), and a
+  source string or a symbol-based description supplies `:library`/`:definitions`
+  itself. The DSP library is deliberately not required here:
+  `omkamra.dsp.library-registry` is the opt-in leaf that names it, so a build
+  that does not call the library is not made to carry all nine namespaces."
+  {:resolve (registry/resolver (registry/seed {}))})
 
 (defn compile
   "Compile a DSP definition — or a source string that defines one — for a target.
 
   `definition` is a descriptor the app captured with `dsp/defn` (or a linked
   unit), or a string of DSP forms. This is the browser world's face of
-  `omkamra.dsp.source/compile`; it supplies the library seed and the registry
-  resolver the world needs, and everything else is the shared pipeline.
+  `omkamra.dsp.source/compile`; it supplies the empty default resolver, and
+  everything else is the shared pipeline.
 
-  A definition the app wrote that calls another of its own definitions must be
-  supplied through `:definitions` — `{qualified-id descriptor}` — because there
-  is no namespace to resolve it in. Calls to the DSP library resolve
-  automatically. A source string resolves through SCI on this side."
+  A static `dsp/defn` carries the definitions it calls in `:dsp/dependencies`
+  (N1), so no manual map is needed for the app's own or the library's calls. A
+  call the captured descriptor cannot carry — a symbol-based synth description,
+  or a source string — supplies `:definitions`/`:library` itself; the DSP
+  library is not seeded by default. A source string resolves through SCI on this
+  side."
   ([definition]
    (compile definition {}))
   ([definition options]

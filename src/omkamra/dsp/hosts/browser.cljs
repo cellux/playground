@@ -415,7 +415,11 @@
   (let [abi (:abi artifact)
         {:keys [names defaults]} (control-arrays artifact parameter-defaults)
         common {:channels (long (or (get-in abi [:channels :count]) 1))
-                :inputChannels (count (:inputs abi))
+                :outputChannels (long (or (get-in abi [:channels :count]) 1))
+                ;; The input's *channel* count, not the buffer *count*: a
+                ;; generator has no input buffer (0), a mono process one channel,
+                ;; and a stereo process two (N6/R7e).
+                :inputChannels (long (or (get-in abi [:inputs 0 :channels]) 0))
                 :controlNames names
                 :controlDefaults defaults
                 ;; One audio callback's worth of frames: Web Audio renders a

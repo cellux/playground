@@ -115,7 +115,7 @@
   (apply (:invoke holder) args))
 
 (defn- lane-region
-  "Flatten a `{:lane-name values}` context map into the ABI's single lane region.
+  "Flatten a `{lane-name values}` context map into the ABI's single lane region.
 
   The kernel sees one flat region with compile-time offsets; the host supplies
   one named sequence per lane. This is the whole of the impedance mismatch, and
@@ -127,7 +127,7 @@
     (when (and (some :required? lanes) (nil? (:lanes context)))
       ;; A process with a mandatory (`:lane`) lane has no valid block without
       ;; its region, so say that here rather than letting a backend report an
-      ;; unknown buffer. A `:has-lane` lane is optional: an absent region is
+      ;; unknown buffer. An `:additive-lane` lane is optional: an absent region is
       ;; built zeroed, so it reads as "no automation" and the scalar stands.
       (throw (ex-info "this DSP process declares per-frame lanes"
                       {:lanes (mapv :name lanes)})))

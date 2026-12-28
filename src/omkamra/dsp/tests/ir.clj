@@ -536,23 +536,23 @@
 
 (omkamra.dsp/defn stateless-call-entry
   "A process whose body calls a callee that declares no state."
-  [{:params [{:name sample :type :float}]
-    :return-type :float
-    :process {:input :sample}}
-   (omkamra.dsp.harness.call-fixture/double-sample sample)])
+  {:params [{:name sample :type :float}]
+   :return-type :float
+   :process {:input :sample}}
+  (omkamra.dsp.harness.call-fixture/double-sample sample))
 
 (omkamra.dsp/defn ^:inline bump-index
   "A copy-me callee returning an int, so it can appear inside an index."
-  [{:params [{:name i :type :int}]
-    :return-type :int}
-   (+ i 1)])
+  {:params [{:name i :type :int}]
+   :return-type :int}
+  (+ i 1))
 
 (omkamra.dsp/defn buffer-load-call-index
   "A process whose buffer-load index is a call, so inlining must recurse there."
-  [{:params [{:name sample :type :float}]
-    :return-type :float
-    :process {:input :sample}}
-   (buffer-load :input 0 (bump-index 0))])
+  {:params [{:name sample :type :float}]
+   :return-type :float
+   :process {:input :sample}}
+  (buffer-load :input 0 (bump-index 0)))
 
 (deftest a-stateless-call-is-not-tagged-stateful
   ;; `lower-call` tested the partition *base* for truthiness; the base is always
@@ -582,16 +582,16 @@
 
 (omkamra.dsp/defn float-to-int-function
   "The `:float->int` conversion as a function entry, for the edge cases."
-  [{:params [{:name sample :type :float}]
-    :return-type :int}
-   (float->int sample)])
+  {:params [{:name sample :type :float}]
+   :return-type :int}
+  (float->int sample))
 
 (omkamra.dsp/defn float-to-int-process
   "The same conversion in a process body, so a code generator is exercised."
-  [{:params [{:name sample :type :float}]
-    :return-type :float
-    :process {:input :sample}}
-   (int->float (float->int sample))])
+  {:params [{:name sample :type :float}]
+   :return-type :float
+   :process {:input :sample}}
+  (int->float (float->int sample)))
 
 (deftest float-to-int-saturating-is-bitwise-identical
   ;; \u00a72: under the default `:saturating` every execution path must return the

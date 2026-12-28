@@ -290,8 +290,10 @@
                 :params params
                 :process (cond-> {:input (first params)}
                            (seq lanes)
-                           (assoc :controls (mapv (fn [lane] {:name lane :lane true})
-                                                  lanes)))
+                           (assoc :controls (mapv (fn [lane] {:name lane}) lanes)))
+                :options (when (seq lanes)
+                           {:control-bindings (into {} (map (fn [lane] [lane :lane]))
+                                                    lanes)})
                 :return-type return
                 :body (vec body)}
    :precisions (or precisions [:f32 :f64])
@@ -569,9 +571,9 @@
   fails until it is either vector-ed or named here. `tests/vectors.clj` is that
   check."
   '#{if let do set! while break continue
-     buffer-load buffer-store lane with-buffers
+     buffer-load buffer-store lane with-buffers nth
      state-load state-store store-special
-     array array-load array-store aget aset field set-field!
+     array array-load array-store aget aset get-field set-field!
      int->float dsp/call})
 
 ;; ---------------------------------------------------------------------------
@@ -726,6 +728,73 @@
               :options {:target :jvm :strict-safety? true}}
       :kind :unsafe-audio-path
       :context {:unbounded-loops? true}}
+     {:id :refuse-tuple-empty
+      ;; An empty tuple has no width, so it is refused where it is built (N6).
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'empty-tuple
+                           :params [{:name 'sample :type :float}]
+                           :return-type [:tuple 2 :float]
+                           :body ['[]]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:form []}}
+     {:id :refuse-tuple-nth-index
+      ;; A constant index outside the tuple's width is refused at lowering.
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'tuple-nth-out-of-range
+                           :params [{:name 'sample :type :float}]
+                           :return-type :float
+                           :body ['(let [t [sample sample]] (nth t 4))]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:form '(nth t 4) :index 4 :count 2}}
+     {:id :refuse-tuple-nth-nonconstant
+      ;; Only a compile-time index can be a lane projection.
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'tuple-nth-dynamic
+                           :params [{:name 'sample :type :float}]
+                           :return-type :float
+                           :body ['(let [t [sample sample]] (nth t sample))]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:form '(nth t sample)}}
+     {:id :refuse-tuple-count
+      ;; A tuple's element count is a positive integer and its element is `:float`.
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'bad-tuple-count
+                           :params [{:name 'sample :type :float}]
+                           :return-type [:tuple 0 :float]
+                           :body ['[sample]]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:count 0}}
+     {:id :refuse-tuple-element
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'bad-tuple-element
+                           :params [{:name 'sample :type :float}]
+                           :return-type [:tuple 2 :int]
+                           :body ['[sample sample]]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:element :int}}
+     {:id :refuse-tuple-if-mismatch
+      ;; An `if` joins matching tuple shapes from its branches; a width
+      ;; disagreement is refused where it is built (R7b).
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'tuple-if-mismatch
+                           :params [{:name 'sample :type :float}
+                                    {:name 'g :type :boolean}]
+                           :return-type [:tuple 2 :float]
+                           :body ['(if g [sample sample] [sample sample sample])]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:form '(if g [sample sample] [sample sample sample])}}
      {:id :refuse-ir-unknown-effects
       ;; The stage below the compiler, reached the way its own tests reach it: with
       ;; an IR fragment whose effect summary names an effect the language has not

@@ -196,7 +196,7 @@
   instance, and the host makes one per output channel.
 
   The chain is instrument-level, so its regions are too: one lane region and one
-  shared region for the whole instrument, handed to every channel's instance in
+  shared region for the whole instrument, handed to the chain's one instance in
   its argument array. The host writes them with `:write-lane!` / `:write-shared!`
   (one value per frame for a lane, a broadcast value or a curve for a shared
   control), so nothing is copied on the audio path — the JS kernel reads the

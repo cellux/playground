@@ -140,9 +140,9 @@
                                         {:name :gain :type :float :init 1.0}]}]
                       :process {:input :sample :controls [{:name 'i :type :int}]}
                       :return-type :float
-                      :body ['(let [previous (field voices i :phase)]
+                      :body ['(let [previous (get-field voices i :phase)]
                                 (do (set-field! voices i :phase (+ previous sample))
-                                    (* (field voices i :gain) previous)))]}
+                                    (* (get-field voices i :gain) previous)))]}
         artifact (dsp/compile array-record {:entry :process})
         jvm (dsp/compile array-record {:target :jvm :entry :process})
         input (float-array [1.0 2.0]) output (float-array 2) jvm-output (float-array 2)]
@@ -206,17 +206,24 @@
     (dsp/invoke jvm input jvm-output 3)
     (is (= [0.0 1.0 2.0] (vec output)))
     (is (= (vec output) (vec jvm-output)))
-    ;; `field`/`set-field!` remain equivalent spellings.
+    ;; `get-field`/`set-field!` remain equivalent spellings.
     (is (= (:state (:ir artifact))
            (let [equivalent (assoc-in definition [:body 0]
-                                      '(let [previous (field z :x1)]
+                                      '(let [previous (get-field z :x1)]
                                          (do (set-field! z :x1 sample)
-                                             (+ previous (field z :x2)))))]
+                                             (+ previous (get-field z :x2)))))]
              (:state (:ir (dsp/compile equivalent {:entry :process}))))))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"declared state record"
          (dsp/compile (assoc-in definition [:body 0] '(:missing nope))
+                      {:entry :process})))
+    ;; N9: the old `field` spelling is not a language symbol any more, so a
+    ;; body that still uses it is an ordinary unresolved call.
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo
+         #"missing definition"
+         (dsp/compile (assoc-in definition [:body 0] '(field z :x1))
                       {:entry :process})))))
 
 (deftest circular-delay-lines-and-interpolation
@@ -273,13 +280,13 @@
     (apply dsp/invoke artifact input output 3 [1])
     (apply dsp/invoke jvm input jvm-output 3 [1])
     (is (= (vec output) (vec jvm-output)))
-    ;; `(field rec :line k)` is the explicit spelling of the element index.
+    ;; `(get-field rec :line k)` is the explicit spelling of the element index.
     (is (= (:state (:ir artifact))
            (:state (:ir (dsp/compile
                          (assoc-in definition [:body 0]
-                                   '(let [previous (field store :line index)]
+                                   '(let [previous (get-field store :line index)]
                                       (do (set-field! store :line index sample)
-                                          (set-field! store :cursor (+ (field store :cursor) 1))
+                                          (set-field! store :cursor (+ (get-field store :cursor) 1))
                                           previous)))
                          {:entry :process})))))
     ;; An array field without an index is a place, so it cannot be a scalar
@@ -287,12 +294,12 @@
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"array places must be indexed"
-         (dsp/compile (assoc-in definition [:body 0] '(field store :line))
+         (dsp/compile (assoc-in definition [:body 0] '(get-field store :line))
                       {:entry :process})))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"does not take an element index"
-         (dsp/compile (assoc-in definition [:body 0] '(field store :cursor 0))
+         (dsp/compile (assoc-in definition [:body 0] '(get-field store :cursor 0))
                       {:entry :process})))
     ;; `aget`/`aset` need exactly one array field to drop the field name.
     (is (thrown-with-msg?
@@ -341,7 +348,7 @@
                              :controls [{:name 'bank :type :int}
                                         {:name 'index :type :int}]}
                    :return-type :float
-                   :body ['(field tables bank :samples index)]}
+                   :body ['(get-field tables bank :samples index)]}
         artifact (dsp/compile wavetable {:entry :process})
         jvm (dsp/compile wavetable {:target :jvm :entry :process})
         read-bank (fn [compiled bank index]
@@ -370,7 +377,7 @@
     ;; indices is still a constant.
     (is (= {:op :const :type :int :value 6}
            (get-in (dsp/compile (assoc-in wavetable [:body 0]
-                                          '(field tables 1 :samples 2))
+                                          '(get-field tables 1 :samples 2))
                                 {:entry :process})
                    [:ir :frame-body :statements 0 :init :element-index])))
     ;; Every record reads its own slice of the bank, on the interpreter and the
@@ -396,10 +403,10 @@
                            :controls [{:name 'which :type :int}
                                       {:name 'index :type :int}]}
                  :return-type :float
-                 :body ['(let [previous (field voices which :line index)]
+                 :body ['(let [previous (get-field voices which :line index)]
                            (do (set-field! voices which :line index sample)
                                (+ previous
-                                  (field voices (- 1 which) :line index))))]}
+                                  (get-field voices (- 1 which) :line index))))]}
           explicit (dsp/compile lines {:entry :process})
           explicit-jvm (dsp/compile lines {:target :jvm :entry :process})
           terse (dsp/compile (assoc-in lines [:body 0]
@@ -436,22 +443,22 @@
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"array field needs an element index"
-         (dsp/compile (assoc-in wavetable [:body 0] '(field tables bank :samples))
+         (dsp/compile (assoc-in wavetable [:body 0] '(get-field tables bank :samples))
                       {:entry :process})))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"field needs a record index"
-         (dsp/compile (assoc-in wavetable [:body 0] '(field tables :samples index))
+         (dsp/compile (assoc-in wavetable [:body 0] '(get-field tables :samples index))
                       {:entry :process})))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"record index is outside the declared range"
-         (dsp/compile (assoc-in wavetable [:body 0] '(field tables 3 :samples 0))
+         (dsp/compile (assoc-in wavetable [:body 0] '(get-field tables 3 :samples 0))
                       {:entry :process})))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
          #"array index is outside the declared range"
-         (dsp/compile (assoc-in wavetable [:body 0] '(field tables 0 :samples 4))
+         (dsp/compile (assoc-in wavetable [:body 0] '(get-field tables 0 :samples 4))
                       {:entry :process})))
     ;; A bank of constant tables stays read-only.
     (is (thrown-with-msg?

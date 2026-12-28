@@ -339,9 +339,9 @@
                     {:argument name :value value}))))
 
 (defn- check-buffer!
-  [ir value name frames]
+  [ir value name frames channels]
   (let [required-length (+ frames (get-in ir [:memory name :max-frame-offset] 0))]
-    (if (= 1 (:channels ir))
+    (if (= 1 (long channels))
       (do
         (check-real-buffer! value name)
         (when (< (buffer-length value) required-length)
@@ -353,11 +353,11 @@
           (throw (ex-info (if (f64?) "DSP multi-channel process expects double[][] buffers"
                               "DSP multi-channel process expects float[][] buffers")
                           {:argument name :value value})))
-        (when-not (= (:channels ir) (alength ^objects value))
+        (when-not (= (long channels) (alength ^objects value))
           (throw (ex-info "DSP buffer has the wrong channel count"
-                          {:argument name :expected (:channels ir)
+                          {:argument name :expected (long channels)
                            :actual (alength ^objects value)})))
-        (dotimes [channel (:channels ir)]
+        (dotimes [channel (long channels)]
           (let [buffer (aget value channel)]
             (check-real-buffer! buffer [name channel])
             (when (< (buffer-length buffer) required-length)
@@ -440,8 +440,8 @@
     ;; A generator (D23) declares no input buffer, so there is nothing to check
     ;; and no input value to thread through.
     (when (some #(= :input (:direction %)) (:buffers ir))
-      (check-buffer! ir input :input frames))
-    (check-buffer! ir output :output frames)
+      (check-buffer! ir input :input frames (or (:input-channels ir) 1)))
+    (check-buffer! ir output :output frames (or (:output-channels ir) (:channels ir) 1))
     (check-state! ir state)
     frames))
 
@@ -611,11 +611,6 @@
   (case (:op expr)
     :frame (:frame context)
     :frame-offset (+ (:frame context) (:offset expr))
-    ;; A lane read in a fused artifact resolves inside the *slice* its call site
-    ;; was handed, so the slice base comes before the lane's own offset (F4).
-    :lane-frame-offset (+ (or (:lane-base context) 0)
-                          (:frame context)
-                          (:offset expr))
     :frame-plus (+ (:frame context)
                    (logical-int (evaluate-expression (:offset expr) locals context)))
     (logical-int (evaluate-expression expr locals context))))
@@ -634,10 +629,12 @@
         channel (buffer-channel (:channel operation) locals context)]
     (when-not buffer
       (throw (ex-info "unknown DSP IR buffer" {:buffer-id (:buffer-id operation)})))
-    (when (or (neg? channel) (>= channel (:channels context)))
-      (throw (ex-info "DSP buffer channel is out of bounds"
-                      {:buffer-id (:buffer-id operation) :channel channel
-                       :channels (:channels context)})))
+    (let [channels (get (:buffer-channels context) (:buffer-id operation)
+                        (:channels context))]
+      (when (or (neg? channel) (>= channel (long channels)))
+        (throw (ex-info "DSP buffer channel is out of bounds"
+                        {:buffer-id (:buffer-id operation) :channel channel
+                         :channels (long channels)}))))
     ;; A broadcast buffer is read the same at every channel, so it is never
     ;; subscripted; `:lanes` is the case that matters, since a lane region is
     ;; flat even when the process is not.
@@ -678,18 +675,11 @@
       ;; indices are resolved relative to the call-site base (D19). A region a
       ;; `with-buffers` form binds is *in* that partition (F2, D57), so a
       ;; process-shaped callee writes its region the same way it writes any other
-      ;; state, and the caller reads it by index -- no buffer to pass. A lane
-      ;; slice is handed over the same way: the caller resolves this call site's
-      ;; base and the callee adds it to every lane read (F4).
+      ;; state, and the caller reads it by index -- no buffer to pass.
       (let [result (execute-statement
                     (:body callee) callee-locals
-                    (-> context
-                        (update :state-base (fnil + 0)
-                                (or (:state-base expression) 0))
-                        (assoc :lane-base
-                               (if-let [base (:lane-base expression)]
-                                 (logical-int (evaluate-expression base locals context))
-                                 0))))]
+                    (update context :state-base (fnil + 0)
+                            (or (:state-base expression) 0)))]
         (coerce-value (:return-type callee) (:value result))))))
 
 (defn- evaluate-expression
@@ -711,8 +701,6 @@
     :frames (:frames context)
     :sample-rate (:sample-rate context)
     :frame-offset (+ (:frame context) (:offset expression))
-    :lane-frame-offset (buffer-index expression locals context)
-    :lane-base (or (:lane-base context) 0)
     :frame-plus (buffer-index expression locals context)
     :channel (:channel context)
     :buffer-load (let [[buffer index] (checked-buffer-index expression locals context)]
@@ -887,6 +875,12 @@
              (cond-> {:input input
                       :output output
                       :channels (:channels ir)
+                      ;; Each buffer's own channel count: the input and output
+                      ;; widths are independent now (N6/R7e), so a load's channel
+                      ;; bound is the buffer's, not the process's.
+                      :buffer-channels (into {}
+                                             (map (juxt :id :channels))
+                                             (:buffers ir))
                       :channel 0
                       :frame frame
                       :frames frames

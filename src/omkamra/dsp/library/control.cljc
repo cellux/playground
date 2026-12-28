@@ -4,11 +4,9 @@
   Both are stateful, so on the first frame the value starts from zero rather than
   from the target: a compile-time state initialiser cannot depend on a control,
   so per-instance initialisation is the host's business."
-  #?(:clj (:require [omkamra.dsp :as dsp]
-                    ;; Resolved by the linker from the quoted DSP bodies, which
-                    ;; clj-kondo cannot see as uses.
-                    #_{:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
-                    [omkamra.dsp.library.envelope :refer [adsr-coefficient]])
+  ;; Unconditional for the ClojureScript analyzer's `:uses` (N1/R6c).
+  (:require [omkamra.dsp.library.envelope :refer [adsr-coefficient]])
+  #?(:clj (:require [omkamra.dsp :as dsp])
      :cljs (:require-macros [omkamra.dsp :as dsp])))
 
 ;; One-pole smoothing: approach `target` with the exponential coefficient for

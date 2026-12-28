@@ -185,7 +185,11 @@
                   {:id :bus
                    :definition bus
                    :entry :process
-                   :channels 1
+                   ;; The folded chain's own width (N2): the reference voice is
+                   ;; stereo and every effect in the chain is mono, so the bus
+                   ;; is a stereo processor. The page compiles it with the same
+                   ;; width, so it has to travel.
+                   :channels (instrument-program/definition-channels bus)
                    :carry-definition? true}])]
     {:status 200
      :headers {"content-type" "application/edn; charset=utf-8"
@@ -666,9 +670,9 @@
 ;; ---------------------------------------------------------------------------
 ;;
 ;; A post-mix stage may declare a lane or a shared control exactly as a voice's
-;; may. The chain is one mono processor run once per output channel, so its
-;; regions are instrument-level: one lane region and one shared region for the
-;; whole instrument, handed to every channel's instance. The fixture voice renders
+;; may. The chain is one multi-channel processor (N2), so its regions are
+;; instrument-level: one lane region and one shared region for the whole
+;; instrument, read by the single instance. The fixture voice renders
 ;; exactly 1.0 while it sounds, so the samples *are* the chain's gain — the page
 ;; writes the region and reads the curve back frame for frame.
 

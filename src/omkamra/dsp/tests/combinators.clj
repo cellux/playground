@@ -6,6 +6,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.combinators :as comb]
+            [omkamra.dsp.ir :as ir]
             [omkamra.dsp.examples.demo-synth :as demo]
             [omkamra.dsp.harness.fixtures :as fixtures]))
 
@@ -183,33 +184,27 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no such control"
                             (comb/smooth plain :cutoff 0.01))))))
 
-(deftest poly-carries-a-voices-control-declarations
+(deftest poly-carries-a-voices-control-bindings
   ;; The interface of a polyphonic voice is the voice's interface with the
-  ;; per-slot controls expanded, so a declaration has to travel with the name: a
-  ;; shared control that arrived as an ordinary scalar, or a default that vanished,
-  ;; would make a fused voice a different voice (D50, D52).
-  (testing "a shared control stays shared, and is never expanded per slot"
-    (let [fused (comb/poly (deref #'fixtures/shared-gain) {:count 2 :per-slot []})]
-      (is (= '[amount] (mapv :name (get-in fused [:process :controls]))))
-      (is (true? (:shared (first (get-in fused [:process :controls])))))
-      (is (thrown? clojure.lang.ExceptionInfo
-                   (comb/poly (deref #'fixtures/shared-gain)
-                              {:count 2 :per-slot [:amount]}))
-          "a shared control is one region for the whole process")))
-  (testing "a lane travels with the control it belongs to, one lane for every slot"
-    ;; F4. A per-slot control is expanded, but its lane is not: the slots read one
+  ;; per-slot controls expanded, so how each control is bound has to travel with
+  ;; the name: a shared control that arrived as an ordinary scalar, or a lane that
+  ;; lost its slice, would make a fused voice a different voice (N7, D50, D52).
+  (testing "a shared control cannot be expanded per slot"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (comb/poly (deref #'fixtures/shared-gain)
+                            {:count 2 :per-slot [:amount]}))
+        "a shared control is one region for the whole process"))
+  (testing "a lane belongs to the control, so every slot names the one lane"
+    ;; A per-slot control is expanded, but its lane is not: the slots read one base
     ;; lane, each from its own slice of the region, so the expanded copies all
-    ;; name the lane the voice declared. That is what lets a lane reach a fused
-    ;; voice's slots at all -- and what keeps the entry's lane layout the voice's.
+    ;; name the lane the voice carries (N7, F4).
     (let [fused (comb/poly (deref #'fixtures/lane-on-frequency)
-                           {:count 2 :per-slot [:frequency]})
-          controls (get-in fused [:process :controls])]
-      (is (= '[frequency_0 frequency_1] (mapv :name controls)))
-      (is (every? #(true? (:has-lane %)) controls))
-      (is (= '[frequency frequency] (mapv :lane-name controls))
-          "both slots read the one lane the voice declared")
-      (is (= 2 (:dsp/lane-slots fused))
-          "and the entry says its region holds one slice per voice")))
+                           {:count 2 :per-slot [:frequency]})]
+      (is (= '[frequency_0 frequency_1] (mapv :name (get-in fused [:process :controls]))))
+      (is (= '{frequency_0 {:mode :additive-lane :lane frequency :slot 0}
+               frequency_1 {:mode :additive-lane :lane frequency :slot 1}}
+             (get-in fused [:options :control-bindings]))
+          "both slots read the one lane the voice carries")))
   (testing "and an undeclared control is still just a name"
     (let [fused (comb/poly (deref #'fixtures/sine-voice)
                            {:count 2 :per-slot [:gate :frequency]})]
@@ -294,29 +289,27 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"gate control"
                           (comb/guard voice)))))
 
-;; A process-shaped (`:void`) voice writes a *region* rather than returning a
-;; sample, so `guard` cannot select between two values: it calls the voice through
-;; `with-buffers` to bind the region it writes, forwards those channels to its own
-;; `:output`, and zeroes every channel when the slot is skipped (F2, M6b).
-(dsp/defn free-running-process-voice
-  "A process-shaped (`:void`) generator writing two output channels, so a skipped
-  call site is visible in the samples it leaves: the plain voice keeps advancing
-  its oscillator where the guarded one, skipped, leaves zeros (M6b)."
+;; A stereo voice returns its two lanes as a tuple (N6), so a skipped slot is a
+;; tuple of zeros and an open one forwards the plain voice's tuple: `guard`
+;; selects a value, with no region to bind and no buffer to write.
+(dsp/defn free-running-stereo-voice
+  "A two-lane generator, so a skipped call site is visible in the samples it
+  leaves: the plain voice keeps advancing its oscillator where the guarded one,
+  skipped, leaves zeros (M6b)."
   [gate]
-  {:process {:input false :channels 2 :controls [{:name gate}]}
-   :return-type :void}
+  {:process {:input false :controls [{:name gate}]}
+   :return-type [:tuple 2 :float]}
   (let [sample (omkamra.dsp.library.oscillator/sine-oscillator 440.0)]
-    (buffer-store :output 0 0 sample)
-    (buffer-store :output 1 0 sample)))
+    [sample sample]))
 
-(defn- one-slot-process-artifact [voice target]
+(defn- one-slot-stereo-artifact [voice target]
   (dsp/compile (dsp/link (comb/poly voice {:count 1 :per-slot [:gate]}))
                {:target target :precision :f32 :entry :process}))
 
 (defn- block->vecs [block]
   (mapv (fn [channel] (vec (aget ^objects block channel))) (range 2)))
 
-(defn- run-process-gates [artifact gates]
+(defn- run-stereo-gates [artifact gates]
   ;; Each gate's whole block, vectorized, so a sequence of gates can be compared
   ;; block by block. The output array is reused, so the copy is the block.
   (let [output (make-array Float/TYPE 2 8)]
@@ -326,56 +319,120 @@
             (block->vecs output))
           gates)))
 
-(deftest a-guard-skips-a-process-shaped-slot-that-has-never-been-gated
+(deftest a-guard-skips-a-stereo-slot-that-has-never-been-gated
   ;; The unguarded voice is the negative twin: it advances with the gate shut,
   ;; where the guarded one is not evaluated at all -- and a skipped slot must
-  ;; zero *every* channel, or its region leaks stale samples into the mix.
+  ;; zero *every* channel of its tuple, or stale samples leak into the mix.
   (doseq [target [:interpreter :jvm]]
-    (let [plain (one-slot-process-artifact (deref #'free-running-process-voice)
-                                           target)
-          guarded (one-slot-process-artifact
-                   (comb/guard (deref #'free-running-process-voice)) target)
-          [plain-block] (run-process-gates plain [0.0])
-          [guarded-block] (run-process-gates guarded [0.0])]
+    (let [plain (one-slot-stereo-artifact (deref #'free-running-stereo-voice) target)
+          guarded (one-slot-stereo-artifact
+                   (comb/guard (deref #'free-running-stereo-voice)) target)
+          [plain-block] (run-stereo-gates plain [0.0])
+          [guarded-block] (run-stereo-gates guarded [0.0])]
       (is (pos? (peak (first plain-block)))
-          (str (name target) ": the plain process advances even with its gate shut"))
+          (str (name target) ": the plain stereo voice advances even with its gate shut"))
       (doseq [channel (range 2)]
         (is (every? zero? (nth guarded-block channel))
-            (str (name target) ": a skipped process slot zeroes channel "
-                 channel))))))
+            (str (name target) ": a skipped stereo slot zeroes channel " channel))))))
 
-(deftest a-guarded-process-voice-matches-the-unguarded-one
+(deftest a-guarded-stereo-voice-matches-the-unguarded-one
   ;; An open slot forwards what the plain voice wrote; a slot that has sounded
   ;; keeps rendering through its release tail, because closing the gate does not
   ;; clear the latch. Fresh artifacts per scenario, so the two runs start from
   ;; the same state.
   (doseq [target [:interpreter :jvm]]
-    (let [make (fn [voice] (one-slot-process-artifact voice target))
-          voice (deref #'free-running-process-voice)]
-      (is (= (run-process-gates (make voice) [1.0])
-             (run-process-gates (make (comb/guard voice)) [1.0]))
-          (str (name target) ": an open guarded process renders the plain voice"))
+    (let [make (fn [voice] (one-slot-stereo-artifact voice target))
+          voice (deref #'free-running-stereo-voice)]
+      (is (= (run-stereo-gates (make voice) [1.0])
+             (run-stereo-gates (make (comb/guard voice)) [1.0]))
+          (str (name target) ": an open guarded stereo voice renders the plain voice"))
       (let [gates (concat (repeat 3 1.0) (repeat 8 0.0))
-            plain (run-process-gates (make voice) gates)
-            guarded (run-process-gates (make (comb/guard voice)) gates)]
+            plain (run-stereo-gates (make voice) gates)
+            guarded (run-stereo-gates (make (comb/guard voice)) gates)]
         (is (= plain guarded)
             (str (name target)
                  ": closing the gate does not clear the latch, so the tail is identical"))
         (is (pos? (peak (first (last guarded))))
             (str (name target) ": the guarded slot still renders after the gate closes"))))))
 
-(deftest a-process-shaped-guard-compiles-on-every-target
-  ;; The `:void` `if` shape -- a region-writing call in one branch, zeroed
-  ;; channels in the other -- must lower and emit on all four backends.
+(deftest a-tuple-guard-compiles-on-every-target
+  ;; The tuple `if` shape -- a tuple-returning call in one branch, a tuple of
+  ;; zeros in the other -- must lower and emit on all four backends.
   (doseq [target [:interpreter :jvm :js :wasm]]
-    (let [artifact (one-slot-process-artifact
-                    (comb/guard (deref #'free-running-process-voice)) target)]
+    (let [artifact (one-slot-stereo-artifact
+                    (comb/guard (deref #'free-running-stereo-voice)) target)]
       (is (= :process (:entry artifact)) (str (name target) ": entry"))
       (is (= target (:target artifact)) (str (name target) ": target")))))
 
-(deftest a-process-shaped-guard-needs-declared-channels
+(deftest a-guard-rejects-a-process-shaped-voice
+  ;; A `:void` voice writes buffers instead of returning a value, so there is
+  ;; nothing for a guard to select. It is the low-level `with-buffers` surface,
+  ;; not a guardable voice (N6/R7d).
   (let [voice (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
                               :return-type :void}
                 (buffer-store :output 0 0 gate))]
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":process :channels"
-                          (comb/guard voice)))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
+                          (comb/guard voice)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
+                          (comb/poly voice {:count 2})))))
+
+(deftest tuple-voices-compose-with-every-combinator
+  ;; N6/R7d: a stereo voice written returning `[left right]` composes with every
+  ;; value combinator. `mix`/`sum`/`unison` sum the lanes component-wise, `guard`
+  ;; selects a tuple of zeros for a slot that has never been gated, and `poly`
+  ;; sums the fused slots lane by lane.
+  (let [a (dsp/fn [g] {:process {:input false :controls [{:name g}]}
+                       :return-type [:tuple 2 :float]}
+            [g (* 2.0 g)])
+        b (dsp/fn [g] {:process {:input false :controls [{:name g}]}
+                       :return-type [:tuple 2 :float]}
+            [(* 3.0 g) (* 4.0 g)])
+        gated (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
+                              :return-type [:tuple 2 :float]}
+                [gate gate])
+        detuned (dsp/fn [detune] {:process {:input false :controls [{:name detune}]}
+                                  :return-type [:tuple 2 :float]}
+                  [detune (- 0.0 detune)])
+        invert (dsp/fn {:params [{:name in :type [:tuple 2 :float]}]
+                        :return-type [:tuple 2 :float]}
+                 [(nth in 0) (* -1.0 (nth in 1))])
+        render (fn [value target controls]
+                 (let [artifact (dsp/compile value {:target target :entry :process})
+                       frames 3
+                       output (make-array Float/TYPE 2 frames)]
+                   (dsp/process! artifact {:output output :frames frames
+                                           :sample-rate 48000.0 :controls controls})
+                   [(vec (aget output 0)) (vec (aget output 1))]))
+        expect (fn [value target controls]
+                 (let [[left right] (render value target controls)]
+                   (is (every? (partial = (first left)) left)
+                       (str (name target) ": a constant block"))
+                   (is (every? (partial = (first right)) right)
+                       (str (name target) ": a constant block"))
+                   [(first left) (first right)]))]
+    (doseq [target [:interpreter :jvm]]
+      (is (= [4.0 6.0] (expect (comb/mix a b) target [1.0])) (str (name target) ": mix"))
+      (is (= [4.0 6.0] (expect (comb/sum [a b]) target [1.0])) (str (name target) ": sum"))
+      (is (= [200.0 -200.0]
+             (expect (comb/unison detuned {:count 2 :detune 10.0}) target [100.0]))
+          (str (name target) ": unison"))
+      (is (= [1.0 -2.0] (expect (comb/through a invert) target [1.0]))
+          (str (name target) ": through a tuple-taking effect"))
+      (is (= [1.0 1.0] (expect (comb/guard gated) target [1.0]))
+          (str (name target) ": an open guard"))
+      (is (= [0.0 0.0] (expect (comb/guard gated) target [0.0]))
+          (str (name target) ": a closed guard")))))
+
+(deftest a-fused-stereo-voice-is-called-not-copied
+  ;; N6/R7d: a tuple-returning voice returns through caller-owned out-slots
+  ;; (D12), so a fused `poly` keeps one call partition per slot and the voice is
+  ;; not forced inline.
+  (let [voice (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
+                              :return-type [:tuple 2 :float]}
+                [gate (* 2.0 gate)])
+        artifact (dsp/compile (comb/poly voice {:count 3})
+                              {:target :interpreter :entry :process})]
+    (is (= 3 (count (:call-partitions (:ir artifact))))
+        "one call partition per fused slot")
+    (is (empty? (ir/uncallable-definition-ids (:ir artifact)))
+        "the tuple voice is callable, not copied into its call sites")))

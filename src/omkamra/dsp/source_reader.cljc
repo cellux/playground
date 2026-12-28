@@ -240,8 +240,8 @@
   container's children — and falling back to the form's own text or host value
   when the container carries no texts (the JVM path).
 
-  `container` is the form whose children are the body forms: the definition form,
-  or the packed parameter vector of the explicit-spec shape."
+  `container` is the form whose children are the body forms — the definition
+  form, since the packed `[{:params …} body]` shape is gone (N8)."
   [container forms]
   (let [texts (child-texts container)
         n (count forms)

@@ -11,7 +11,8 @@
   A combinator that emits a call records the callee in the derived value's
   `:dsp/dependencies`, so the result links even when the callee is an anonymous
   `dsp/fn` (D37). The hand-written equivalent is always the structural oracle."
-  (:require [omkamra.dsp.graph :as graph]
+  (:require [omkamra.dsp.descriptor :as descriptor]
+            [omkamra.dsp.graph :as graph]
             [omkamra.dsp.literals :as literals]
             [omkamra.dsp.names :as names]))
 
@@ -61,6 +62,48 @@
                             entry))
                         present)))))
 
+(defn- tuple-width
+  "The lane count of `voice`'s tuple return type, or nil when it returns a
+  scalar (N6). Both the `[:tuple n :float]` shorthand and the canonical map are
+  accepted, because a combinator may see a voice before or after the linker."
+  [voice]
+  (let [return-type (:return-type voice)]
+    (cond
+      (and (vector? return-type) (= :tuple (first return-type)))
+      (second return-type)
+      (and (map? return-type) (= :tuple (:type return-type)))
+      (:count return-type)
+      :else nil)))
+
+(defn- value-returning!
+  "Refuse a process-shaped (`:return-type :void`) definition: it writes buffers
+  instead of returning a value, so a value combinator has nothing to transform.
+  The low-level `with-buffers` surface is not a combinator's input (N6/R7d)."
+  [combinator voice]
+  (when (= :void (:return-type voice))
+    (throw (ex-info (str combinator " needs a value-returning DSP definition")
+                    {:combinator combinator
+                     :voice (graph/definition-id voice)})))
+  voice)
+
+(defn- sum-tuples
+  "A body summing the tuple-returning `calls` component-wise: bind each call to a
+  fresh local (so `nth` can read its lanes) and add lane by lane. The calls keep
+  their own call sites, and therefore their own state partitions (D19)."
+  [calls width]
+  (let [names (mapv (fn [_] (names/fresh "tuple")) calls)]
+    (list 'let
+          (vec (mapcat vector names calls))
+          (mapv (fn [lane]
+                  (reduce (fn [left right] (list '+ left right))
+                          (mapv #(list 'nth % lane) names)))
+                (range width)))))
+
+(defn- sum-scalars
+  "A body summing the scalar-returning `calls`, left to right."
+  [calls]
+  (reduce (fn [left right] (list '+ left right)) calls))
+
 (defn smooth
   "Return `voice` with `control` one-pole smoothed by `amount` per frame.
 
@@ -100,6 +143,7 @@
   ([voice {:keys [gate] :or {gate 'gate}}]
    (when-not (and (map? voice) (= :function (:dsp/kind voice)))
      (throw (ex-info "guard expects a DSP definition value" {:voice voice})))
+   (value-returning! 'guard voice)
    (let [gate (control-name gate)
          index (control-index voice gate)]
      (when-not index
@@ -111,38 +155,15 @@
            live (names/fresh "live")
            open (list 'or live (list '> gate (literals/float-literal 0.0)))
            call (graph/definition-call voice params)
-           ;; A process-shaped voice writes its own `:output` *region*, not a
-           ;; return value, so there is no value to select between (F2, D57). It
-           ;; is called through `with-buffers` to bind the region it writes, then
-           ;; those channels are forwarded to this wrapper's own `:output`; a
-           ;; closed slot must *zero* every channel, or a reset slot's last block
-           ;; leaks into `poly`'s sum. A module-shaped voice keeps the scalar
-           ;; select.
-           process? (= :void (:return-type voice))
-           channels (when process? (get-in voice [:process :channels]))
-           _ (when (and process? (not (and (integer? channels) (pos? channels))))
-               (throw (ex-info
-                       (str "a guarded process-shaped voice must declare"
-                            " :process :channels")
-                       {:voice (graph/definition-id voice)})))
-           then-branch
-           (if process?
-             (list* 'do
-                    (list 'with-buffers :guarded call)
-                    (mapv (fn [channel]
-                            (list 'buffer-store :output channel 0
-                                  (list 'buffer-load :guarded channel 0)))
-                          (range channels)))
-             call)
-           else-branch
-           (if process?
-             (list* 'do
-                    (mapv (fn [channel]
-                            (list 'buffer-store :output channel 0
-                                  (literals/float-literal 0.0)))
-                          (range channels)))
-             (literals/float-literal 0.0))
-           body (list 'if open then-branch else-branch)]
+           ;; A voice returns a scalar or a tuple, so a closed slot selects a
+           ;; value: a tuple of zeros of the voice's width, or zero (N6). There
+           ;; is no region to bind and no buffer to write -- a voice that writes
+           ;; buffers is the low-level `with-buffers` surface, not a voice.
+           width (tuple-width voice)
+           else-branch (if width
+                         (vec (repeat width (literals/float-literal 0.0)))
+                         (literals/float-literal 0.0))
+           body (list 'if open call else-branch)]
        (assoc (graph/derived-definition voice body)
               :state [{:name live :type :boolean :init false :next open}])))))
 
@@ -163,6 +184,7 @@
   [voice {:keys [count detune gain] :or {count 2 detune 20.0 gain 1.0}}]
   (when-not (and (map? voice) (= :function (:dsp/kind voice)))
     (throw (ex-info "unison expects a DSP definition value" {:voice voice})))
+  (value-returning! 'unison voice)
   (let [params (vec (:params voice))
         index (control-index voice 'detune)]
     (when-not index
@@ -182,10 +204,25 @@
                                   param))
                               params))
           calls (mapv (fn [offset] (graph/definition-call voice (args offset))) offsets)
-          mixed (reduce (fn [left right] (list '+ left right)) calls)
-          body (if (= 1.0 (double gain))
-                 mixed
-                 (list '* (literals/float-literal (double gain)) mixed))]
+          width (tuple-width voice)
+          gain-literal (literals/float-literal (double gain))
+          scale (fn [expr]
+                  (if (= 1.0 (double gain))
+                    expr
+                    (list '* gain-literal expr)))
+          ;; A tuple voice is summed component-wise, each copy bound to a local so
+          ;; `nth` can read its lanes (N6). A scalar voice is summed directly.
+          body
+          (if width
+            (let [names (mapv (fn [_] (names/fresh "unison")) calls)]
+              (list 'let
+                    (vec (mapcat vector names calls))
+                    (mapv (fn [lane]
+                            (scale
+                             (reduce (fn [left right] (list '+ left right))
+                                     (mapv #(list 'nth % lane) names))))
+                          (range width))))
+            (scale (reduce (fn [left right] (list '+ left right)) calls)))]
       (-> (graph/derived-definition voice body)
           (assoc :doc (str "unison of " (graph/definition-id voice)))))))
 
@@ -199,6 +236,7 @@
   ([voice effect]
    (through voice effect nil))
   ([voice effect arguments]
+   (value-returning! 'through voice)
    (let [effect-params (vec (rest (graph/parameter-symbols effect)))
          arguments (mapv graph/normalize-control-argument
                          (or arguments effect-params))]
@@ -207,15 +245,20 @@
                        {:effect (graph/definition-id effect)
                         :parameters effect-params
                         :arguments arguments})))
-     (graph/derived-definition
-      voice
-      (apply list (graph/definition-id effect)
-             (graph/definition-call voice (graph/parameter-symbols voice))
-             arguments)))))
+     (-> (graph/derived-definition
+          voice
+          (apply list (graph/definition-id effect)
+                 (graph/definition-call voice (graph/parameter-symbols voice))
+                 arguments))
+         ;; The effect travels too, so an anonymous `dsp/fn` effect links the
+         ;; same way a Var does (D37).
+         (update :dsp/dependencies assoc (graph/definition-id effect) effect)))))
 
 (defn mix
   "Sum the voices `a` and `b`, which must share the same parameters in order."
   [a b]
+  (value-returning! 'mix a)
+  (value-returning! 'mix b)
   (let [params-a (graph/parameter-symbols a)
         params-b (graph/parameter-symbols b)]
     (when-not (= params-a params-b)
@@ -224,12 +267,21 @@
                        :right (graph/definition-id b)
                        :left-parameters params-a
                        :right-parameters params-b})))
-    (-> (graph/derived-definition
-         a
-         (list '+
-               (graph/definition-call a params-a)
-               (graph/definition-call b params-a)))
-        (update :dsp/dependencies assoc (graph/definition-id b) b))))
+    (let [width-a (tuple-width a)
+          width-b (tuple-width b)]
+      (when-not (= width-a width-b)
+        (throw (ex-info "mix needs two voices of the same width"
+                        {:left (graph/definition-id a)
+                         :right (graph/definition-id b)
+                         :left-width width-a :right-width width-b})))
+      (-> (graph/derived-definition
+           a
+           (let [calls [(graph/definition-call a params-a)
+                        (graph/definition-call b params-a)]]
+             (if width-a
+               (sum-tuples calls width-a)
+               (sum-scalars calls))))
+          (update :dsp/dependencies assoc (graph/definition-id b) b)))))
 
 (defn sum
   "Sum a non-empty sequence of voices that share one interface."
@@ -250,50 +302,45 @@
   them. Variable capacity, stealing, and tails are the pool's job, running
   `count` kernels."
   [voice options]
-  (let [{:keys [count per-slot] :or {per-slot [:gate :note]}}
+  (let [{:keys [count per-slot control-bindings]
+         :or {per-slot [:gate :note]}}
         (if (map? options) options {:count options})]
     (when-not (and (integer? count) (pos? count))
       (throw (ex-info "poly needs a positive voice count" {:count count})))
+    (value-returning! 'poly voice)
     (when-not (false? (:input (:process voice)))
       (throw (ex-info "poly needs a generator voice (`:input false`)"
                       {:voice (graph/definition-id voice)})))
     (let [per-slot (set (map control-name per-slot))
+          ;; A binding may be a bare mode keyword or a keyword-keyed map, and
+          ;; `poly` reads a binding's `:mode`, so both are folded to the
+          ;; normalized shape first (N7).
+          control-bindings (descriptor/normalize-control-bindings control-bindings)
+          declared-bindings (descriptor/normalize-control-bindings
+                             (get-in voice [:options :control-bindings]))
           params (graph/parameter-symbols voice)
           shared (vec (remove per-slot params))
           slot-params (vec (filter per-slot params))
-          ;; The voice's control *declarations* -- `:shared`, a lane, a default,
-          ;; the smoothing mode -- travel with the names, or a fused interface is
-          ;; not the voice's interface: a shared control would arrive as an
-          ;; ordinary scalar and a declared default would be lost (D50). The mode
-          ;; travels as a *declaration* only: this definition's body calls the
-          ;; voice, so the voice is what ramps the control (F1), which
-          ;; `derived-definition` records as `:dsp/forwarded-controls`.
+          ;; How each control is bound is a compile-time decision (N7), so `poly`
+          ;; needs the caller's `:control-bindings` to expand a per-slot control
+          ;; correctly: a lane belongs to the control, so every slot's copy names
+          ;; the same base lane and reads it from its own slice (F4).
           declarations (into {}
                              (map (fn [control] [(control-name control) control]))
                              (get-in voice [:process :controls]))
-          declaration (fn [param] (get declarations param))
+          binding (fn [param]
+                    (or (get control-bindings param)
+                        (get declared-bindings param)))
           _ (doseq [param slot-params]
-              (let [declared (declaration param)]
-                (when (:shared declared)
-                  (throw (ex-info (str "poly cannot expand a shared control per"
-                                       " slot: it is one region for the whole"
-                                       " process")
-                                  {:control param :per-slot (vec (sort per-slot))})))))
+              (when (= :shared (:mode (binding param)))
+                (throw (ex-info (str "poly cannot expand a shared control per"
+                                     " slot: it is one region for the whole"
+                                     " process")
+                                {:control param :per-slot (vec (sort per-slot))}))))
           declared-control (fn [param name]
-                             (if-let [declared (declaration param)]
+                             (if-let [declared (declarations param)]
                                (assoc declared :name name)
                                {:name name}))
-          ;; A lane belongs to the *control*, and expanding a control per slot does
-          ;; not make the slots' lanes different lanes: they are one lane read from
-          ;; the slice each slot's call site is (F4). The expanded declaration
-          ;; names the lane it carries, so the entry lays out one lane per base
-          ;; control rather than one per slot.
-          slot-control (fn [param slot]
-                         (let [name (symbol (str (name param) "_" slot))
-                               declared (declared-control param name)]
-                           (cond-> declared
-                             (or (:lane declared) (:has-lane declared))
-                             (assoc :lane-name param))))
           slots (mapv (fn [slot]
                         (mapv (fn [param]
                                 (if (per-slot param)
@@ -302,53 +349,47 @@
                               params))
                       (range count))
           calls (mapv #(graph/definition-call voice %) slots)
-          ;; A process-shaped voice (`:return-type :void`) writes its own `:output`
-          ;; rather than returning a sample, so its copies cannot simply be summed
-          ;; as values. Each call owns a per-slot *region* (`with-buffers`, D57),
-          ;; and the fused body sums the regions into `:output`, one channel at a
-          ;; time (F2). A module-shaped voice keeps the scalar sum.
-          process? (= :void (:return-type voice))
-          body
-          (if process?
-            (let [channels (get-in voice [:process :channels])]
-              (when-not (and (integer? channels) (pos? channels))
-                (throw (ex-info (str "a fusable process-shaped voice must declare"
-                                     " :process :channels")
-                                {:voice (graph/definition-id voice)})))
-              (let [region (fn [slot] (keyword (str "slot-" slot)))
-                    mix (fn [channel]
-                          (reduce (fn [left right] (list '+ left right))
-                                  (mapv (fn [slot]
-                                          (list 'buffer-load (region slot) channel 0))
-                                        (range count))))]
-                (list* 'do
-                       (concat
-                        (mapv (fn [slot call]
-                                (list 'with-buffers (region slot) call))
-                              (range count) calls)
-                        (mapv (fn [channel]
-                                (list 'buffer-store :output channel 0 (mix channel)))
-                              (range channels))))))
-            (reduce (fn [left right] (list '+ left right)) calls))
+          ;; A voice returns a scalar or a tuple, so its copies are summed as
+          ;; values: a tuple component-wise, each slot in its own call site (N6),
+          ;; a scalar directly.
+          body (if-let [width (tuple-width voice)]
+                 (sum-tuples calls width)
+                 (sum-scalars calls))
           names (vec (concat shared
                              (mapcat (fn [slot]
                                        (mapv #(symbol (str (name %) "_" slot)) slot-params))
-                                     (range count))))]
-      (assoc (graph/derived-definition
-              voice
-              body
-              {:params names
-               :controls (vec (concat (mapv (fn [param] (declared-control param param))
-                                            shared)
-                                      (mapcat (fn [slot]
-                                                (mapv #(slot-control % slot) slot-params))
-                                              (range count))))})
-             ;; One entry, `count` voices: the lane region is the entry's, so it
-             ;; holds one slice per voice and each call site reads its own (F4).
-             ;; A lane is per voice by definition, so a single slice shared by
-             ;; every slot is not a missing feature but a wrong answer -- the
-             ;; slots would take turns overwriting one automation.
-             :dsp/lane-slots count))))
+                                     (range count))))
+          ;; The expanded interface's bindings: a hoisted control keeps its mode,
+          ;; and a per-slot copy names the one base lane its control carries and
+          ;; the slice its own call site is.
+          expanded-bindings
+          (into {}
+                (concat
+                 (keep (fn [param]
+                         (when-let [b (binding param)] [param b]))
+                       shared)
+                 (mapcat (fn [slot]
+                           (keep (fn [param]
+                                   (when-let [b (binding param)]
+                                     (let [name (symbol (str (name param) "_" slot))]
+                                       (if (contains? #{:lane :additive-lane} (:mode b))
+                                         [name (assoc b
+                                                      :lane (or (:lane b) param)
+                                                      :slot slot)]
+                                         [name b]))))
+                                 slot-params))
+                         (range count))))]
+      (-> (graph/derived-definition
+           voice
+           body
+           {:params names
+            :controls (vec (concat (mapv (fn [param] (declared-control param param))
+                                         shared)
+                                   (mapcat (fn [slot]
+                                             (mapv #(declared-control % (symbol (str (name %) "_" slot)))
+                                                   slot-params))
+                                           (range count))))})
+          (assoc-in [:options :control-bindings] expanded-bindings)))))
 
 (defn share
   "Return `voice` with its output evaluated once and bound to a fresh local;

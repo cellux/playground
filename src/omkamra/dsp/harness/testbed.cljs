@@ -201,12 +201,19 @@
 
 (defn- port-buffer
   "One audio port for one block: a flat buffer for a mono process, one buffer per
-  channel for a multi-channel one — the shape every adapter checks."
-  [plan precision values]
-  (if (= 1 (long (or (:channels plan) 1)))
+  channel for a multi-channel one — the shape every adapter checks. The channel
+  count is passed in because the input and output widths are independent
+  (N6/R7e): a mono->stereo process takes one channel and returns two."
+  [channels precision values]
+  (if (= 1 (long (or channels 1)))
     (real-array precision values)
     (into-array (map (fn [_] (real-array precision values))
-                     (range (:channels plan))))))
+                     (range channels)))))
+
+(defn- input-buffer
+  "The process's input port for one block, sized by the plan's input width."
+  [plan precision values]
+  (port-buffer (long (or (:input-channels plan) 1)) precision values))
 
 (defn- port-output
   "The port buffer a target returned, in the plan's shape: a vector of samples for
@@ -229,12 +236,13 @@
                 "reset" (do (interpreter/reset-state! ir state) outputs)
                 "process" (let [samples (when input (decode-values input))
                                 region (lane-region plan precision lanes)
-                                out (port-buffer plan precision (repeat frames 0.0))]
+                                out (port-buffer (:channels plan) precision
+                                                 (repeat frames 0.0))]
                             (interpreter/process-context
                              ir (cond-> {:output out :frames frames
                                          :sample-rate sample-rate
                                          :controls controls :state state}
-                                  samples (assoc :input (port-buffer plan precision samples))
+                                  samples (assoc :input (input-buffer plan precision samples))
                                   region (assoc :lanes region)))
                             (conj outputs (port-output plan out)))))
             [] (:invocations plan))))
@@ -256,13 +264,14 @@
      ;; `samples` is nil for a generator (D23), whose kernel `process` takes no
      ;; input argument; the frame count always comes from the plan.
      :process (fn [samples frames controls lanes]
-                (let [out (port-buffer plan precision (repeat frames 0.0))
+                (let [out (port-buffer (:channels plan) precision
+                                       (repeat frames 0.0))
                       ;; Any number of lanes is one flat region, and the kernel
                       ;; takes it as one final argument.
                       region (lane-region plan precision lanes)]
                   (.apply process kernel
                           (to-array (concat (when samples
-                                              [(port-buffer plan precision samples)])
+                                              [(input-buffer plan precision samples)])
                                             [out frames catalog/sample-rate]
                                             controls
                                             (when region [region]))))
@@ -342,6 +351,7 @@
                       lanes-offset (region-offset layout :lanes)
                       width (if (= :f64 precision) 8 4)
                       channels (long (or (:channels plan) 1))
+                      input-channels (long (or (:input-channels plan) 1))
                       controls (decode-values (:controls plan))
                       ;; Lane bases are element offsets, so a byte position
                       ;; scales them by the element width.
@@ -382,10 +392,10 @@
                        "process"
                        (let [samples (when input (decode-values input))]
                          (when samples
-                           (if (= 1 channels)
+                           (if (= 1 input-channels)
                              (.set (input-view frames)
                                    (real-array precision samples))
-                             (doseq [channel (range channels)]
+                             (doseq [channel (range input-channels)]
                                (.set (input-view-at channel frames)
                                      (real-array precision samples)))))
                          (write-lanes! lanes frames)
@@ -2580,7 +2590,7 @@
                                                               (.-type @last-message))
                                                 :lastQueued (when @last-message
                                                               (.-queuedEvents
-                                                               @last-message))
+                                                               ^js @last-message))
                                                 ;; How many requests went
                                                 ;; unanswered is the measurement a
                                                 ;; failure here never had: the
@@ -2612,7 +2622,7 @@
 
                                  (and (= "ready" (.-type message))
                                       (= (count messages)
-                                         (.-queuedEvents message)))
+                                         (.-queuedEvents ^js message)))
                                  (do (js/clearTimeout timer)
                                      (js/clearInterval poll)
                                      (resolve message)))))))))]
@@ -2716,7 +2726,7 @@
                          (clojure.core/fn [{:keys [rendered failures report]}]
                            (let [expected (oracle 128)
                                  report-stats (when report
-                                                (js->clj (.-stats report)
+                                                (js->clj (.-stats ^js report)
                                                          :keywordize-keys true))]
                              {:target target
                               :diff (when rendered
@@ -2737,7 +2747,7 @@
                                                 [k (get report-stats k)
                                                  (get (:stats expected) k)])
                                               (sort (keys (:stats expected))))
-                              :voices (when report (.-voices report))
+                              :voices (when report (.-voices ^js report))
                               :oracle-voices (:voices expected)
                               :frames (when report (.-frames report))
                               :failures (or failures [])})))))))))))))
@@ -2863,17 +2873,17 @@
                                                             (:samples expected))
                               :counters (mapv (clojure.core/fn [k]
                                                 [k (get (when report
-                                                          (js->clj (.-stats report)
+                                                          (js->clj (.-stats ^js report)
                                                                    :keywordize-keys true))
                                                         k)
                                                  (get (:stats expected) k)])
                                               (sort (keys (:stats expected))))
-                              :voices (when report (.-voices report))
+                              :voices (when report (.-voices ^js report))
                               :oracle-voices (:voices expected)
                               :frames (when report (.-frames report))
                               :parameters parameters
                               :segments (when report
-                                          (some->> (.-segments report)
+                                          (some->> (.-segments ^js report)
                                                    js->clj
                                                    (filter (clojure.core/fn [[frame _]]
                                                              (< frame 1200)))
@@ -3092,7 +3102,7 @@
                                                   [k
                                                    (get (when (:report rendered)
                                                           (js->clj (.-stats
-                                                                    (:report rendered))
+                                                                    ^js (:report rendered))
                                                                    :keywordize-keys
                                                                    true))
                                                         k)
@@ -3111,7 +3121,7 @@
                                               (:samples expected))
                                              :counters (counters plain (:stats expected))
                                              :voices (when (:report plain)
-                                                       (.-voices (:report plain)))
+                                                       (.-voices ^js (:report plain)))
                                              :oracle-voices (:voices expected)
                                              :frames (when (:report plain)
                                                        (.-frames (:report plain)))
@@ -3127,7 +3137,7 @@
                                                       (:samples restarting))
                                       :counters (counters laned (:stats consuming))
                                       :voices (when (:report laned)
-                                                (.-voices (:report laned)))
+                                                (.-voices ^js (:report laned)))
                                       :oracle-voices (:voices consuming)
                                       :frames (when (:report laned)
                                                 (.-frames (:report laned)))
@@ -3424,7 +3434,7 @@
                                                    lanes dropped-lanes]}]
                            (let [expected (oracle)
                                  report-stats (when report
-                                                (js->clj (.-stats report)
+                                                (js->clj (.-stats ^js report)
                                                          :keywordize-keys true))]
                              {:target target
                               :diff (when rendered
@@ -3433,7 +3443,7 @@
                                                 [k (get report-stats k)
                                                  (get (:stats expected) k)])
                                               (sort (keys (:stats expected))))
-                              :voices (when report (.-voices report))
+                              :voices (when report (.-voices ^js report))
                               :oracle-voices (:voices expected)
                               :frames (when report (.-frames report))
                               :lanes (vec (sort lanes))
@@ -3677,7 +3687,7 @@
     (.postMessage (.-port node) #js {:type "status"})
     (-> (await (clojure.core/fn [message]
                  (and (= "ready" (.-type message))
-                      (= (count queued) (.-queuedEvents message))))
+                      (= (count queued) (.-queuedEvents ^js message))))
                "the timeline")
         (.then
          (clojure.core/fn [_]
@@ -3742,10 +3752,10 @@
                                   (.then
                                    (clojure.core/fn [_]
                                      {:snapshot-before
-                                      (reader/read-string (.-edn snapshot))
+                                      (reader/read-string (.-edn ^js snapshot))
                                       :snapshot-after
-                                      (reader/read-string (.-edn after))
-                                      :stats (reader/read-string (.-edn stats))
+                                      (reader/read-string (.-edn ^js after))
+                                      :stats (reader/read-string (.-edn ^js stats))
                                       :reset? true
                                       :destroy? true}))))))))))))))))
 
@@ -4590,7 +4600,6 @@
   kernel, from the served bundle: the runtime plan and the modulation matrix."
   [bundle kernel]
   (reference/new-host (pool/voice-pool (:runtime bundle) kernel)
-                      (:control-plan (:runtime bundle))
                       (:routes bundle)))
 
 (defn- reference-bus-controls
@@ -4606,18 +4615,19 @@
 
 (defn- render-reference-block
   "One block through the reference host: publish the matrix's modulated controls,
-  render the pool, run each channel's bus in place, and return the channel
-  vectors."
-  [host buses channels bus-runner bus-controls frames]
-  (let [block (planar-block channels frames)]
+  render the pool into a scratch block of the *pool's* width, run the **one**
+  multi-channel bus over it, and return the output channel vectors (N2).
+
+  The pool and the bus have independent widths: a mono pool through a stereo bus
+  is the widened case, and it is the reason the bus reads a separate scratch
+  rather than the output."
+  [host bus bus-runner bus-controls channels bus-channels frames]
+  (let [scratch (render-block channels frames)
+        output (render-block bus-channels frames)]
     (reference/apply-modulation! host)
-    (pool/render! (:pool host) block frames 48000.0)
-    (dotimes [channel channels]
-      ((:run-bus! bus-runner) (nth buses channel)
-                              (aget block channel) (aget block channel)
-                              frames 48000.0 bus-controls))
-    (mapv (clojure.core/fn [channel] (vec (array-seq (aget block channel))))
-          (range channels))))
+    (pool/render! (:pool host) scratch frames 48000.0)
+    ((:run-bus! bus-runner) bus scratch output frames 48000.0 bus-controls)
+    (block->vectors output bus-channels)))
 
 (defn- play-reference-phrase
   "Run `events` through a fresh reference host over `kernel`, plus the post-mix
@@ -4628,8 +4638,9 @@
   [bundle kernel bus-runner bus-controls events]
   (let [host (reference-host bundle kernel)
         channels (long (get-in bundle [:voice-abi :channels :count]))
-        buses (mapv (clojure.core/fn [_] ((:create-bus bus-runner)))
-                    (range channels))]
+        bus-channels (long (or (get-in bundle [:bus-abi :channels :count])
+                               channels))
+        bus ((:create-bus bus-runner))]
     (channel-concat
      (reduce
       (clojure.core/fn [blocks [event & args]]
@@ -4640,8 +4651,9 @@
                           blocks)
           :pan (do (reference/set-pan! host (first args) (second args)) blocks)
           :render (conj blocks
-                        (render-reference-block host buses channels bus-runner
-                                                bus-controls (first args)))))
+                        (render-reference-block host bus bus-runner bus-controls
+                                                channels bus-channels
+                                                (first args)))))
       []
       events))))
 
@@ -4812,9 +4824,9 @@
 ;; ---------------------------------------------------------------------------
 ;;
 ;; A post-mix stage may declare a lane or a shared control exactly as a voice's
-;; may. The chain is one mono processor run once per output channel, so its
-;; regions are instrument-level: one lane region and one shared region for the
-;; whole instrument, handed to every channel's instance. The fixture voice renders
+;; may. The chain is one multi-channel processor (N2), so its regions are
+;; instrument-level: one lane region and one shared region for the whole
+;; instrument, read by the single instance. The fixture voice renders
 ;; exactly 1.0 while it sounds, so the samples *are* the chain's gain — a kernel
 ;; that never got the region renders silence, which no other check would notice.
 
@@ -4831,11 +4843,17 @@
   `region` is `[:lane values]` or `[:shared values]`, or nil to write nothing."
   [bundle kernel bus-runner region frames]
   (let [channels (long (or (get-in bundle [:voice-abi :channels :count]) 1))
+        bus-channels (long (or (get-in bundle [:bus-abi :channels :count])
+                               channels))
         live (inst-program/instrument-pool
               {:bundle {:runtime (:runtime bundle)}
-               :bus {:abi (:bus-abi bundle)}}
+               :bus {:abi (:bus-abi bundle)}
+               ;; The program a browser builds from a served bundle is plain
+               ;; data; the host reads the chain's output width off it, exactly
+               ;; as `compile-instrument` would have stored it (N2).
+               :bus-channels bus-channels}
               {:kernel kernel :bus-kernel bus-runner})
-        block (render-block channels frames)]
+        block (render-block bus-channels frames)]
     (when region
       (let [[kind values] region]
         (if (= :lane kind)
@@ -4843,7 +4861,7 @@
           ((:write-shared! bus-runner) "post-amount" values))))
     (inst-program/note-on! live 60 1.0)
     (inst-program/render! live block frames)
-    (block->vectors block channels)))
+    (block->vectors block bus-channels)))
 
 (defn- check-bus-region
   "H2: read one of the chain's own regions back through a browser kernel.
@@ -6036,7 +6054,7 @@
                                 (.then (fn [r] [r])))))
 ;; The post-mix chain's own regions (H2): the chain is one processor run once
 ;; per channel, so its lane and shared regions are instrument-level, written once
-;; and read by every channel's instance.
+;; and read by the one instance.
 
                    (when (selected? selection "JavaScript post-mix")
                      (fn [] (javascript-bus-region-test)))
@@ -6547,7 +6565,13 @@
                             (let [channels (long (or (get-in (:abi artifact)
                                                              [:channels :count])
                                                      1))
-                                  input-channels (count (:inputs (:abi artifact)))
+                                  ;; The input's *channel* count, not the buffer
+                                  ;; count: 0 for a generator, else per direction
+                                  ;; (N6/R7e).
+                                  input-channels (long
+                                                  (or (get-in (:abi artifact)
+                                                              [:inputs 0 :channels])
+                                                      0))
                                   loop (adapter-loop processor channels input-channels)
                                   stage (assoc loop
                                                :target target

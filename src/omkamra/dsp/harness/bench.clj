@@ -55,6 +55,7 @@
             [omkamra.dsp.harness.conformance :as conformance]
             [omkamra.dsp.harness.fixtures :as fixtures]
             [omkamra.dsp.hosts.jvm :as hosts]
+            [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.synth.bundle :as bundle]
             [omkamra.dsp.synth.pool :as pool])
   (:import [java.util Arrays]))
@@ -689,8 +690,8 @@
         meter (fixtures/thread-allocation-meter)
         run (fn [blocks]
               (dotimes [_ blocks]
-                (dsp/process-unchecked! artifact input output sensor-frames 48000.0
-                                        float-controls int-controls)))
+                (instance-jvm/process-unchecked! artifact input output sensor-frames 48000.0
+                                                 float-controls int-controls)))
         noop (fn [blocks]
                (dotimes [_ blocks]
                  (fixtures/raw-process-noop artifact input output sensor-frames 48000.0

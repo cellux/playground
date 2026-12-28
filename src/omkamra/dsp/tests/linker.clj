@@ -2,7 +2,15 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
-            [omkamra.dsp.harness.fixtures :refer [call-fixture-chain]]))
+            [omkamra.dsp.harness.fixtures :refer [call-fixture-chain]]
+            [omkamra.dsp.library.delay]
+            [omkamra.dsp.library.effect]
+            [omkamra.dsp.linker :as linker]))
+
+;; A self-recursive definition: the macro must not name it as its own
+;; dependency, so the cycle is caught at link time (N1/R6b).
+(omkamra.dsp/defn self-recursive [sample]
+  (self-recursive sample))
 
 (deftest links-ordinary-calls
   (let [unit (dsp/link #'call-fixture-chain)
@@ -42,6 +50,96 @@
         unit (dsp/link entry {:definitions {'dsp.anonymous/helper helper}})]
     (is (= ['dsp.anonymous/helper 'dsp.anonymous/entry] (:order unit)))
     (is (= (float 6.0) (dsp/invoke (dsp/compile unit) 2.0)))))
+
+(deftest captured-definitions-name-their-external-dependencies
+  ;; N1/R6b: a static definition carries the external definitions it references,
+  ;; so a ClojureScript build can reach them without a manual `:definitions`
+  ;; map. On the JVM each reference is a Var.
+  (let [dependencies (get-in @#'omkamra.dsp.library.effect/stereo-spread
+                             [:dsp/dependencies])]
+    (is (contains? dependencies 'omkamra.dsp.library.delay/delay-line)
+        "a cross-namespace callee is named")
+    (is (contains? dependencies 'omkamra.dsp.library.effect/stereo-pair)
+        "a struct-typed return reference is named")
+    (is (every? var? (vals dependencies))
+        "the JVM emits Vars, so a redefinition is seen live"))
+  (is (nil? (:dsp/dependencies @#'self-recursive))
+      "a self-reference is never its own dependency"))
+
+(deftest a-cyclic-captured-definition-fails-at-link-time
+  ;; Because the self-reference is not a dependency, the failure is the linker's
+  ;; `:cyclic-dependency`, not an unbound Var at definition time.
+  (let [error (try (dsp/link #'self-recursive) nil
+                   (catch clojure.lang.ExceptionInfo error error))]
+    (is (= :cyclic-dependency (-> error ex-data :dsp/error)))))
+
+(deftest external-dependencies-exclude-locals-and-field-access
+  (testing "a `let`-bound record value read in call position is not a call"
+    (is (= {'dsp.proj/make-pair 'dsp.proj/make-pair}
+           (linker/external-dependencies
+            {:dsp/kind :function :name 'project :params '[sample]
+             :return-type :float
+             :body '[(let [pair (make-pair sample)] (pair :left))]
+             :source {:namespace 'dsp.proj}
+             :resolution {:aliases {} :refers {}}}))))
+  (testing "a language symbol and a parameter are not calls"
+    (is (empty? (linker/external-dependencies
+                 {:dsp/kind :function :name 'arith :params '[sample]
+                  :return-type :float
+                  :body '[(+ sample 1.0)]
+                  :source {:namespace 'dsp.arith}
+                  :resolution {:aliases {} :refers {}}})))))
+
+(deftest external-dependencies-respect-lexical-scope
+  ;; N1/R6b: a `let` binds only its own body, so a *sibling* branch that calls an
+  ;; external definition of the same name still names a dependency -- omitting it
+  ;; would leave a static ClojureScript build without it. The flat collection
+  ;; this replaces called every `let` name lexical everywhere.
+  (is (= {'dsp.scope/foo 'dsp.scope/foo
+          'dsp.scope/helper 'dsp.scope/helper}
+         (linker/external-dependencies
+          {:dsp/kind :function :name 'scoped :params '[sample]
+           :return-type :float
+           :body '[(if sample
+                     (let [foo 1.0] (* foo sample))
+                     (helper (foo sample)))]
+           :source {:namespace 'dsp.scope}
+           :resolution {:aliases {} :refers {}}}))
+      "`foo` is bound on one branch only, so the other branch's call is external")
+  (testing "a local used as a value is still not a dependency"
+    (is (empty? (linker/external-dependencies
+                 {:dsp/kind :function :name 'local-value :params '[sample]
+                  :return-type :float
+                  :body '[(let [scaled (* 2.0 sample)] (+ scaled scaled))]
+                  :source {:namespace 'dsp.local}
+                  :resolution {:aliases {} :refers {}}}))))
+  (testing "a sequential `let` init sees the bindings before it, not after"
+    (is (= {'dsp.seq/helper 'dsp.seq/helper}
+           (linker/external-dependencies
+            {:dsp/kind :function :name 'sequential :params '[sample]
+             :return-type :float
+             :body '[(let [a (helper sample) b a] (+ a b))]
+             :source {:namespace 'dsp.seq}
+             :resolution {:aliases {} :refers {}}})))))
+
+(deftest a-supplied-struct-is-inlined
+  ;; A struct reached only through `:definitions` (not the JVM's namespace
+  ;; lookup) must still resolve, so a carried `:dsp/dependencies` struct entry
+  ;; works on the browser (N1/R6b).
+  (let [struct {:dsp/kind :struct
+                :name 'one-pole-state
+                :fields [{:name :previous :type :float :init 0.0}]
+                :source {:namespace 'dsp.struct}}
+        entry {:dsp/kind :function :name 'use-struct :params '[sample]
+               :state [{:name 'history :struct 'one-pole-state}]
+               :body ['(:previous history)]
+               :source {:namespace 'dsp.struct}}
+        unit (dsp/link entry {:definitions {'dsp.struct/one-pole-state struct}})
+        normalized (get-in unit [:definitions 'dsp.struct/use-struct])]
+    (is (= 'dsp.struct/one-pole-state (get-in normalized [:state 0 :struct-name])))
+    (is (= [{:name :previous :type :float :init 0.0}]
+           (get-in normalized [:state 0 :fields])))
+    (is (= ['dsp.struct/use-struct] (:order unit)))))
 
 (deftest linker-diagnostics
   (testing "missing calls retain definition source and form path"

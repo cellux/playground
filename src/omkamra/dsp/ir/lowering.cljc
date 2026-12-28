@@ -177,7 +177,7 @@
 
 (declare lower-value lower-form lower-forms array-form? array-declaration
          lower-place-store! reject-constant-store! rebase-slots rebase-records
-         record-leaves lower-record-value
+         record-leaves tuple-param? lower-record-value value-record-binding
          process-buffers process-input? audio-channels-in annotate-buffer-channeling
          lane-frame-capacity process-diagnostics)
 
@@ -559,84 +559,157 @@
           statements (concat (:statements condition)
                              (when declaration [declaration])
                              [statement])]
-      (case type
-        :never {:statements (vec statements) :value nil :type :never}
-        :void (void-fragment statements)
-        ;; A record value is a set of locals, so it must come straight from a
-        ;; module call bound in a let, not be selected between by an `if`.
-        :record (fail "DSP record values cannot be produced by an if"
-                      {:form form})
-        (fragment statements
-                  {:op :local :name (:name result-local) :type type})))))
+      (if (= :record type)
+        ;; A record/tuple value is a set of leaves, so an `if` over one joins the
+        ;; branches lane by lane: one scalar local per leaf, assigned in each
+        ;; branch, and a record built from them afterward (N6/R7b).
+        (let [then-leaves (vec (:record-leaves (:value then-fragment)))
+              else-leaves (vec (:record-leaves (:value else-fragment)))
+              shape (fn [leaves] (mapv (juxt :path :type) leaves))]
+          (when-not (= (shape then-leaves) (shape else-leaves))
+            (fail "DSP if branches must return matching record or tuple shapes"
+                  {:form form :then (shape then-leaves) :else (shape else-leaves)}))
+          (let [join-locals (mapv (fn [leaf] (fresh-local! env "if_result" (:type leaf)))
+                                  then-leaves)
+                declarations (mapv (fn [local]
+                                     {:op :declare :name (:name local)
+                                      :type (:type local)})
+                                   join-locals)
+                join-branch
+                (fn [fragment]
+                  (let [value (:value fragment)
+                        [branch-statements record-expression]
+                        (if (= :local (:op value))
+                          [(vec (:statements fragment)) value]
+                          (let [local (fresh-local! env "if_record" :record)]
+                            [(conj (vec (:statements fragment))
+                                   {:op :declare :name (:name local)
+                                    :type :record :init value})
+                             {:op :local :name (:name local) :type :record}]))]
+                    (block
+                     (into branch-statements
+                           (mapv (fn [local leaf]
+                                   {:op :assign
+                                    :name (:name local)
+                                    :type (:type local)
+                                    :value {:op :project
+                                            :value record-expression
+                                            :path (:path leaf)
+                                            :type (:type leaf)}
+                                    :effects #{:write-local}})
+                                 join-locals then-leaves)))))
+                statement {:op :if
+                           :condition (:value condition)
+                           :then (join-branch then-fragment)
+                           :else (join-branch else-fragment)}
+                joined (concat (:statements condition) declarations [statement])]
+            (fragment (vec joined)
+                      {:op :record
+                       :type :record
+                       :record-leaves (mapv #(select-keys % [:path :type]) then-leaves)
+                       :values (mapv (fn [local]
+                                       {:op :local :name (:name local) :type (:type local)})
+                                     join-locals)})))
+        (case type
+          :never {:statements (vec statements) :value nil :type :never}
+          :void (void-fragment statements)
+          (fragment statements
+                    {:op :local :name (:name result-local) :type type}))))))
 
 (defn- lower-let
   [form env]
-  (let [[_ bindings & body] form]
-    (when-not (vector? bindings)
+  (let [[_ raw-bindings & body] form]
+    (when-not (vector? raw-bindings)
       (fail "DSP let bindings must be a vector" {:form form}))
-    (when (odd? (count bindings))
+    (when (odd? (count raw-bindings))
       (fail "DSP let bindings require name/value pairs" {:form form}))
     (when-not (seq body)
       (fail "DSP let requires a body" {:form form}))
-    (loop [pairs (partition 2 bindings)
-           env env
-           statements []]
-      (if-let [[[name init-form] & remaining] (seq pairs)]
-        (do
-          (when-not (valid-name? name)
-            (fail "DSP local name must be a symbol" {:form form :name name}))
-          (when (contains? (:bindings env) name)
-            (fail "DSP local names cannot shadow an in-scope binding"
-                  {:form form :name name}))
-          (if (array-form? init-form)
-            (let [binding (array-declaration env name init-form)]
-              (recur remaining
-                     (assoc-in env [:bindings name] binding)
-                     statements))
-            (let [init (lower-value init-form env)]
-              (cond
-                (= :array-ref (:op (:value init)))
+    ;; A tuple destructuring pattern `[a b]` binds a temporary to the tuple and
+    ;; each name to one lane read of it (N6). Rewriting here keeps the binding
+    ;; loop, and `nth`'s bounds check, the single path.
+    ;;
+    ;; A symbol init already names the tuple, so no temporary is needed -- and a
+    ;; tuple *parameter* must not get one: its storage is the flattened lane
+    ;; parameters, so a temporary bound to the parameter's own name would name a
+    ;; local with no slot (N6/D13).
+    (let [lane-reads (fn [source name]
+                       (mapcat (fn [index element]
+                                 [element (list 'nth source index)])
+                               (range) name))
+          bindings (vec (mapcat (fn [[name init]]
+                                  (cond
+                                    (not (vector? name)) [name init]
+                                    (symbol? init) (lane-reads init name)
+                                    :else (let [tmp (names/fresh "tuple")]
+                                            (into [tmp init]
+                                                  (lane-reads tmp name)))))
+                                (partition 2 raw-bindings)))]
+      (loop [pairs (partition 2 bindings)
+             env env
+             statements []]
+        (if-let [[[name init-form] & remaining] (seq pairs)]
+          (do
+            (when-not (valid-name? name)
+              (fail "DSP local name must be a symbol" {:form form :name name}))
+            (when (contains? (:bindings env) name)
+              (fail "DSP local names cannot shadow an in-scope binding"
+                    {:form form :name name}))
+            (if (array-form? init-form)
+              (let [binding (array-declaration env name init-form)]
+                (recur remaining
+                       (assoc-in env [:bindings name] binding)
+                       statements))
+              (let [init (lower-value init-form env)]
+                (cond
+                  (= :array-ref (:op (:value init)))
                 ;; A place alias: a compile-time name for an existing array.
-                (let [ref (:value init)
-                      local {:name name :kind :place
-                             :region (:region ref) :base (:base ref)
-                             :element (:element ref) :size (:size ref)
-                             :type :array}]
-                  (recur remaining
-                         (assoc-in env [:bindings name] local)
-                         (into statements (:statements init))))
+                  (let [ref (:value init)
+                        local {:name name :kind :place
+                               :region (:region ref) :base (:base ref)
+                               :element (:element ref) :size (:size ref)
+                               :type :array}]
+                    (recur remaining
+                           (assoc-in env [:bindings name] local)
+                           (into statements (:statements init))))
 
-                (= :record (:type (:value init)))
+                  (= :record (:type (:value init)))
                 ;; A record value (multi-output) is one local per leaf: the
                 ;; interpreter holds a map, the backends split it when inlining.
-                (let [value (:value init)
-                      ir-name (unique-local-name env name)
-                      local {:name ir-name :type :record :kind :record-value
-                             :record-leaves (:record-leaves value)}
-                      declaration {:op :declare
-                                   :name ir-name
-                                   :type :record
-                                   :init value}]
-                  (swap! (:locals env) conj (select-keys local [:name :type]))
-                  (recur remaining
-                         (assoc-in env [:bindings name] local)
-                         (into statements (concat (:statements init) [declaration]))))
+                ;; A record *expression* carries its leaves; a tuple parameter
+                ;; bound in the environment does not, so its leaves are read back
+                ;; from the binding it names (N6/D13).
+                  (let [value (:value init)
+                        leaves (or (:record-leaves value)
+                                   (some-> (value-record-binding env (:name value))
+                                           :record-leaves))
+                        ir-name (unique-local-name env name)
+                        local {:name ir-name :type :record :kind :record-value
+                               :record-leaves leaves}
+                        declaration {:op :declare
+                                     :name ir-name
+                                     :type :record
+                                     :init value}]
+                    (swap! (:locals env) conj (select-keys local [:name :type]))
+                    (recur remaining
+                           (assoc-in env [:bindings name] local)
+                           (into statements (concat (:statements init) [declaration]))))
 
-                :else
-                (let [ir-name (unique-local-name env name)
-                      local {:name ir-name :type (:type init) :kind :local}
-                      declaration {:op :declare
-                                   :name ir-name
-                                   :type (:type init)
-                                   :init (:value init)}]
-                  (swap! (:locals env) conj (select-keys local [:name :type]))
-                  (recur remaining
-                         (assoc-in env [:bindings name] local)
-                         (into statements (concat (:statements init) [declaration]))))))))
-        (let [body-fragment (lower-forms body env)]
-          (assoc body-fragment
-                 :statements (into (vec statements)
-                                   (:statements body-fragment))))))))
+                  :else
+                  (let [ir-name (unique-local-name env name)
+                        local {:name ir-name :type (:type init) :kind :local}
+                        declaration {:op :declare
+                                     :name ir-name
+                                     :type (:type init)
+                                     :init (:value init)}]
+                    (swap! (:locals env) conj (select-keys local [:name :type]))
+                    (recur remaining
+                           (assoc-in env [:bindings name] local)
+                           (into statements (concat (:statements init) [declaration]))))))))
+          (let [body-fragment (lower-forms body env)]
+            (assoc body-fragment
+                   :statements (into (vec statements)
+                                     (:statements body-fragment)))))))))
 
 (defn- field-access
   "Recognize Clojure-style field access.
@@ -867,25 +940,6 @@
                    :index (:value index)
                    :value (:value value)
                    :effects #{:write-memory}}]))))))
-
-(defn- lane-access-form?
-  "True when a body form reads the lane region: with the `(lane control)`
-  accessor, or by naming a control that exists only as a lane, whose name *is*
-  the read.
-
-  A definition that does this needs the lane region handed to it: its own body
-  has no such region, and the offsets in it belong to the artifact's entry
-  process (F3, F4). The scan is on the *source* body because the region is an ABI
-  parameter of the definition, so it has to be known before lowering the body
-  that would discover it."
-  [form lane-names]
-  (cond
-    (seq? form) (or (= 'lane (first form)) (some #(lane-access-form? % lane-names) form))
-    (vector? form) (some #(lane-access-form? % lane-names) form)
-    (map? form) (some #(lane-access-form? % lane-names) (vals form))
-    (set? form) (some #(lane-access-form? % lane-names) form)
-    (symbol? form) (contains? lane-names form)
-    :else false))
 
 (defn- resolve-with-buffers
   "Resolve a `with-buffers` form against the linked modules.
@@ -1134,7 +1188,7 @@
       (fail (str (first form) " requires an array place and one integer index")
             {:form form}))
     (if-let [binding (record-array-binding env target)]
-      ;; `(aget voices i k)` — the terse spelling of `(field voices i :field k)`.
+      ;; `(aget voices i k)` — the terse spelling of `(get-field voices i :field k)`.
       (let [[record-index element-index & extra] arguments]
         (when (or (nil? element-index) extra)
           (fail "a record array's array access takes a record index and an element index"
@@ -1242,10 +1296,57 @@
             {:form form :record (:name binding) :field (vec path)
              :fields (mapv :path (:record-leaves binding))}))
     (fragment []
-              {:op :project
-               :value {:op :local :name (:name binding) :type :record}
-               :path (:path leaf)
-               :type (:type leaf)})))
+              (if-let [local (:local leaf)]
+                ;; A tuple *parameter* is passed as flattened lanes, so its leaf
+                ;; is already a local: no record value is materialized (N6).
+                {:op :local :name local :type (:type leaf)}
+                (if-let [expression (:expression leaf)]
+                  ;; A tuple *input* reads one buffer channel per lane, so its
+                  ;; leaf is the read itself (N6/R7e).
+                  expression
+                  {:op :project
+                   :value {:op :local :name (:name binding) :type :record}
+                   :path (:path leaf)
+                   :type (:type leaf)})))))
+
+(defn- lower-tuple-value
+  "Lower a tuple literal `[e0 e1 …]` into the same multi-output product a record
+  value is: one positional lane per element (N6). An empty tuple is refused."
+  [form env]
+  (when (empty? form)
+    (fail "DSP tuple values must contain at least one element" {:form form}))
+  (let [elements (mapv #(lower-value % env) form)]
+    (doseq [element elements]
+      (expect-type! :float (:value element) form))
+    (fragment (mapcat :statements elements)
+              {:op :record
+               :type :record
+               :record-leaves (mapv (fn [index] {:path [index] :type :float})
+                                    (range (count form)))
+               :values (mapv :value elements)})))
+
+(defn- lower-nth
+  "Lower the tuple reader `(nth t i)`: a constant, in-range lane projection.
+
+  `t` must name a tuple value: a `let`-bound tuple (or record), or a tuple
+  *parameter*, which is passed as flattened lanes (N6). The width is known at
+  compile time in either case."
+  [form env]
+  (let [[_ tuple-form index-form & extra] form]
+    (when (or (nil? tuple-form) (nil? index-form) extra)
+      (fail "DSP nth requires a tuple value and one index" {:form form}))
+    (when-not (and (integer? index-form) (not (neg? index-form)))
+      (fail "DSP nth index must be a constant non-negative integer"
+            {:form form :index index-form}))
+    (let [binding (and (symbol? tuple-form) (value-record-binding env tuple-form))]
+      (when-not binding
+        (fail "DSP nth requires a tuple bound in a let"
+              {:form form :tuple tuple-form}))
+      (let [leaves (:record-leaves binding)]
+        (when (>= index-form (count leaves))
+          (fail "DSP nth index is out of range"
+                {:form form :index index-form :count (count leaves)}))
+        (project-record-value form binding [index-form])))))
 
 (defn- field-selectors
   "Split field selectors into an optional record index, a field path, and an
@@ -1420,7 +1521,7 @@
   [form env]
   (let [[_ name & selectors] form]
     (when-not (symbol? name)
-      (fail "field requires a state record name" {:form form}))
+      (fail "get-field requires a state record name" {:form form}))
     (if-let [binding (value-record-binding env name)]
       (let [parsed (field-selectors form selectors)]
         (when (or (:record-index parsed) (:element-index parsed))
@@ -1484,111 +1585,150 @@
 (defn- lower-call
   [form env]
   (let [[_ function-id & arg-forms] form
-        signature (get-in env [:functions function-id])]
+        signature (get-in env [:functions function-id])
+        ;; The callee's *declared* parameters: a call is checked and flattened
+        ;; against these, and its ABI (`:params`) is the flattened lanes (N6).
+        declared (when signature (:declared signature))]
     (when-not (symbol? function-id)
       (fail "DSP call requires a resolved function ID" {:form form}))
     (when-not signature
       (fail "DSP call refers to an unknown linked function"
             {:form form :function-id function-id}))
-    (when-not (= (count (:params signature)) (count arg-forms))
+    (when-not (= (count declared) (count arg-forms))
       (fail "DSP call has the wrong number of arguments"
             {:form form :function-id function-id
-             :expected (count (:params signature)) :actual (count arg-forms)}))
-    (let [args (mapv #(lower-value %1 env) arg-forms)]
-      (doseq [[arg parameter] (map vector args (:params signature))]
-        (expect-type! (:type parameter) (:value arg) form))
-      ;; A callee with state gets a private partition at this call site (D19).
-      ;; The callee IR keeps zero-based state indices; the partition base is
-      ;; resolved relative to the enclosing module, and the rebased slots extend
-      ;; the enclosing arena.
-      (let [callee (get (:modules env) function-id)
-            partition-size (or (:state-size callee) 0)
+             :expected (count declared) :actual (count arg-forms)}))
+    (let [args (mapv #(lower-value %1 env) arg-forms)
+          ;; A tuple argument contributes one lane value per element. A record
+          ;; *expression* carries its lanes; a tuple *parameter* in flight is a
+          ;; record-valued local whose leaves are the flattened lane locals
+          ;; (N6/D13), so it is projected back into lane values.
+          tuple-lanes
+          (fn [form arg]
+            (let [value (:value arg)]
+              (or (seq (:values value))
+                  (when (= :local (:op value))
+                    (let [binding (get-in env [:bindings (:name value)])]
+                      (when (= :record-value (:kind binding))
+                        ;; A tuple parameter's leaves are lanes, a tuple input's
+                        ;; are this frame's buffer reads, and a nested call's are
+                        ;; projections — `project-record-value` knows all three, so
+                        ;; the argument contributes the same lanes it would if it
+                        ;; were read one element at a time.
+                        (seq (mapv (fn [leaf]
+                                     (:value (project-record-value
+                                              form binding (:path leaf))))
+                                   (:record-leaves binding)))))))))
+          ;; One lane vector per declared parameter, validated here so the
+          ;; hoisting below can trust it.
+          arg-lanes
+          (mapv (fn [form arg parameter]
+                  (if (tuple-param? parameter)
+                    (let [values (tuple-lanes form arg)]
+                      (when-not values
+                        (fail "DSP call requires a tuple value for a tuple parameter"
+                              {:form form :function-id function-id
+                               :parameter (:name parameter)
+                               :type (:type (:value arg))}))
+                      (when-not (= (:count (:type parameter)) (count values))
+                        (fail "DSP call tuple argument has the wrong width"
+                              {:form form :function-id function-id
+                               :parameter (:name parameter)
+                               :expected (:count (:type parameter))
+                               :actual (count values)}))
+                      values)
+                    (do (expect-type! (:type parameter) (:value arg) form)
+                        [(:value arg)])))
+                arg-forms args declared)
+          ;; A callee with state gets a private partition at this call site
+          ;; (D19). The callee IR keeps zero-based state indices; the partition
+          ;; base is resolved relative to the enclosing module, and the rebased
+          ;; slots extend the enclosing arena.
+          callee (get (:modules env) function-id)
+          partition-size (or (:state-size callee) 0)
             ;; Every call site owns a partition, even when its callee has no state:
             ;; the partition *is* the site's identity — the slot a fused host
-            ;; resets and reads a special from, and the slice a per-voice lane
-            ;; belongs to (D70). A stateless site's range is empty, which every
-            ;; host's reset already treats as a no-op, and the ordinal stays the
-            ;; *call-site* ordinal, so slot k is the k-th call site whether or not
-            ;; it carries state.
-            slot (count @(:call-partitions env))
-            partition-base @(:call-offset env)
-            _ (swap! (:call-offset env) + partition-size)
-            _ (swap! (:call-partitions env) conj
-                     {:function-id function-id
-                      :base partition-base :size partition-size})
-            _ (when (pos? partition-size)
-                (swap! (:state-more env) into
-                       (rebase-slots partition-base (:state callee)))
-                (swap! (:records-more env) into
-                       (rebase-records partition-base (:records callee))))
-            ;; A fused entry renders every voice in one call, so the lane region
-            ;; it holds has one slice per voice and a lane-reading callee has to
-            ;; be told which one is *this* call site's (F4). The slot is the call
-            ;; partition the site owns -- the same one a host resets a voice by
-            ;; -- so the base is a compile-time constant here, while a callee that
-            ;; merely forwards the region passes on the base it was handed.
-            lane-base
-            (when (:lane-region? callee)
-              (cond
-                (:lane-slots env)
-                {:op :const :type :int
-                 :value (* (long slot)
-                           (long (count (:lanes env)))
-                           (long (:lane-frame-capacity env)))}
-
-                (:lane-base? env) {:op :lane-base :type :int}))
-            [argument-statements argument-values]
-            (reduce (fn [[statements values] arg]
-                      (let [value (:value arg)]
-                        (if (contains? #{:local :const} (:op value))
-                          [(into statements (:statements arg))
-                           (conj values value)]
-                            ;; Hoist a computed argument into a local. Inlining
-                            ;; substitutes a parameter into the callee body once
-                            ;; per use, so a computed argument left in place is
-                            ;; duplicated by a callee that uses it more than
-                            ;; once — and a stateful argument would then run
-                            ;; twice against one partition.
-                          (let [local (fresh-local! env "argument" (:type value))]
-                            [(into statements
-                                   (concat (:statements arg)
-                                           [{:op :declare
-                                             :name (:name local)
-                                             :type (:type local)
-                                             :init value}]))
-                             (conj values {:op :local
-                                           :name (:name local)
-                                           :type (:type local)})]))))
-                    [[] []]
-                    args)]
-        (fragment
-         argument-statements
-         {:op :call
-          :function-id function-id
-          :args argument-values
-          :type (:return-type signature)
-          :record-leaves (when (= :record (:return-type signature))
-                           (:return-fields signature))
-          :state-base partition-base
-          ;; A callee that reads a lane is handed this call site's lane region
-          ;; (F3). The region is not partitioned — there is one, laid out by the
-          ;; entry — so the call site only has to say that the callee wants it,
-          ;; and each backend passes the region it already holds.
-          :lanes (boolean (:lane-region? callee))
-          ;; And, in a fused entry, the base of the slice of the lane region this
-          ;; call site reads: zero-based lane offsets plus a base, exactly as a
-          ;; callee's state indices are resolved against a partition base (D19).
-          :lane-base lane-base
-          ;; The callee's inlining request travels with the call site (D47), so
-          ;; a target that can call still copies what it was asked to copy.
-          :inline (boolean (:inline signature))
-          ;; A call site whose callee has no state is stateless: `partition-base`
-          ;; is always an integer (0 for the first site), so testing it for
-          ;; truthiness tagged every stateless call as stateful (CURRENT_STATUS
-          ;; bug 5). The size is what says whether there is state to touch.
-          :effects (if (pos? partition-size)
-                     #{:call :read-state :write-state}
-                     #{:call})})))))
+            ;; resets and reads a special from (D70). A stateless site's range is
+            ;; empty, which every host's reset already treats as a no-op, and the
+            ;; ordinal stays the *call-site* ordinal, so slot k is the k-th call
+            ;; site whether or not it carries state.
+          partition-base @(:call-offset env)
+          _ (swap! (:call-offset env) + partition-size)
+          _ (swap! (:call-partitions env) conj
+                   {:function-id function-id
+                    :base partition-base :size partition-size})
+          _ (when (pos? partition-size)
+              (swap! (:state-more env) into
+                     (rebase-slots partition-base (:state callee)))
+              (swap! (:records-more env) into
+                     (rebase-records partition-base (:records callee))))
+          [argument-statements argument-values]
+          (reduce
+           (fn [[acc-statements acc-values] [arg lane-values]]
+               ;; Hoist a computed argument into a local. Inlining substitutes a
+               ;; parameter into the callee body once per use, so a computed
+               ;; argument left in place is duplicated by a callee that uses it
+               ;; more than once — and a stateful argument would then run twice
+               ;; against one partition. A tuple argument contributes one
+               ;; argument per lane (N6). The argument's own setup statements are
+               ;; emitted once, before the lanes it contributes.
+             (reduce
+              (fn [[statements values] value]
+                (if (contains? #{:local :const} (:op value))
+                  [statements (conj values value)]
+                  (let [local (fresh-local! env "argument" (:type value))]
+                    [(conj statements
+                           {:op :declare
+                            :name (:name local)
+                            :type (:type local)
+                            :init value})
+                     (conj values {:op :local
+                                   :name (:name local)
+                                   :type (:type local)})])))
+              [(into acc-statements (:statements arg)) acc-values]
+              lane-values))
+           [[] []]
+           (map vector args arg-lanes))
+          out-slots (:out-slots callee)
+          call {:op :call
+                :function-id function-id
+                :args argument-values
+                    ;; A callee that returns a record/tuple writes it into its
+                    ;; out-slots and returns nothing (R7c).
+                :type (if (seq out-slots) :void (:return-type signature))
+                :record-leaves (when (and (empty? out-slots)
+                                          (= :record (:return-type signature)))
+                                 (:return-fields signature))
+                :state-base partition-base
+                    ;; The callee's inlining request travels with the call site
+                    ;; (D47), so a target that can call still copies what it was
+                    ;; asked to copy.
+                :inline (boolean (:inline signature))
+                    ;; A call site whose callee has no state is stateless:
+                    ;; `partition-base` is always an integer (0 for the first
+                    ;; site), so testing it for truthiness tagged every stateless
+                    ;; call as stateful (CURRENT_STATUS bug 5). The size is what
+                    ;; says whether there is state to touch.
+                :effects (if (pos? partition-size)
+                           #{:call :read-state :write-state}
+                           #{:call})}]
+      (if (seq out-slots)
+            ;; The value is the out-slots of the call site's partition, read back
+            ;; after the call.
+        (fragment (conj (vec argument-statements)
+                        {:op :expression :value call})
+                  {:op :record
+                   :type :record
+                   :record-leaves (vec (:return-fields signature))
+                   :values (mapv (fn [out]
+                                   {:op :state-load
+                                    :state-id (:name out)
+                                    :index (+ (long partition-base)
+                                              (long (:index out)))
+                                    :type (:type out)
+                                    :effects #{:read-state}})
+                                 out-slots)})
+        (fragment argument-statements call)))))
 
 (defn- lower-conversion
   [form env operator from-type to-type]
@@ -1625,63 +1765,23 @@
                 :effects #{:read-memory}}})
 
 (defn- lane-binding
-  "One lane's per-frame read from the process's flat `:lanes` region: lane *i*
-  occupies `[i * frame-capacity, ...)`, a compile-time offset *inside the slice
-  the read resolves against* (D28).
+  "One lane control's per-frame read from the process's flat `:lanes` region.
 
-  `slice?` says the read sits in a definition that is handed a slice of the
-  region rather than the whole of it, which is every callee of a fused entry
-  (F4): its offset is added to the base the call site supplies rather than to the
-  region's."
-  [name index frame-capacity slice?]
+  `offset` is a compile-time frame offset into the region, computed by the entry
+  that owns it (N7): lane *i* of slice *s* sits at `(s * lane-count + i) *
+  frame-capacity`, so a fixed-slot read needs no runtime base."
+  [name offset]
   {:name name
    :type :float
    :kind :buffer
    :expression {:op :buffer-load
                 :buffer-id :lanes
                 :channel 0
-                :index {:op (if slice? :lane-frame-offset :frame-offset)
-                        :offset (* (long index) (long frame-capacity))
+                :index {:op :frame-offset
+                        :offset (long offset)
                         :type :int}
                 :type :float
                 :effects #{:read-memory}}})
-
-(defn- lower-lane
-  "Resolve the `(lane control)` accessor to a per-frame read from the lane region.
-
-  The control must be one the artifact's *entry process* declares a lane for: the
-  region is laid out once by the entry (D28), so its slices are compile-time
-  offsets there however deep in the call graph the read sits (F3). A definition
-  reached from such a process may read a lane — it is handed the region, and
-  `:buffer-load :lanes` is the same node the entry itself uses, because for a
-  callee the region is one of its ABI parameters rather than one of its buffers.
-  A definition not reached from a process has no region to read, and says so."
-  [form env]
-  (let [[_ control & extra] form]
-    (when (or (not (symbol? control)) extra)
-      (fail "lane requires exactly one control name" {:form form}))
-    (when-not (:lane-frame-capacity env)
-      (fail "lane is only available where a lane region is"
-            {:form form :control control}))
-    ;; A fused entry owns one region with one slice per voice, and each slice is
-    ;; the call site that was handed it. The entry is nobody's call site, so it
-    ;; has no slice of its own: refusing keeps a read there from silently being
-    ;; given one voice's automation (F4).
-    (when (:lane-slots env)
-      (fail (str "a fused entry cannot read a lane itself: its lanes belong to the"
-                 " call sites, one slice each")
-            {:form form :control control :lane-slots (:lane-slots env)}))
-    (let [lanes (:lanes env)
-          index (first (keep-indexed (fn [index lane]
-                                       (when (= control (:name lane)) index))
-                                     lanes))]
-      (when-not index
-        (fail "lane names a control of this process that carries no lane"
-              {:form form :control control
-               :lanes (mapv :name lanes)}))
-      (fragment (get-in (lane-binding control index (:lane-frame-capacity env)
-                                      (boolean (:lane-base? env)))
-                        [:expression])))))
 
 (defn- lower-value
   [form env]
@@ -1710,7 +1810,6 @@
         (= 'continue op) (lower-loop-control form env :continue)
         (= 'buffer-load op) (lower-buffer-load form env)
         (= 'with-buffers op) (lower-with-buffers form env)
-        (= 'lane op) (lower-lane form env)
         (= 'buffer-store op) (lower-buffer-store form env)
         (= 'state-load op) (lower-state-load form env)
         (= 'state-store op) (lower-state-store form env)
@@ -1720,8 +1819,9 @@
         (= 'array-store op) (lower-array-store form env)
         (= 'aget op) (lower-array-load form env)
         (= 'aset op) (lower-array-store form env)
-        (= 'field op) (lower-field form env)
+        (= 'get-field op) (lower-field form env)
         (= 'set-field! op) (lower-set-field! form env)
+        (= 'nth op) (lower-nth form env)
         (= 'int->float op) (lower-conversion form env :int->float :int :float)
         (= 'float->int op) (lower-conversion form env :float->int :float :int)
         (contains? logical-operators op)
@@ -1735,6 +1835,9 @@
         (builtins/builtin? op)
         (lower-builtin form env op)
         :else (fail "unsupported DSP expression" {:form form :operator op})))
+
+    ;; A tuple literal is a positional multi-output value (N6).
+    (vector? form) (lower-tuple-value form env)
 
     ;; A record value: a map matching the struct carried by the environment. It
     ;; is erased at lowering, so `let`/`do` around it work as ordinary forms.
@@ -1789,11 +1892,43 @@
           {:definition definition}))
   definition)
 
+(defn- tuple-param?
+  "True when a parameter's declared type is a tuple: a fixed-width homogeneous
+  product of `:float` lanes (N6)."
+  [param]
+  (let [type (:type param)]
+    (and (map? type) (= :tuple (:type type)))))
+
+(defn- tuple-param-leaves
+  "The lane leaves of a tuple-typed parameter, each naming the flattened ABI
+  parameter it is passed as."
+  [param]
+  (mapv (fn [index]
+          {:path [index]
+           :type :float
+           :local (symbol (str (name (:name param)) "$" index))})
+        (range (:count (:type param)))))
+
+(defn- flat-params
+  "The ABI parameters a declared parameter list contributes: one per scalar, and
+  one `:float` lane per tuple element (N6). A tuple is *passed* as its flattened
+  lanes, the mirror of the out-slot return convention (D12)."
+  [params]
+  (vec (mapcat (fn [param]
+                 (if (tuple-param? param)
+                   (mapv (fn [leaf] {:name (:local leaf) :type :float})
+                         (tuple-param-leaves param))
+                   [param]))
+               params)))
+
 (defn- signatures
   [definitions]
   (into {}
         (map (fn [[id definition]]
-               [id {:params (:params definition)
+               [id {:params (flat-params (:params definition))
+                    ;; The declared parameters, so a call site can flatten a
+                    ;; tuple argument into the lanes the callee's ABI takes.
+                    :declared (:params definition)
                     :return-type (:return-type definition)
                     ;; The callee asks to be copied into its call sites (D47).
                     :inline (boolean (:inline definition))
@@ -1816,6 +1951,13 @@
                   :size (or (:size field) 1)
                   :init (:init field)}])))
           fields))
+
+(defn path-label
+  "A leaf path rendered as a name fragment. A field is its keyword name; a tuple
+  lane is its positional index (N6). Public because inlining names a record's
+  split locals the same way."
+  [path]
+  (str/join "_" (map #(if (keyword? %) (name %) (str %)) path)))
 
 (defn- record-leaf-name
   [record-name path]
@@ -2058,15 +2200,27 @@
   [unit]
   (or (seq (:order unit)) (keys (:definitions unit))))
 
+(defn- record-out-slot-count
+  "The number of out-slots a record/tuple return adds to a definition's state
+  when the artifact has a state arena (R7c). Zero when there is no record return."
+  [definition]
+  (if-let [record (:return-record definition)]
+    (count (record-leaves (:fields record) []))
+    0))
+
 (defn- module-state-sizes
   "Partition size of every definition: its own expanded state plus one
   partition per static call site, recursively (D19). `order` is dependency order,
-  so a callee's size is known before its caller's."
-  [definitions order]
+  so a callee's size is known before its caller's.
+
+  A record/tuple-returning callee owns its out-slots (R7c) when `out-slots?`, so
+  they count toward its partition and every caller's arena is sized for them."
+  [definitions order out-slots?]
   (reduce (fn [sizes id]
             (let [definition (get definitions id)]
               (assoc sizes id
                      (+ (state-total (:slots (expand-state (effective-state definition))))
+                        (if out-slots? (record-out-slot-count definition) 0)
                         (reduce + 0 (map (fn [call] (get sizes (second call) 0))
                                          (definition-calls definition)))))))
           {}
@@ -2121,61 +2275,69 @@
           [[(:name frames) (assoc frames :kind :frames)]
            [(:name sample-rate) (assoc sample-rate :kind :sample-rate)]])))
 
-(defn- lane-name-bindings
-  "A definition's `:lane` controls as reads of the entry process's lane region.
-
-  A control that exists only as a lane has no scalar, so its *name* is its lane.
-  In the entry that is how `process-bindings` binds it; in a callee it is the same
-  read, of the region the callee was handed — which in a fused artifact is the
-  slice its call site is (F4). A callee is also *passed* the caller's value for
-  such a control, and this binding overrides it: the caller's slice is not the
-  callee's, and wherever the artifact has one slice the two are the same read
-  anyway. A lane the entry does not lay out keeps the parameter, as before."
-  [definition lanes lane-capacity slice?]
-  (into {}
-        (keep (fn [control]
-                (when (:lane control)
-                  (when-let [index (first (keep-indexed
-                                           (fn [index lane]
-                                             (when (= (:name control) (:name lane))
-                                               index))
-                                           lanes))]
-                    [(:name control)
-                     (lane-binding (:name control) index lane-capacity slice?)]))))
-        (get-in definition [:process :controls])))
-
 (defn- base-bindings
   [definition state-bindings]
   (merge (into {}
                (concat
                 (map (fn [parameter]
-                       [(:name parameter) (assoc parameter :kind :param)])
+                       (if (tuple-param? parameter)
+                         ;; A tuple parameter is *passed* as its flattened lanes
+                         ;; (N6), so its name resolves to a record value whose
+                         ;; leaves are the lane parameters themselves.
+                         [(:name parameter)
+                          {:kind :record-value
+                           :name (:name parameter)
+                           :type :record
+                           :record-leaves (tuple-param-leaves parameter)}]
+                         [(:name parameter) (assoc parameter :kind :param)]))
                      (:params definition))
                 state-bindings))
          (context-bindings definition)))
+
+(defn- uses-scratch?
+  "True when a body declares or touches a local scratch array.
+
+  Such a definition cannot be called (its scratch is not partitioned), so it
+  stays inlined — and a record return cannot use out-slots for it either, since
+  an inlined callee must return its value (R7c)."
+  [definition]
+  (letfn [(walk [form]
+            (cond
+              (seq? form) (boolean
+                           (or (contains? '#{array aget aset array-load array-store}
+                                          (first form))
+                               (some walk form)))
+              (coll? form) (boolean (some walk form))
+              :else false))]
+    (boolean (some walk (:body definition)))))
 
 (defn- lower*
   "Lower one normalized descriptor to explicit function IR. The public entry
   point of this name binds the counter its generated names come from (D79).
 
-  `:lanes` and `:lane-capacity` are the *entry process's* lane layout, not
-  this definition's: every `(lane control)` in an artifact resolves against it,
-  because that is the one region there is (F3). A definition whose body reads a
-  lane, or that calls a definition which does, is marked `:lane-region?` — it is
-  handed the region as an ABI parameter.
-
-  `:lane-base?` says this definition is a *callee* of an artifact that renders
-  several voices in one call (`poly`, F4), so the region it is handed is one
-  voice's slice of it and its lane reads resolve against the base the call site
-  supplies (`:lane-frame-offset`). The entry's own env instead carries
-  `:lane-slots`, which is the fact that its slices belong to its call sites."
+  A lane is read only by the *entry* that owns the region, where a control's
+  binding makes the read (N7); a callee receives the control as an ordinary
+  argument, so no lane context travels."
   ([definition] (lower* definition {}))
-  ([definition {:keys [functions definition-id options modules
-                       lanes lane-capacity lane-base?]}]
+  ([definition {:keys [functions definition-id options modules out-slots?]}]
    (normalized-definition! definition)
    (let [return-type (:return-type definition)
          record-return (:return-record definition)
          stateful? (boolean (seq (:state definition)))
+         ;; A record/tuple return in a process artifact writes its lanes into
+         ;; caller-owned out-slots appended to this definition's own state, so a
+         ;; call site can read them back and the callee needs no multi-value
+         ;; return (R7c). A function artifact has no arena, so it stays inlined.
+         out-slot? (boolean (and out-slots? record-return
+                                 (not (uses-scratch? definition))))
+         return-leaves (when record-return
+                         (vec (record-leaves (:fields record-return) [])))
+         out-states (when out-slot?
+                      (mapv (fn [leaf index]
+                              {:name (symbol (str "out$" index))
+                               :type (:type leaf)
+                               :init (if (= :float (:type leaf)) 0.0 0)})
+                            return-leaves (range)))
          ;; A module called through `with-buffers` writes the caller's regions,
          ;; not the caller's process ports (F2, D57). The linker only admits a
          ;; buffer access through that form, so any buffer access here is a region
@@ -2188,7 +2350,10 @@
          module-buffers
          (when (and (:process definition)
                     (some forms/buffer-access-form? (:body definition)))
-           (let [{:keys [max-channel dynamic?]} (audio-channels-in (:body definition))
+           (let [{:keys [input output]} (audio-channels-in (:body definition))
+                 max-channel (clojure.core/max (long (:max-channel input))
+                                               (long (:max-channel output)))
+                 dynamic? (or (:dynamic? input) (:dynamic? output))
                  channels (cond
                             (some? (:channels options)) (:channels options)
                             (:channels-declared? (:process definition))
@@ -2196,8 +2361,9 @@
                             dynamic? (fail (str "a dynamic audio-buffer channel requires "
                                                 "an explicit :channels")
                                            {:name (:name definition)})
-                            :else (clojure.core/max 1 (inc (long max-channel))))]
-             (mapv #(assoc % :type :float) (process-buffers definition channels))))
+                            :else (clojure.core/max 1 (inc max-channel)))]
+             (mapv #(assoc % :type :float)
+                   (process-buffers definition channels channels nil))))
          ;; One region per output buffer: `channels` frame-planes of `stride`
          ;; frames. The stride is the lane/shared region stride, a compile-time
          ;; constant every backend shares, so a region is one flat state slot.
@@ -2210,8 +2376,16 @@
                                 :size (* (long channels) region-stride)
                                 :init (vec (repeat (* (long channels) region-stride) 0.0))})
                              module-buffers)
-         expanded (expand-state (into (effective-state definition) region-states))
+         expanded (expand-state (into (effective-state definition)
+                                      (concat region-states out-states)))
          states (:slots expanded)
+         out-slot-ir (when out-slot?
+                       (let [slot-by-name (into {} (map (juxt :name identity)) states)]
+                         (mapv (fn [leaf state]
+                                 (let [slot (get slot-by-name (:name state))]
+                                   {:name (:name slot) :index (:index slot)
+                                    :path (:path leaf) :type (:type slot)}))
+                               return-leaves out-states)))
          ;; The module's region buffers, keyed by buffer id: a call-partition
          ;; state slot plus the channel stride an access folds in.
          region-buffers
@@ -2222,24 +2396,11 @@
                              :state-id id :index (long (:index binding))
                              :size (long (:size binding)) :stride region-stride}])))
                module-buffers)
-         env (assoc (environment (merge (base-bindings definition (:bindings expanded))
-                                        ;; A lane-only control is a read of the
-                                        ;; lane region wherever it is named, not
-                                        ;; just in the entry (F4).
-                                        (lane-name-bindings definition lanes lane-capacity
-                                                            (boolean lane-base?)))
+         env (assoc (environment (base-bindings definition (:bindings expanded))
                                  (or functions {}) (or options {})
                                  region-buffers
                                  (or modules {}))
-                    :return-record record-return
-                    ;; The lane accessor resolves here too, against the entry's
-                    ;; layout: a definition reached from a process reads the one
-                    ;; lane region that process laid out (F3), or -- when that
-                    ;; process is fused -- the slice of it this call site was
-                    ;; handed (F4).
-                    :lanes lanes
-                    :lane-frame-capacity lane-capacity
-                    :lane-base? (boolean lane-base?))
+                    :return-record record-return)
          ;; Call-site partitions are allocated after this module's own state.
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
@@ -2264,17 +2425,50 @@
                (expect-type! return-type (:value returned) (:body definition))))
          ;; Snapshot the return before this module's transitions can clobber a
          ;; state slot the returning expression already read.
-         [result-declarations return-value]
+         [result-declarations return-value out-stores]
          (cond
-           void? [[] nil]
-           (not stateful?) [[] (:value returned)]
+           void? [[] nil nil]
+           ;; The record/tuple value is snapshotted (as a record return always
+           ;; is) and then written lane by lane into the out-slots, and the body
+           ;; returns nothing.
+           out-slot?
+           (let [leaves (:record-leaves (:value returned))
+                 values (vec (:values (:value returned)))
+                 [declarations value-exprs]
+                 (if stateful?
+                   (let [pairs (mapv (fn [leaf expr]
+                                       {:local (fresh-local!
+                                                env
+                                                (symbol (str "out_"
+                                                             (path-label (:path leaf))))
+                                                (:type leaf))
+                                        :expr expr})
+                                     leaves values)]
+                     [(mapv (fn [{:keys [local expr]}]
+                              {:op :declare :name (:name local)
+                               :type (:type local) :init expr})
+                            pairs)
+                      (mapv (fn [{:keys [local]}]
+                              {:op :local :name (:name local) :type (:type local)})
+                            pairs)])
+                   [[] values])]
+             [declarations nil
+              (mapv (fn [out value]
+                      {:op :state-store
+                       :state-id (:name out)
+                       :index (:index out)
+                       :type (:type out)
+                       :value value
+                       :effects #{:write-state}})
+                    out-slot-ir value-exprs)])
+           (not stateful?) [[] (:value returned) nil]
            :else (if record-return
                    (let [leaves (:record-leaves (:value returned))
                          pairs (mapv (fn [leaf expr]
                                        {:local (fresh-local!
                                                 env
                                                 (symbol (str "out_"
-                                                             (str/join "_" (map name (:path leaf)))))
+                                                             (path-label (:path leaf))))
                                                 (:type leaf))
                                         :expr expr})
                                      leaves (:values (:value returned)))]
@@ -2285,11 +2479,13 @@
                       {:op :record :type :record :record-leaves leaves
                        :values (mapv (fn [{:keys [local]}]
                                        {:op :local :name (:name local) :type (:type local)})
-                                     pairs)}])
+                                     pairs)}
+                      nil])
                    (let [local (fresh-local! env "result" return-type)]
                      [[{:op :declare :name (:name local)
                         :type return-type :init (:value returned)}]
-                      {:op :local :name (:name local) :type return-type}])))
+                      {:op :local :name (:name local) :type return-type}
+                      nil])))
          ;; A module applies its own scalar state transition at the end of its
          ;; body, so consecutive calls in a frame observe each other (D19).
          state-results
@@ -2325,6 +2521,7 @@
                  (:statements returned)
                  result-declarations
                  transitions
+                 out-stores
                  (when return-value [{:op :return :value return-value}]))))
          ;; `:optimize true` runs here, before the body's effects and diagnostics
          ;; are derived, so those describe the emitted code (P15).
@@ -2334,9 +2531,13 @@
          ir {:op :function
              :name (:name definition)
              :id (or definition-id (:name definition))
-             :params (:params definition)
+             ;; A tuple parameter's ABI is its flattened lanes (N6).
+             :params (flat-params (:params definition))
              :return-type return-type
              :return-record record-return
+             ;; The caller-owned state slots a record/tuple return writes into
+             ;; (R7c); empty for everything else.
+             :out-slots (vec out-slot-ir)
              ;; The callee's own request to be copied into its call sites (D47),
              ;; carried so a target that can call can still honour it.
              :inline (boolean (:inline definition))
@@ -2357,15 +2558,6 @@
              ;; recorded below, so every backend addresses it already.
              :buffers (vec module-buffers)
              :region-slots region-buffers
-             ;; Does this definition's own body read a lane? A definition that only
-             ;; *calls* one that does is marked in `lower-definitions`, once the
-             ;; callee is lowered and its answer is known. Naming a lane-only
-             ;; control reads the region too: such a control has no scalar, so its
-             ;; name *is* its lane (F4).
-             :lane-access? (boolean (lane-access-form?
-                                     (:body definition)
-                                     (into #{} (comp (filter :lane) (map :name))
-                                           (get-in definition [:process :controls]))))
              :records (vec @(:records-more env))
              :scratch (vec (:entries @(:scratch env)))
              :precision (:precision options)
@@ -2382,58 +2574,20 @@
   ([definition] (lower* definition))
   ([definition opts] (names/with-fresh-names (fn [] (lower* definition opts)))))
 
-(defn- called-ids
-  "Every definition id a lowered body calls, at any depth in the IR."
-  [ir]
-  (let [found (volatile! #{})]
-    (letfn [(walk [value]
-              (cond
-                (map? value)
-                (do (when (= :call (:op value))
-                      (vswap! found conj (:function-id value)))
-                    (run! walk (vals value)))
-                (sequential? value) (run! walk value)
-                :else nil))]
-      (walk (:body ir)))
-    @found))
-
 (defn- lower-definitions
   "Lower definitions in `order`, exposing each lowered callee to the ones that
-  follow so call sites can allocate their state partitions.
-
-  `lanes-context` is the entry process's lane layout, handed to every definition
-  so a `(lane control)` read resolves to the one region's offsets (F3). When the
-  entry is fused, that region is sliced one voice per call site: every callee that
-  reads a lane is then handed the base of the slice its call site passes, so it
-  is marked `:lane-base?` (F4) and each backend gives it one more ABI parameter."
-  [definitions order options lanes-context]
-  (let [fused? (> (long (or (:lane-slots lanes-context) 1)) 1)
-        context (dissoc lanes-context :lane-slots)]
-    (reduce (fn [lowered id]
-              (let [ir (lower (get definitions id)
-                              (merge {:functions (signatures definitions)
-                                      :definition-id id
-                                      :options options
-                                      :modules lowered}
-                                     context
-                                     ;; Every definition reached from a fused
-                                     ;; entry is handed the slice its call site
-                                     ;; reads, so its lane reads resolve
-                                     ;; against a base from the start (F4) --
-                                     ;; whether it turns out to read one is what
-                                     ;; the flags below settle afterwards.
-                                     (when fused? {:lane-base? true})))
-                    ;; A definition that calls one reading a lane hands that callee
-                    ;; its own lane region, so it needs one too (F3).
-                    lane-region? (or (:lane-access? ir)
-                                     (boolean (some #(get-in lowered [% :lane-region?])
-                                                    (called-ids ir))))]
-                (assoc lowered id (cond-> ir
-                                    lane-region? (assoc :lane-region? true)
-                                    (and fused? lane-region?)
-                                    (assoc :lane-base? true)))))
-            (array-map)
-            order)))
+  follow so call sites can allocate their state partitions."
+  [definitions order options _lanes-context out-slots?]
+  (reduce (fn [lowered id]
+            (assoc lowered id
+                   (lower (get definitions id)
+                          {:functions (signatures definitions)
+                           :definition-id id
+                           :options options
+                           :modules lowered
+                           :out-slots? out-slots?})))
+          (array-map)
+          order))
 
 (defn lower-unit
   "Lower every descriptor in a linked compilation unit."
@@ -2444,7 +2598,7 @@
    (names/with-fresh-names
      (fn []
        (let [definitions (:definitions unit)
-             lowered (lower-definitions definitions (dependency-order unit) options nil)
+             lowered (lower-definitions definitions (dependency-order unit) options nil false)
              entry (:entry unit)
              entry-ir (get lowered entry)]
          ;; A function entry's diagnostics are its own body's plus every retained
@@ -2509,13 +2663,33 @@
       (some? (:input process)))))
 
 (defn- process-buffers
-  [definition channels]
+  "The buffers a process body may address, in ABI order.
+
+  `regions?` says whether the entry owns per-frame lane/shared regions: a lane
+  and a shared region are two more host-written buffers, named `:lanes` and
+  `:shared`. Only the *entry* owns them -- a definition lowered as a module does
+  not -- so they are appended here rather than declared in the descriptor (N7),
+  and a user buffer may not take either name."
+  [definition input-channels output-channels regions?]
   (let [declared (get-in definition [:process :buffers])
+        port-channels {:input input-channels :output output-channels}
         default (vec (concat (when (process-input? definition)
                                [{:name :input :direction :input :type :float
-                                 :channels channels}])
+                                 :channels input-channels}])
                              [{:name :output :direction :output :type :float
-                               :channels channels}]))]
+                               :channels output-channels}]))
+        buffers (vec (concat (or declared default)
+                             (when (:lanes regions?)
+                               [{:name :lanes :direction :control
+                                 :channels 1 :type :float}])
+                             (when (:shared regions?)
+                               [{:name :shared :direction :control
+                                 :channels 1 :type :float}])))]
+    (doseq [name [:lanes :shared]]
+      (when (and (get regions? name)
+                 (some #(= name (:name %)) (or declared default)))
+        (fail (str "DSP process buffers cannot be named " name)
+              {:name (:name definition) :buffer name})))
     (mapv (fn [{:keys [name direction type] buffer-channels :channels}]
             {:id name
              :direction direction
@@ -2527,66 +2701,167 @@
              ;; count, which is what makes a one-channel buffer a broadcast
              ;; buffer in a multi-channel process.
              :channels (if (contains? #{:input :output} direction)
-                         channels
+                         (port-channels direction)
                          (or buffer-channels 1))})
-          (or declared default))))
+          buffers)))
+
+(defn- control-binding
+  "How one control reaches the instance (N7).
+
+  The mode is a compile-time decision the caller makes with `:control-bindings`;
+  a control with no binding is an ordinary block-rate scalar."
+  [control control-bindings]
+  (or (get control-bindings (:name control))
+      {:mode :scalar}))
+
+(defn- lane-mode?
+  [binding]
+  (contains? #{:lane :additive-lane} (:mode binding)))
+
+(defn- binding-sources
+  "The per-frame reads a bound control's value is the sum of.
+
+  One source per way the value arrives: `{:kind :scalar}` is the block-rate
+  parameter, `{:kind :lane :offset ...}` a slice of the lane region, and
+  `{:kind :shared :offset ...}` a slice of the pool-wide region. A `:lane`
+  control has the lane alone (it has no scalar parameter at all), an
+  `:additive-lane` control the scalar *and* the lane, and a `:scalar` or
+  `:shared` control exactly one. Keeping them as data is what lets a single
+  binding expression serve every mode: it is the sum of its sources."
+  [binding lane-offset shared-index]
+  (case (:mode binding)
+    :scalar [{:kind :scalar}]
+    :lane [{:kind :lane :offset lane-offset}]
+    :additive-lane [{:kind :scalar} {:kind :lane :offset lane-offset}]
+    :shared [{:kind :shared :offset shared-index}]))
+
+(defn- sum-expression
+  "Fold a control's source expressions into one value, left to right."
+  [expressions]
+  (reduce (fn [left right]
+            {:op :binary :operator :+ :type :float
+             :effects #{:read-memory}
+             :left left :right right})
+          expressions))
 
 (defn- process-bindings
-  [definition state-bindings frame-capacity]
+  "The entry process's control bindings, its lane/shared layout, and its ABI info.
+
+  How a control is bound is a compile-time decision (N7): the `:control-bindings`
+  option says each control is a block-rate `:scalar` (the default), a per-frame
+  `:lane` curve, a scalar plus an optional `:additive-lane` curve, or one
+  pool-wide `:shared` value. A value is the *sum of its sources*: a `:lane` leaves
+  the scalar control list entirely and its name names the lane read; an
+  `:additive-lane` keeps its scalar and sums the curve into it; a `:shared` reads
+  the one region the pool owns. A lane belongs to a *control*, so a fused entry's
+  expanded slots name one base lane and read it from their own slice (F4), which
+  is what the binding's `:lane` and `:slot` say."
+  [definition state-bindings frame-capacity input-channels control-bindings]
   (let [process (:process definition)
         input? (process-input? definition)
         sample-name (when input?
                       (or (get-in process [:input :name])
                           (get-in definition [:params 0 :name])))
         sample-param (some #(when (= sample-name (:name %)) %) (:params definition))
-        ;; A lane control is bound to a per-frame read from the shared `:lanes`
-        ;; region, not to a block-rate scalar, so it leaves the scalar control
-        ;; list entirely: the ABI reports it under `:lanes` instead. Lane *i*
-        ;; occupies `[i * frame-capacity, ...)`, a compile-time base, which is
-        ;; why this needs no new IR op. A lane belongs to a *control*, so a fused
-        ;; entry that expanded a control per slot still has one lane for it: the
-        ;; slots read it from different slices of the region (F4), which is what
-        ;; `:lane-name` names.
-        lane-controls (if process
-                        (reduce (fn [lanes control]
-                                  (let [name (:lane-name control (:name control))]
-                                    (if (some #(= name (:name %)) lanes)
-                                      lanes
-                                      (conj lanes (assoc control :name name)))))
-                                []
-                                (filter #(or (:lane %) (:has-lane %))
-                                        (:controls process)))
-                        [])
-        ;; A `:shared` control is read from the pool-wide `:shared` region rather
-        ;; than from this instance's control storage, so it leaves the scalar
-        ;; list the same way a `:lane` control does (M5). `:shared` and a lane
-        ;; are mutually exclusive, so a shared control never has a scalar
-        ;; beside it.
-        shared-controls (if process
-                          (filterv #(:shared %) (:controls process))
-                          [])
-        ;; A `:lane` control leaves the scalar list, so its lane *is* its name
-        ;; and needs a binding. A `:has-lane` control keeps its scalar, so its
-        ;; lane is reachable only through the `(lane control)` accessor, which
-        ;; `lower-lane` resolves from the same lane list and indices.
-        lane-bindings (into []
-                            (keep-indexed
-                             (fn [index control]
-                               (when (:lane control)
-                                 [(:name control)
-                                  (lane-binding (:name control) index
-                                                frame-capacity false)])))
-                            lane-controls)
-        ;; A shared control's name *is* a read of the shared region, exactly as a
-        ;; lane-only control's name is a read of the lane region.
-        shared-bindings (into []
-                              (keep-indexed
-                               (fn [index control]
-                                 (when (:shared control)
-                                   [(:name control)
-                                    (shared-binding (:name control) index
-                                                    frame-capacity)])))
-                              shared-controls)
+        ;; A definition with no `:process` map is an ordinary processor whose
+        ;; parameters after the sample are its controls (D23's other half), so
+        ;; they are bound as block-rate scalars like any declared control.
+        declared (if process
+                   (vec (:controls process))
+                   (mapv (fn [parameter] (select-keys parameter [:name :type]))
+                         (rest (:params definition))))
+        by-name (into {} (map (fn [control] [(:name control) control])) declared)
+        modes (into {} (map (fn [control]
+                              [(:name control)
+                               (control-binding control control-bindings)]))
+                    declared)
+        ;; A control's *effective* type. The two declarations are independent:
+        ;; a shorthand control map always says `:float`, even when its parameter
+        ;; is `:int`, and a bare `:params` symbol says `:float` even when the
+        ;; control port declares `:int`. The descriptor folds a control's type
+        ;; back into its parameter, so a *normalized* definition has one answer
+        ;; -- but reading both is what keeps the float-only rule true for a
+        ;; hand-built definition that never went through it.
+        effective-type (fn [name]
+                         (let [from-params (or (:type (some #(when (= name (:name %)) %)
+                                                            (:params definition)))
+                                               :float)
+                               from-control (:type (get by-name name))]
+                           (if (and from-control (not= :float from-control))
+                             from-control
+                             from-params)))
+        ;; A binding may only name a control of *this* process, and a lane or a
+        ;; shared value must be a float: both regions are float-only.
+        _ (doseq [[name binding] control-bindings]
+            (when-not (get by-name name)
+              (fail "DSP control binding names an unknown control"
+                    {:name (:name definition) :control name
+                     :controls (vec (map :name declared))}))
+            (when (or (lane-mode? binding) (= :shared (:mode binding)))
+              (let [type (effective-type name)]
+                (when-not (= :float type)
+                  (fail "DSP lane and shared controls must have type :float"
+                        {:name (:name definition) :control name
+                         :type type})))))
+        ;; One lane region: one slice of `frame-capacity` frames per *base* lane
+        ;; name, however many per-slot controls read it. A base lane is named by
+        ;; the first control that reads it; `:lane` makes the region required, an
+        ;; `:additive-lane` leaves it optional (an untouched lane reads zero).
+        base-lane (fn [control binding] (or (:lane binding) (:name control)))
+        lanes (reduce (fn [acc {:keys [name] :as control}]
+                        (let [binding (get modes name)]
+                          (if-not (lane-mode? binding)
+                            acc
+                            (let [base (base-lane control binding)
+                                  index (first (keep-indexed
+                                                (fn [index lane]
+                                                  (when (= base (:name lane)) index))
+                                                acc))]
+                              (if (some? index)
+                                (update-in acc [index :required?] #(or % (= :lane (:mode binding))))
+                                (conj acc (cond-> {:name base :type :float
+                                                   :required? (= :lane (:mode binding))}
+                                            (:smooth control) (assoc :smooth (:smooth control))
+                                            (:slew control) (assoc :slew (:slew control)))))))))
+                      []
+                      declared)
+        lane-count (count lanes)
+        lane-index (zipmap (map :name lanes) (range))
+        shared-names (vec (keep (fn [control]
+                                  (when (= :shared (:mode (get modes (:name control))))
+                                    (:name control)))
+                                declared))
+        shared-index (zipmap shared-names (range))
+        lane-offset (fn [control binding]
+                      (* (+ (* (long (or (:slot binding) 0)) lane-count)
+                            (long (get lane-index (base-lane control binding))))
+                         (long frame-capacity)))
+        source-expression (fn [name type source]
+                            (case (:kind source)
+                              :scalar {:op :local :name name :type type}
+                              :lane (:expression (lane-binding name (:offset source)))
+                              :shared (:expression (shared-binding name (:offset source)
+                                                                   frame-capacity))))
+        control-bindings* (into []
+                                (keep (fn [{:keys [name] :as control}]
+                                        (let [binding (get modes name)
+                                              ;; The *parameter's* type, which a
+                                              ;; shorthand control map cannot
+                                              ;; express.
+                                              type (effective-type name)
+                                              sources (binding-sources
+                                                       binding
+                                                       (when (lane-mode? binding)
+                                                         (lane-offset control binding))
+                                                       (get shared-index name))]
+                                          (when (seq sources)
+                                            [name
+                                             {:name name :type type :kind :buffer
+                                              :required? (= :lane (:mode binding))
+                                              :expression (sum-expression
+                                                           (map #(source-expression name type %)
+                                                                sources))}]))))
+                                declared)
         controls (if process
                    (mapv (fn [{:keys [name type] :as control}]
                            (let [param (some #(when (= name (:name %)) %)
@@ -2598,8 +2873,16 @@
                                ;; (e.g. :int) types the local, since the shorthand
                                ;; parameter list can only express :float.
                                (and type (not= :float type)) (assoc :type type))))
-                         (remove #(or (:lane %) (:shared %)) (:controls process)))
+                         (remove #(contains? #{:lane :shared}
+                                             (:mode (get modes (:name %))))
+                                 declared))
                    (vec (rest (:params definition))))
+        lane-slots (long (max 1 (inc (long (reduce max
+                                                   0
+                                                   (map #(long (or (:slot (val %)) 0))
+                                                        (filter (fn [[_ binding]]
+                                                                  (lane-mode? binding))
+                                                                modes)))))))
         frames (or (get-in process [:frames]) {:name 'frames :type :int})
         sample-rate (or (get-in process [:sample-rate])
                         {:name 'sample-rate :type :float})
@@ -2613,44 +2896,62 @@
                            :channel channel
                            :index index
                            :type :float
-                           :effects #{:read-memory}}]
+                           :effects #{:read-memory}}
+        sample-type (:type sample-param)
+        sample-tuple-width (when (and (map? sample-type)
+                                      (= :tuple (:type sample-type)))
+                             (:count sample-type))]
     (when (and input? (not sample-param))
       (fail "a DSP process requires a sample input parameter"
             {:name (:name definition) :input sample-name}))
     (when (some nil? controls)
       (fail "DSP process controls must refer to parameters"
             {:name (:name definition) :controls (:controls process)}))
-    (when (and input? (not= :float (:type sample-param)))
-      (fail "DSP process sample input must have type :float"
-            {:name (:name definition) :input sample-name :type (:type sample-param)}))
+    (when (and input?
+               (not= :float sample-type)
+               (not (and sample-tuple-width
+                         (= input-channels sample-tuple-width))))
+      (fail (str "DSP process sample input must have type :float, or a tuple"
+                 " matching the input channel count")
+            {:name (:name definition) :input sample-name :type sample-type
+             :input-channels input-channels}))
     {:sample-name sample-name
      :channel channel
      :controls controls
      :frames frames
      :sample-rate sample-rate
-     ;; Only a `:lane` region is mandatory; a `:has-lane` lane the host never
-     ;; fills reads zero, so a process made only of those is valid unlaned. A
-     ;; `:shared` region is mandatory whenever the process declares a shared
-     ;; control: unlike a lane, the region *is* the control's value.
-     :lanes (mapv (fn [control]
-                    (assoc control :required? (boolean (:lane control))))
-                  lane-controls)
-     :shared (mapv (fn [control] (assoc control :required? true))
-                   shared-controls)
+     :lanes lanes
+     :shared (mapv #(assoc % :required? true)
+                   (keep by-name shared-names))
+     :lane-slots lane-slots
      :bindings (into
-                (if input?
-                  {sample-name {:name sample-name
-                                :type :float
-                                :kind :buffer
-                                :expression sample-expression}}
-                  {})
+                (if-not input?
+                  {}
+                  (if sample-tuple-width
+                    ;; A tuple *sample* reads one buffer channel per lane: the
+                    ;; source name is a tuple whose lanes are the reads
+                    ;; (N6/R7e), exactly as a tuple parameter's lanes are its
+                    ;; arguments.
+                    {sample-name {:name sample-name
+                                  :type :record
+                                  :kind :record-value
+                                  :record-leaves
+                                  (mapv (fn [channel]
+                                          {:path [channel]
+                                           :type :float
+                                           :expression (assoc sample-expression
+                                                              :channel channel)})
+                                        (range (long input-channels)))}}
+                    ;; A scalar sample in a wider input buffer still reads
+                    ;; channel 0; the extra input channels are reachable with an
+                    ;; explicit `buffer-load`, as they always were.
+                    {sample-name {:name sample-name
+                                  :type :float
+                                  :kind :buffer
+                                  :expression sample-expression}}))
                 (concat
                  (context-bindings definition)
-                 (map (fn [control]
-                        [(:name control) (assoc control :kind :control)])
-                      controls)
-                 lane-bindings
-                 shared-bindings
+                 control-bindings*
                  state-bindings))}))
 
 (defn- process-diagnostics
@@ -2731,32 +3032,40 @@
     nil))
 
 (defn- audio-channels-in
-  "The highest constant channel a body addresses on an `:input`/`:output` buffer,
-  and whether any such channel is dynamic (so the width cannot be counted).
+  "Per audio buffer, the highest constant channel a body addresses and whether any
+  such channel is dynamic (so the width cannot be counted).
 
   Only the entry body addresses the audio buffers — a callee is a function with
-  no buffer namespace — so this syntactic scan is the whole answer (D40)."
+  no buffer namespace — so this syntactic scan is the whole answer (D40). The two
+  directions are counted apart because their widths are independent (N6/R7e)."
   [form]
-  (let [max-channel (volatile! -1)
-        dynamic? (volatile! false)]
-    (letfn [(walk [form]
+  (let [state (volatile! {:input {:max-channel -1 :dynamic? false}
+                          :output {:max-channel -1 :dynamic? false}})]
+    (letfn [(note [direction channel]
+              (vswap! state update direction
+                      (fn [{:keys [max-channel] :as entry}]
+                        (cond
+                          (nil? channel)
+                          (assoc entry :max-channel (clojure.core/max max-channel 0))
+                          (number? channel)
+                          (assoc entry :max-channel
+                                 (clojure.core/max max-channel (long channel)))
+                          :else (assoc entry :dynamic? true)))))
+            (walk [form]
               (if (seq? form)
                 (do
                   (let [op (first form)]
                     (when (and (contains? '#{buffer-load buffer-store} op)
                                (audio-buffer? (second form)))
-                      (let [channel (call-channel op (nthrest form 2))]
-                        (cond
-                          (nil? channel) (vswap! max-channel max 0)
-                          (number? channel) (vswap! max-channel max (long channel))
-                          :else (vreset! dynamic? true)))))
+                      (note (second form)
+                            (call-channel op (nthrest form 2)))))
                   (run! walk form))
                 (cond
                   (vector? form) (run! walk form)
                   (map? form) (run! (fn [[key value]] (walk key) (walk value)) form)
                   :else nil)))]
       (walk form)
-      {:max-channel @max-channel :dynamic? @dynamic?})))
+      @state)))
 
 (defn- lower-process*
   "Lower the entry descriptor directly to explicit process IR. The public entry
@@ -2776,40 +3085,74 @@
          order (dependency-order unit)
          entry-id (:entry unit)
          definition (get definitions entry-id)
+         ;; The entry's own compile options are part of how it lowers, so they
+         ;; apply here whether or not the caller has merged them already (N7):
+         ;; a caller's explicit option still wins. A definition's
+         ;; `:control-bindings` may be written in the shorthand form, so it is
+         ;; normalized here too.
+         options (let [merged (merge (:options definition) options)]
+                   (cond-> merged
+                     (:control-bindings merged)
+                     (update :control-bindings
+                             descriptor/normalize-control-bindings)))
+         process (:process definition)
          _ (normalized-definition! definition)
-         ;; Count the audio width from the body when the caller did not declare
-         ;; it: one more than the highest channel an `:input`/`:output` access
-         ;; names, or 1 for a scalar body (D40).
-         {:keys [max-channel dynamic?]} (audio-channels-in (:body definition))
-         channels (cond
-                    (some? channels) channels
-                    dynamic? (fail "a dynamic audio-buffer channel requires an explicit :channels"
-                                   {:name (:name definition)})
-                    :else (clojure.core/max 1 (inc (long max-channel))))
-         _ (when-not (and (integer? channels) (pos? channels))
-             (fail "DSP process channels must be a positive integer"
-                   {:channels channels}))
+         ;; Count each audio width from the body when the caller did not declare
+         ;; it: one more than the highest channel that direction's accesses name,
+         ;; or 1 for a scalar body (D40).
+         {:keys [input output]} (audio-channels-in (:body definition))
+         input-max-channel (:max-channel input)
+         output-max-channel (:max-channel output)
+         ;; A tuple/record-returning body writes one output channel per returned
+         ;; lane, so its width is the return's leaf count (N6/R7d).
+         return-width (when-let [record (:return-record definition)]
+                        (count (record-leaves (:fields record) [])))
+         ;; The input and output widths are independent (N6/R7e). A definition
+         ;; that declared a width keeps it -- symmetrically (`:channels`) or per
+         ;; direction (`:input-channels`/`:output-channels`, or a tuple input
+         ;; type); otherwise each is counted from the body's own accesses.
+         input-declared? (:input-channels-declared? process)
+         output-declared? (:output-channels-declared? process)
+         input-channels (cond
+                          (when input-declared? (:input-channels process))
+                          (:input-channels process)
+                          (some? channels) channels
+                          (:dynamic? input)
+                          (fail "a dynamic audio-buffer channel requires an explicit :channels"
+                                {:name (:name definition)})
+                          :else (clojure.core/max 1 (inc (long input-max-channel))))
+         output-channels (cond
+                           return-width (clojure.core/max 1 (inc (long output-max-channel))
+                                                          (long return-width))
+                           output-declared? (:output-channels process)
+                           (some? channels) channels
+                           (:dynamic? output)
+                           (fail "a dynamic audio-buffer channel requires an explicit :channels"
+                                 {:name (:name definition)})
+                           :else (clojure.core/max 1 (inc (long output-max-channel))))
+         _ (doseq [[key value] [[:input-channels input-channels]
+                                [:output-channels output-channels]]]
+             (when-not (and (integer? value) (pos? value))
+               (fail "DSP process channel counts must be positive integers"
+                     {key value})))
+         ;; `:channels` keeps its output-width meaning for every consumer that
+         ;; reads it from the IR (the ABI, the backends).
+         channels output-channels
          expanded (expand-state (effective-state definition))
          states (:slots expanded)
          frame-capacity (long (or (:frame-capacity options)
                                   descriptor/default-frame-capacity))
-         ;; A fused entry renders `poly`'s voices in one call, so the one lane
-         ;; region it owns holds one slice per voice and each call site reads its
-         ;; own (F4). The fact is the definition's, marked where the fusion
-         ;; happens; a plain artifact has exactly one slice.
-         lane-slots (long (or (:dsp/lane-slots definition) 1))
-         {:keys [bindings controls lanes shared frames sample-rate]}
-         (process-bindings definition (:bindings expanded) frame-capacity)
-         ;; Callees are lowered first, in dependency order, so every call site
-         ;; can allocate its state partition (D19). The entry's lane layout goes
-         ;; with them: the region is laid out once, here, so a callee's
-         ;; `(lane control)` reads an offset this process fixed (F3), inside the
-         ;; slice this process's call site hands it (F4).
+         {:keys [bindings controls lanes shared frames sample-rate lane-slots]}
+         (process-bindings definition (:bindings expanded) frame-capacity
+                           input-channels (:control-bindings options))
+         ;; Callees are lowered first, in dependency order, so every call site can
+         ;; allocate its state partition (D19). A lane is read only in the entry,
+         ;; where the binding is made (N7), so a callee needs no lane context --
+         ;; and no `:control-bindings`, which name *this* entry's controls.
          modules (lower-definitions definitions (remove #(= entry-id %) order)
-                                    options
-                                    {:lanes lanes :lane-capacity frame-capacity
-                                     :lane-slots lane-slots})
-         buffers (process-buffers definition channels)
+                                    (dissoc options :control-bindings) nil true)
+         buffers (process-buffers definition input-channels output-channels
+                                  {:lanes (seq lanes) :shared (seq shared)})
          ;; A buffer is subscripted by channel only when it is per-channel.
          ;; Input and output are (they are channel-strided); a lane region is
          ;; not, and a one-channel buffer in a multi-channel process is a
@@ -2819,26 +3162,33 @@
          ;; The entry arena is its own state, then one partition per call site,
          ;; then local-array scratch. Partition sizes are static, so scratch
          ;; starts after the whole state region.
-         total-state (get (module-state-sizes definitions order) entry-id)
-         env (-> (environment bindings (signatures definitions) (or options {})
-                              (into {} (map (juxt :id identity) buffers))
-                              modules)
-                 ;; The lane accessor resolves here, where the region's offsets
-                 ;; are known. The same layout reaches every callee (F3), so a
-                 ;; `(lane c)` means the same slice wherever it is read -- and in
-                 ;; a fused entry the slice a read lands in is the call site's,
-                 ;; so the entry's own body has none (F4).
-                 (assoc :lanes lanes :lane-frame-capacity frame-capacity)
-                 (cond-> (> lane-slots 1) (assoc :lane-slots lane-slots)))
+         total-state (get (module-state-sizes definitions order true) entry-id)
+         env (environment bindings (signatures definitions) (or options {})
+                          (into {} (map (juxt :id identity) buffers))
+                          modules)
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
          _ (reset! (:scratch env) {:next total-state :entries []})
          output (lower-forms (:body definition) env)
-         ;; A `:void` value is no value: a body that ends in a process-shaped
-         ;; call has written its buffers and has nothing to store (F2).
-         scalar-output? (and (:value output) (not= :void (:type (:value output))))
+         ;; A tuple/record value is written one lane per output channel; a scalar
+         ;; is the one-channel sugar; a `:void` value is no value (F2, N6/R7d).
+         tuple-output? (and (:value output) (= :record (:type (:value output))))
+         scalar-output? (and (:value output)
+                             (not tuple-output?)
+                             (not= :void (:type (:value output))))
          _ (when scalar-output?
              (expect-type! :float (:value output) (:body definition)))
+         tuple-stores (when tuple-output?
+                        (mapv (fn [_ value channel]
+                                {:op :buffer-store
+                                 :buffer-id :output
+                                 :channel channel
+                                 :index {:op :frame :type :int}
+                                 :value value
+                                 :effects #{:write-memory}})
+                              (:record-leaves (:value output))
+                              (:values (:value output))
+                              (range)))
          ;; A scalar body is the one-channel sugar: lowering stores it to channel
          ;; 0. A `:void` body has written `:output` itself, per channel (D40).
          output-local (when scalar-output? (fresh-local! env "output" :float))
@@ -2877,6 +3227,7 @@
            (when output-declaration [output-declaration])
            (mapcat :statements (remove nil? state-results))
            (when output-store [output-store])
+           tuple-stores
            (map (fn [{:keys [state local]}]
                   {:op :state-store
                    :state-id (:name state)
@@ -2915,7 +3266,11 @@
          ir {:op :process
              :name (:name definition)
              :id entry-id
+             ;; `:channels` is the *output* width (N6/R7e); the input width is
+             ;; its own because a mono->stereo voice is the point.
              :channels channels
+             :input-channels input-channels
+             :output-channels channels
              :buffers buffers
              :memory memory
              :diagnostics diagnostics

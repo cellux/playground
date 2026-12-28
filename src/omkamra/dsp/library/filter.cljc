@@ -1,8 +1,8 @@
 (ns omkamra.dsp.library.filter
   "Filters: one-pole, biquad, and state-variable."
-  #?(:clj (:require [omkamra.dsp :as dsp]
-                    #_{:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
-                    [omkamra.dsp.library.envelope :refer [exponential-adsr]])
+  ;; Unconditional for the ClojureScript analyzer's `:uses` (N1/R6c).
+  (:require [omkamra.dsp.library.envelope :refer [exponential-adsr]])
+  #?(:clj (:require [omkamra.dsp :as dsp])
      :cljs (:require-macros [omkamra.dsp :as dsp])))
 
 ;; A named state-record shape, declared once and reused by a state declaration.

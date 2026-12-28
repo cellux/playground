@@ -171,7 +171,7 @@
   acceptable here because it is not the audio path.
 
   The chain is instrument-level, so its regions are too: one lane region and one
-  shared region for the whole instrument, handed to every channel's instance as
+  shared region for the whole instrument, handed to the chain's one instance as
   the flat arrays the interpreter reads (H2). The host writes them with
   `:write-lane!` / `:write-shared!`.
 

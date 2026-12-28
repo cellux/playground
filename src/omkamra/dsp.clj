@@ -12,7 +12,7 @@
             [omkamra.dsp.compiler :as compiler]
             [omkamra.dsp.debug :as debug]
             [omkamra.dsp.instance :as instance]
-            [omkamra.dsp.instance.jvm :as instance-jvm]
+            [omkamra.dsp.linker :as linker]
             [omkamra.dsp.readers]
             [omkamra.dsp.re-export :refer [defalias]]
             [omkamra.dsp.source :as source]
@@ -43,6 +43,60 @@
                     [reference (var-symbol v)]))))
         (ns-refers ns)))
 
+;; Under ClojureScript macroexpansion the definition site is not the JVM's
+;; `*ns*`: the ClojureScript compiler passes the caller's namespace analysis in
+;; `&env` (`:ns`), whose `:requires`/`:uses` carry the `:as`/`:refer` mappings a
+;; static `.cljs`/`.cljc` definition needs (N1). `dsp.clj` does not require
+;; `cljs.*`; it reads the maps the analyzer already built.
+
+(clojure.core/defn- cljs-capture-site
+  [ns-map]
+  (let [aliases (into {}
+                      (remove (clojure.core/fn [[alias target]]
+                                (or (= alias target)
+                                    (not (symbol? target)))))
+                      (:requires ns-map))
+        refers (into {}
+                     (keep (clojure.core/fn [[reference lib]]
+                             (when (and (symbol? reference)
+                                        (symbol? lib)
+                                        (not (contains? #{'cljs.core 'clojure.core} lib)))
+                               [reference (symbol (str lib) (str reference))])))
+                     (:uses ns-map))]
+    [(:name ns-map) aliases refers]))
+
+(clojure.core/defn- capture-site
+  "The definition site's namespace, aliases and refers: the ClojureScript
+  analyzer's `&env` when present, otherwise the JVM's own `*ns*`."
+  [env]
+  (if-let [ns-map (:ns env)]
+    (cljs-capture-site ns-map)
+    [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)]))
+
+(clojure.core/defn- capture-definition-form
+  "The macro's expansion for a captured definition: its quoted descriptor, or —
+  when it references external definitions — one that names them in
+  `:dsp/dependencies`.
+
+  On the JVM each reference is a Var (`#'sym`), so redefining a callee is seen
+  live. In ClojureScript it is the namespace-qualified variable itself, which is
+  also what makes the compiler include the namespace and report a missing
+  require or a misspelling."
+  [env descriptor]
+  (let [dependencies (linker/external-dependencies descriptor)]
+    (if (empty? dependencies)
+      (list 'quote descriptor)
+      (let [cljs? (boolean (:ns env))
+            entries (into (array-map)
+                          (map (clojure.core/fn [[id reference]]
+                                 [(list 'quote id)
+                                  (if cljs? reference (list 'var reference))]))
+                          dependencies)]
+        (list 'assoc
+              (list 'quote descriptor)
+              :dsp/dependencies
+              entries)))))
+
 (clojure.core/defn- macro-fail
   [message form path data]
   (capture/fail message (macro-source form) form path data))
@@ -60,12 +114,13 @@
       (buffer-store :output 0 0 sample)
       (buffer-store :output 1 0 sample))
 
-  An explicit descriptor may be packed into the parameter vector:
+  A descriptor map may precede the body, for parameters that are not `:float`:
 
     (dsp/defn gain
-      [{:params [{:name sample :type :float}]
-        :return-type :float}
-       sample])
+      {:params [{:name sample :type :float}
+                {:name amount :type :float}]
+       :return-type :float}
+      (* sample amount))
 
   A definition asks to be **copied into its call sites** rather than called with
   `^:inline` on its name, or with `:inline true` in the descriptor. Inlining is
@@ -79,10 +134,12 @@
   (when-not (capture/valid-definition-name? name)
     (macro-fail "dsp/defn name must be a non-blank symbol"
                 &form [:name] {:name name}))
-  (list 'def name
-        (list 'quote (capture/capture-function "dsp/defn" name &form (ns-name *ns*)
-                                               (macro-aliases *ns*) (macro-refers *ns*)
-                                               args))))
+  (let [[ns-name aliases refers] (capture-site &env)]
+    (list 'def name
+          (capture-definition-form
+           &env
+           (capture/capture-function "dsp/defn" name &form ns-name
+                                     aliases refers args)))))
 
 (clojure.core/defmacro fn
   "Capture an anonymous DSP definition as a value.
@@ -108,9 +165,11 @@
       (-> (dsp/fn [sample] {:inline true} (max -1.0 (min 1.0 sample)))
           (unison {:count 3})))"
   [& args]
-  (list 'quote (capture/capture-function "dsp/fn" (gensym "dsp-fn-") &form (ns-name *ns*)
-                                         (macro-aliases *ns*) (macro-refers *ns*)
-                                         args)))
+  (let [[ns-name aliases refers] (capture-site &env)]
+    (capture-definition-form
+     &env
+     (capture/capture-function "dsp/fn" (gensym "dsp-fn-") &form ns-name
+                               aliases refers args))))
 
 (clojure.core/defmacro defstruct
   "Capture a DSP state-record shape as data bound to a Var.
@@ -134,8 +193,9 @@
   (when-not (capture/valid-definition-name? name)
     (macro-fail "dsp/defstruct name must be a non-blank symbol"
                 &form [:name] {:name name}))
-  (list 'def name
-        (list 'quote (capture/capture-struct name &form (ns-name *ns*) params body))))
+  (let [[ns-name] (capture-site &env)]
+    (list 'def name
+          (list 'quote (capture/capture-struct name &form ns-name params body)))))
 
 (clojure.core/defmacro def
   "Bind `name` to a DSP definition produced by a transformer.
@@ -155,7 +215,8 @@
   (when-not (capture/valid-definition-name? name)
     (macro-fail "dsp/def name must be a non-blank symbol"
                 &form [:name] {:name name}))
-  (let [source (macro-source &form)]
+  (let [[ns-name] (capture-site &env)
+        source (capture/source-of &form ns-name)]
     `(~'def ~name
             (let [definition# ~definition]
               (when-not (and (map? definition#) (= :function (:dsp/kind definition#)))
@@ -198,40 +259,19 @@
                           jvm-artifact)]
       (assoc compiled :initialize (:reset compiled)))))
 
-;; The JVM world's own reader and macros, for a caller that would rather have a
-;; source string read by Clojure than by SCI. It is registered as `source`'s
-;; `:native` evaluator, so it is only reached when a string is compiled with
-;; `{:evaluator :native}`.
-(clojure.core/defmethod source/evaluate :native
-  [source {:keys [definition]}]
-  (binding [*ns* (or (find-ns 'user) *ns*)]
-    (load-string source)
-    (let [v (resolve definition)]
-      (when-not (var? v)
-        (throw (ex-info "the DSP source did not define the requested name"
-                        {:definition definition})))
-      {:definition @v
-       ;; `find-ns` reaches them, so no supplied definitions are needed.
-       :definitions {}})))
-
-(clojure.core/defn- library-definitions
-  "The DSP library descriptors, loaded on demand.
-
-  A static-only JVM app — one that writes its DSP with the macros and never
-  compiles a string — never reaches this, so it never pulls
-  `omkamra.dsp.library-registry` (or SCI) in."
-  []
-  (deref (requiring-resolve 'omkamra.dsp.library-registry/library-definitions)))
-
 (clojure.core/defn compile
   "Compile a DSP definition — or a source string that defines one — for a target.
 
   This is the JVM world's face of `omkamra.dsp.source/compile`: it supplies the
-  two things the world owns — the JVM backend, registered as
-  `compiler/compile-target`'s `:jvm` method, and the DSP library the SCI front end
-  seeds from. It reaches a definition the same way it always has, through `link`
-  and the JVM's own namespace lookup, and a source string through the same SCI
-  front end the browser uses (or `{:evaluator :native}` for Clojure itself).
+  JVM backend, registered as `compiler/compile-target`'s `:jvm` method. It
+  reaches a definition the same way it always has, through `link` and the JVM's
+  own namespace lookup, and a source string through the same SCI front end the
+  browser uses.
+
+  The DSP library is *not* seeded by default (N1/R6d): a source string that
+  calls it passes `:library` (`omkamra.dsp.library-registry/library-definitions`,
+  or the subset it needs). The facade stays free of the library registry, so a
+  static-only JVM app that writes its DSP with the macros never loads it.
 
   The Wasm target returns WAT plus its linear-memory ABI; the browser-side WABT
   assembler turns that WAT into a binary module. The default `:entry` is
@@ -240,8 +280,7 @@
   ([definition]
    (compile definition {}))
   ([definition compile-options]
-   (source/compile definition (merge {:library (library-definitions)}
-                                     compile-options))))
+   (source/compile definition (or compile-options {}))))
 
 ;; The instance lifecycle lives in `omkamra.dsp.instance` (P13d): the JVM host
 ;; drives an instance from its own body, and it should not have to load this
@@ -254,13 +293,15 @@
 ;; `defalias` lives in `omkamra.dsp.re-export` because the IR facade re-exports
 ;; through it too, and one macro with one docstring beats two copies.
 
+;; The JVM-only raw ABIs `process-checked!` / `process-unchecked!` are *not*
+;; re-exported here (N5): they are reachable through
+;; `omkamra.dsp.instance.jvm`, and `dsp.clj` and `dsp.cljs` expose the same
+;; lifecycle vocabulary without them.
 (defalias dump debug/dump)
 (defalias process-instance? instance/process-instance?)
 (defalias create-instance instance/create-instance)
 (defalias destroy! instance/destroy!)
 (defalias invoke instance/invoke)
 (defalias process! instance/process!)
-(defalias process-checked! instance-jvm/process-checked!)
-(defalias process-unchecked! instance-jvm/process-unchecked!)
 (defalias initialize! instance/initialize!)
 (defalias reset! instance/reset!)

@@ -136,8 +136,13 @@
      :physical-type physical-type
      ;; One evaluation per frame (D40): the output has `:count` channels and the
      ;; body addresses them explicitly, so there is no channel loop or binding.
+     ;; `:channels` keeps its output-width meaning (N6/R7e); the two asymmetric
+     ;; counts name each direction, so a host reads `:input-channels` to size an
+     ;; input buffer and `:output-channels` (or `:channels`) to size an output.
      :channels {:count (:channels ir)
                 :type :int}
+     :input-channels (long (or (:input-channels ir) 1))
+     :output-channels (long (or (:output-channels ir) (:channels ir) 1))
      :inputs inputs
      :outputs outputs
      :buffers buffers

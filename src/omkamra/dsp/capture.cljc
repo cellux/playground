@@ -66,6 +66,21 @@
               :else []))]
     (set (mapcat walk forms))))
 
+(defn reference-candidates
+  "Every symbol appearing anywhere in `forms`, head position or not.
+
+  `reference-symbols` reads call heads; a `:struct` name and a struct-typed
+  `:return-type` are bare references instead, so the resolution snapshot needs a
+  collector that sees them (N1)."
+  [forms]
+  (letfn [(walk [form]
+            (cond
+              (symbol? form) [form]
+              (seq? form) (mapcat walk form)
+              (coll? form) (mapcat walk form)
+              :else []))]
+    (set (mapcat walk forms))))
+
 (defn referenced-aliases
   "Only the aliases `references` names, as `{alias namespace}`."
   [references aliases]
@@ -121,30 +136,14 @@
                      [(first args) (next args)]
                      [nil args])
         [params & body] args
-        explicit-spec? (or (map? params)
-                           (and (vector? params)
-                                (= 2 (count params))
-                                (map? (first params))
-                                (contains? (first params) :params)))
-        ;; `body-parent` is the form whose children are the body forms, which is
-        ;; how `box-body` finds a *bare number* body's text (D92): the body is a
-        ;; suffix of that form's children. It is the definition form, except in
-        ;; the packed explicit-spec shape, whose body lives inside the parameter
-        ;; vector itself.
-        [spec body body-parent]
-        (cond
-          (and (vector? params)
-               (= 2 (count params))
-               (map? (first params))
-               (contains? (first params) :params))
-          [(first params) [(second params)] params]
-
-          (map? params)
-          [params body form]
-
-          :else
-          [{:params params} body form])
-        explicit-params? explicit-spec?
+        ;; Two parameter shapes remain (N8): the shorthand vector and the
+        ;; map-spec. The packed `[{:params …} body]` shape is gone, so the body
+        ;; always lives in the definition form itself — which is also what
+        ;; `box-body` walks to find a *bare number* body's text (D92).
+        explicit-params? (map? params)
+        [spec body] (if explicit-params?
+                      [params body]
+                      [{:params params} body])
         params (:params spec)
         [options body] (if (and (not explicit-params?)
                                 (seq body)
@@ -174,7 +173,13 @@
     (when (contains? spec :dependencies)
       (fail (str label " infers dependencies from ordinary DSP calls")
             source form [:dependencies] {:name name}))
-    (let [references (reference-symbols body)]
+    (let [state (:state spec)
+          struct-references (concat (keep :struct state)
+                                    [(when-not (contains? #{:float :int :boolean :void}
+                                                          (:return-type spec))
+                                       (:return-type spec))])
+          references (into (reference-symbols (concat body (keep :next state)))
+                           (reference-candidates struct-references))]
       (cond-> {:dsp/kind :function
                :name name
                :params params
@@ -183,7 +188,7 @@
                ;; Like `clojure.core/defn`, several body forms are an implicit
                ;; `(do ...)`. A single form is left exactly as written, so a
                ;; captured descriptor's `[:body 0]` is still the author's form.
-               :body (let [boxed (source-reader/box-body body-parent body)]
+               :body (let [boxed (source-reader/box-body form body)]
                        (if (= 1 (count body)) boxed [(cons 'do boxed)]))
                :source source
                :resolution (resolution references aliases refers)}
@@ -229,7 +234,13 @@
   definitions, transitively, so a chain of transforms links.
 
   `value-of` unwraps an entry to its definition value: the JVM's is `deref` of a
-  Var, the browser's is the value itself (P13d)."
+  Var, the browser's is the value itself (P13d).
+
+  Only values that *are* definitions — a Var on the JVM, a descriptor map in
+  either world — become supplied definitions. A symbol-valued dependency names a
+  definition the resolver looks up instead (a served payload replaces a JVM Var
+  with its symbol), so it is left for the linker rather than mistaken for a
+  descriptor."
   [value-of entries]
   (loop [pending (vec entries)
          found {}]
@@ -240,9 +251,10 @@
             dependencies (when (map? value) (:dsp/dependencies value))
             fresh (when (map? dependencies)
                     (reduce-kv (fn [m id dependency]
-                                 (if (contains? found id)
-                                   m
-                                   (assoc m id dependency)))
+                                 (if (and (not (contains? found id))
+                                          (or (map? dependency) (var? dependency)))
+                                   (assoc m id dependency)
+                                   m))
                                {}
                                dependencies))]
         (recur (into (pop pending) (vals fresh))

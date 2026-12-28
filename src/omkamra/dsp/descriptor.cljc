@@ -91,17 +91,36 @@
 (def ^:private Reference
   [:or symbol? keyword? [:fn quoted-symbol?]])
 
-;; A return type is either a logical scalar or a reference to a `defstruct`
-;; shape, resolved by the linker into a record return (multi-output).
+;; A tuple is a fixed-width, homogeneous product of `:float` lanes (N6). Its
+;; shorthand, used in map-spec `:params`/`:return-type`, is `[:tuple n :float]`
+;; (`:float` may be omitted); the canonical type is
+;; `{:type :tuple :count n :element :float}`. The linker lowers it to the same
+;; multi-output product a named `:record` uses.
+(def ^:private TupleShorthand
+  [:or
+   [:tuple [:= :tuple] pos-int?]
+   [:tuple [:= :tuple] pos-int? [:= :float]]])
+
+(def ^:private TupleType
+  [:map {:closed true}
+   [:type [:= :tuple]]
+   [:count pos-int?]
+   [:element [:= :float]]])
+
+(def ^:private TupleTypeSource
+  [:or TupleShorthand TupleType])
+
+;; A return type is either a logical scalar, a tuple, or a reference to a
+;; `defstruct` shape, resolved by the linker into a record return (multi-output).
 (def ^:private ReturnType
-  [:or LogicalType Reference])
+  [:or LogicalType Reference TupleTypeSource])
 
 (def ^:private ParameterSource
   [:or
    symbol?
    [:map {:closed true}
     [:name Name]
-    [:type {:optional true} ValueType]]])
+    [:type {:optional true} [:or ValueType TupleTypeSource]]]])
 
 (def ^:private StateSource
   [:or
@@ -145,27 +164,14 @@
     ;; block size (P9's invariance requirement).
     [:smooth {:optional true} number?]
     [:slew {:optional true} number?]
-    ;; A lane's value is supplied by the host one float *per frame*, from the
-    ;; process's `:lanes` region, instead of as one block-rate scalar. It is the
-    ;; host's mechanism for arbitrary automation curves; `:smooth` and `:slew`
-    ;; compose with it, since they only change what the lane's target is.
-    [:lane {:optional true} boolean?]
-    ;; `:has-lane` is the *additive* counterpart: the control keeps its
-    ;; block-rate scalar and gains a per-frame lane beside it, which the DSP
-    ;; reads with `(lane control)` and the host may fill. A `:lane` region is
-    ;; mandatory, but a `:has-lane` one is optional — an untouched region reads
-    ;; zero, so a host that never sends automation gets the plain scalar.
-    [:has-lane {:optional true} boolean?]
-    ;; The lane a control carries, when the control was expanded per slot: a lane
-    ;; belongs to a *control*, so every slot's copy names the one lane they all
-    ;; read -- from their own slice of the region (F4).
-    [:lane-name {:optional true} symbol?]
-    ;; `:shared` is the *global* counterpart of a control: the value is read
-    ;; from the process's `:shared` region, one region per *pool*, instead of
-    ;; from this instance's control storage. The control leaves the scalar
-    ;; list, so its name *is* the region read — a broadcast parameter, written
-    ;; once by the host rather than once per voice (M5).
-    [:shared {:optional true} boolean?]]])
+    ;; How a control is *bound* -- a block-rate scalar, a per-frame lane, a
+    ;; scalar plus a lane, or a pool-wide shared value -- is a compile-time
+    ;; decision (N7), so it is not a declaration here. These keys are still
+    ;; accepted by the schema only so that writing one is refused with a clear
+    ;; message rather than as a shape error.
+    [:lane {:optional true} any?]
+    [:has-lane {:optional true} any?]
+    [:shared {:optional true} any?]]])
 
 (def ^:private BufferSource
   [:map {:closed true}
@@ -192,9 +198,31 @@
      [:name {:optional true} [:or symbol? keyword?]]
      [:type {:optional true} ValueType]]]
    [:controls {:optional true} [:vector ControlSource]]
+   ;; `:channels N` is symmetric shorthand for `N` in and `N` out; the two
+   ;; asymmetric counts override it per direction (N6/R7e).
    [:channels {:optional true} int?]
+   [:input-channels {:optional true} pos-int?]
+   [:output-channels {:optional true} pos-int?]
    [:buffers {:optional true} [:vector BufferSource]]
    [:lifecycle {:optional true} Lifecycle]])
+
+;; How a control is *bound* is a compile-time decision (N7), not a DSP fact: a
+;; control's `:process` declaration stays pure math, and the caller says how its
+;; value reaches the instance. `:scalar` is a block-rate parameter; `:lane`
+;; replaces it with a per-frame curve; `:additive-lane` keeps the scalar and adds
+;; an optional curve, summed before the body reads the control; `:shared` reads
+;; the one pool-wide region. The map form carries the lane a fused entry's slot
+;; reads and which slice of it (`F4`), so a per-slot control names one lane.
+(def ^:private ControlBindingMode
+  [:enum :scalar :lane :additive-lane :shared])
+
+(def ^:private ControlBinding
+  [:or
+   ControlBindingMode
+   [:map {:closed true}
+    [:mode ControlBindingMode]
+    [:lane {:optional true} Name]
+    [:slot {:optional true} nat-int?]]])
 
 (def ^:private CompilerOptions
   [:map {:closed true}
@@ -202,6 +230,9 @@
    [:entry {:optional true} [:enum :function :process]]
    [:precision {:optional true} [:enum :f32 :f64]]
    [:channels {:optional true} int?]
+   ;; `{control (:scalar | :lane | :additive-lane | :shared) | {:mode ...}}`.
+   ;; Only meaningful for `:entry :process`.
+   [:control-bindings {:optional true} [:map-of Name ControlBinding]]
    [:checks {:optional true} [:enum :development :none]]
    [:optimize {:optional true} boolean?]
    ;; Reject an unbounded loop or a dynamic array/state index at compile time
@@ -264,12 +295,7 @@
    ;; it was derived from, so that voice evaluates the controls and ramps them,
    ;; once per call site. The declaration still travels -- the derived interface
    ;; is the voice's, mode included -- but this definition must not ramp too (F1).
-   [:dsp/forwarded-controls {:optional true} boolean?]
-   ;; A derived definition that renders `n` voices in one call -- `poly` -- owns
-   ;; one lane region with one slice per voice, so a lane read by a call site
-   ;; resolves inside that call site's slice (F4). The fact is the entry's, so it
-   ;; travels on the definition rather than being recomputed by each backend.
-   [:dsp/lane-slots {:optional true} pos-int?]])
+   [:dsp/forwarded-controls {:optional true} boolean?]])
 
 (def ^:private SourceForm
   [:schema {:registry {::source-form
@@ -338,12 +364,41 @@
            :malli/explanation explanation}))
   value)
 
+(defn- tuple-type-value
+  "The canonical tuple type for a `[:tuple n :float]` shorthand or a tuple map,
+  or nil when `type` is not a tuple type."
+  [type]
+  (cond
+    (and (vector? type) (= :tuple (first type)))
+    {:type :tuple :count (second type) :element (or (nth type 2) :float)}
+    (and (map? type) (= :tuple (:type type)))
+    {:type :tuple :count (:count type) :element (or (:element type) :float)}
+    :else nil))
+
+(defn- normalize-type
+  "Canonicalize a declared value or return type. A scalar or struct reference is
+  returned unchanged; a tuple shorthand becomes the canonical tuple map."
+  [type source path]
+  (if-let [tuple (tuple-type-value type)]
+    (do
+      (when-not (integer? (:count tuple))
+        (fail "DSP tuple types require an integer element count"
+              source path {:type type :count (:count tuple)}))
+      (when-not (pos? (:count tuple))
+        (fail "DSP tuple types require a positive element count"
+              source path {:type type :count (:count tuple)}))
+      (when-not (= :float (:element tuple))
+        (fail "DSP tuple elements must be :float"
+              source path {:type type :element (:element tuple)}))
+      {:type :tuple :count (:count tuple) :element :float})
+    type))
+
 (defn- normalize-param
-  [param _source _path]
+  [param source path]
   (let [[name type] (if (symbol? param)
                       [param :float]
                       [(:name param) (or (:type param) :float)])]
-    {:name name :type type}))
+    {:name name :type (normalize-type type source (conj (vec path) :type))}))
 
 (defn- normalize-params
   [params source]
@@ -502,6 +557,13 @@
     (number? form) (if (integer? form) :int :float)
     (boolean? form) :boolean
     (symbol? form) (get env form)
+    ;; A vector literal is a tuple value: a fixed-width product of `:float`
+    ;; lanes. An empty vector has no type (the IR refuses it).
+    (vector? form)
+    (when (seq form)
+      (let [types (mapv #(expression-type % env source path) form)]
+        (when (every? #{:float} types)
+          {:type :tuple :count (count form) :element :float})))
     (seq? form)
     (let [op (first form)
           args (next form)
@@ -553,6 +615,16 @@
                   else-type (expression-type else env source path)]
               (when (= then-type else-type) then-type))))
 
+        (= op 'nth)
+        ;; The tuple reader: `(nth t i)` with a constant, in-range index.
+        (when (and (= 2 (count args)) (integer? (second args)))
+          (let [index (second args)
+                tuple-type (expression-type (first args) env source path)]
+            (when (and (= :tuple (:type tuple-type))
+                       (not (neg? index))
+                       (< index (:count tuple-type)))
+              :float)))
+
         (= op 'let)
         (let [[bindings & body] args]
           (when (and (vector? bindings)
@@ -562,8 +634,16 @@
                    env env]
               (if-let [[[name init] & remaining] (seq pairs)]
                 (let [init-type (expression-type init env source path)]
-                  (when (and (valid-name? name) init-type)
-                    (recur remaining (assoc env name init-type))))
+                  (cond
+                    (and (valid-name? name) init-type)
+                    (recur remaining (assoc env name init-type))
+                    ;; Tuple destructuring: `[a b]` binds each name to a lane.
+                    (and (vector? name)
+                         (= :tuple (:type init-type))
+                         (= (count name) (:count init-type))
+                         (every? valid-name? name))
+                    (recur remaining (into env (map (fn [n] [n :float]) name)))
+                    :else nil))
                 (expression-type (if (= 1 (count body))
                                    (first body)
                                    (cons 'do body))
@@ -630,7 +710,11 @@
     ;; A body that writes the process output buffer is a process: it may be
     ;; `:void` (per-channel stores, D40) instead of returning the one-channel
     ;; scalar sugar. Any other void body is still a mismatch.
+    ;; A record/tuple return has already been resolved by the linker (the
+    ;; declared shape lives in `:return-record`), and the body's value is checked
+    ;; against it during IR lowering, so the scalar comparison does not apply.
     (when (and actual
+               (not= :record return-type)
                (not= actual return-type)
                (not (and (= :void actual) (writes-output? body))))
       (fail "DSP expression does not match the declared return type"
@@ -705,6 +789,14 @@
     (when (and (map? control) (contains? control :smooth) (contains? control :slew))
       (fail "DSP control smoothing and slew limiting are alternatives"
             source path {:control control}))
+    ;; A control is pure DSP math: how it is *bound* is a compile-time decision
+    ;; (N7), so it is said with `:control-bindings` rather than declared here.
+    (when (and (map? control)
+               (some #(contains? control %) [:lane :has-lane :shared]))
+      (fail (str "DSP control binding is a compile option: say how the control is"
+                 " bound with :control-bindings instead of declaring :lane,"
+                 " :has-lane, or :shared in :process :controls")
+            source path {:name name :control control}))
     ;; Shorthand controls arrive as symbols or keywords, so every mode check
     ;; must first establish that there is a control map at all.
     (when (and (map? control) (contains? control :smooth) (not= :float type))
@@ -713,22 +805,6 @@
     (when (and (map? control) (contains? control :slew) (not= :float type))
       (fail "DSP slewed controls must have type :float"
             source path {:name name :type type}))
-    (when (and (map? control) (:lane control) (not= :float type))
-      (fail "DSP per-frame lane controls must have type :float"
-            source path {:name name :type type}))
-    (when (and (map? control) (:has-lane control) (not= :float type))
-      (fail "DSP lane-carrying controls must have type :float"
-            source path {:name name :type type}))
-    (when (and (map? control) (:lane control) (:has-lane control))
-      (fail "a DSP control cannot be a lane and lane-carrying at once"
-            source path {:name name}))
-    (when (and (map? control) (:shared control) (not= :float type))
-      (fail "DSP shared controls must have type :float"
-            source path {:name name :type type}))
-    (when (and (map? control) (:shared control)
-               (or (:lane control) (:has-lane control)))
-      (fail "a DSP control cannot be a shared variable and a lane at once"
-            source path {:name name}))
     (cond-> {:name name :type type}
       (and (map? control) (contains? control :default))
       (assoc :default
@@ -738,13 +814,7 @@
                (normalize-initializer (:default control) type source
                                       (conj path :default))))
       (map? control)
-      (merge (select-keys control [:smooth :slew])
-             (when (:lane control) {:lane true})
-             (when (:has-lane control) {:has-lane true})
-             ;; The lane an expanded control carries, so every slot's copy names
-             ;; the one lane they read (F4).
-             (when (:lane-name control) {:lane-name (:lane-name control)})
-             (when (:shared control) {:shared true})))))
+      (merge (select-keys control [:smooth :slew])))))
 
 (defn- normalize-buffer-name
   [name source path]
@@ -755,21 +825,24 @@
   name)
 
 (defn- normalize-buffers
-  [buffers channels source input?]
-  (let [buffers (if (nil? buffers)
+  [buffers input-channels output-channels source input?]
+  (let [default-for (fn [direction]
+                      (if (= :input direction) input-channels output-channels))
+        buffers (if (nil? buffers)
                   ;; A generator (`:input false`, D23) has no input buffer at
                   ;; all, so its body cannot load a sample and its effects stay
                   ;; free of a spurious `:read-memory`.
                   (cond-> [{:name :output :direction :output
-                            :channels channels :type :float}]
+                            :channels output-channels :type :float}]
                     input? (conj {:name :input :direction :input
-                                  :channels channels :type :float}))
+                                  :channels input-channels :type :float}))
                   (mapv (fn [buffer]
                           (assoc buffer
                                  :name (normalize-buffer-name
                                         (:name buffer) source
                                         [:process :buffers :name])
-                                 :channels (or (:channels buffer) channels)
+                                 :channels (or (:channels buffer)
+                                               (default-for (:direction buffer)))
                                  :type (or (:type buffer) :float)))
                         buffers))]
     (let [buffer-names (map :name buffers)]
@@ -782,12 +855,18 @@
         (fail "DSP process buffer channel counts must be positive integers"
               source [:process :buffers index :channels]
               {:channels (:channels buffer)})))
-    (when (some #(and (#{:input :output} (:direction %))
-                      (not= channels (:channels %)))
+    (when (some #(and (= :input (:direction %))
+                      (not= input-channels (:channels %)))
                 buffers)
-      (fail "DSP process input and output buffers must match process channels"
+      (fail "DSP process input buffers must match the input channel count"
             source [:process :buffers]
-            {:channels channels :buffers buffers}))
+            {:input-channels input-channels :buffers buffers}))
+    (when (some #(and (= :output (:direction %))
+                      (not= output-channels (:channels %)))
+                buffers)
+      (fail "DSP process output buffers must match the output channel count"
+            source [:process :buffers]
+            {:output-channels output-channels :buffers buffers}))
     (when (some #(and (#{:input :output} (:direction %))
                       (not= :float (:type %)))
                 buffers)
@@ -804,17 +883,39 @@
 (defn- normalize-process
   [process params source]
   (let [channels (or (:channels process) 1)
+        declared? (contains? process :channels)
         ;; `:input false` declares a generator: it has no sample parameter, no
         ;; input buffer, and every parameter is a control. An absent `:input`
         ;; still means the default port, so `false` is the only way to say
         ;; "none".
         input? (not (false? (:input process)))
+        ;; The sample parameter, named by the input port or defaulting to the
+        ;; first. Its declared type may be a tuple: a tuple input is a stereo (or
+        ;; wider) input read, one lane per buffer channel (N6/R7e).
+        sample-param (when input?
+                       (or (when-let [name (and (map? (:input process))
+                                                (some? (:name (:input process))))]
+                             (some #(when (= name (:name %)) %) params))
+                           (first params)))
+        sample-width (when (and sample-param
+                                (tuple-type-value (:type sample-param)))
+                       (:count (tuple-type-value (:type sample-param))))
+        ;; `:channels N` is symmetric shorthand; the asymmetric counts override
+        ;; it per direction, and a tuple input type declares the input width
+        ;; itself (N6/R7e).
+        input-channels (or (:input-channels process)
+                           (when declared? channels)
+                           sample-width
+                           1)
+        output-channels (or (:output-channels process)
+                            (when declared? channels)
+                            1)
         input (when input?
                 (normalize-process-port (:input process)
-                                        (:name (first params)) :float channels
+                                        (:name (first params)) :float input-channels
                                         source [:process :input] params))
         output (normalize-process-port (:output process)
-                                       :output :float channels
+                                       :output :float output-channels
                                        source [:process :output] nil)
         frames (or (:frames process) {:name :frames :type :int})
         sample-rate (or (:sample-rate process)
@@ -824,35 +925,14 @@
                    (if input?
                      (mapv :name (rest params))
                      (mapv :name params)))
-        buffers (normalize-buffers (:buffers process) channels source input?)
-        ;; Lane controls share one flat, host-written region: one slice of
-        ;; `:frame-capacity` frames per lane. The slicing is an addressing
-        ;; detail of the kernel; the host sees one named lane per control.
-        lane-controls (filterv #(and (map? %) (or (:lane %) (:has-lane %))) controls)
-        ;; Shared controls share one flat, host-written region that the *pool*
-        ;; owns, so every instance of this process reads the same slice (M5). It
-        ;; is deliberately the same shape as the lane region: a shared control
-        ;; reuses the lane addressing and the lane delivery path.
-        shared-controls (filterv #(and (map? %) (:shared %)) controls)
-        buffers (if (seq lane-controls)
-                  (do
-                    (when (some #(= :lanes (:name %)) buffers)
-                      (fail "DSP process buffers cannot be named :lanes"
-                            source [:process :buffers] {}))
-                    (conj buffers {:name :lanes :direction :control
-                                   :channels 1 :type :float}))
-                  buffers)
-        buffers (if (seq shared-controls)
-                  (do
-                    (when (some #(= :shared (:name %)) buffers)
-                      (fail "DSP process buffers cannot be named :shared"
-                            source [:process :buffers] {}))
-                    (conj buffers {:name :shared :direction :control
-                                   :channels 1 :type :float}))
-                  buffers)]
-    (when-not (and (integer? channels) (pos? channels))
-      (fail "DSP process channels must be a positive integer"
-            source [:process :channels] {:channels channels}))
+        buffers (normalize-buffers (:buffers process) input-channels output-channels
+                                   source input?)]
+    (doseq [[key value] [[:channels channels]
+                         [:input-channels input-channels]
+                         [:output-channels output-channels]]]
+      (when-not (and (integer? value) (pos? value))
+        (fail "DSP process channel counts must be positive integers"
+              source [:process key] {key value})))
     (when-not (= :float (or (:type sample-rate) :float))
       (fail "DSP process sample-rate metadata must have type :float"
             source [:process :sample-rate] {:sample-rate sample-rate}))
@@ -878,11 +958,8 @@
                                          sort
                                          vec)
           lifecycle (merge {:init true :reset true} (:lifecycle process))]
-      (when (and input? (not= channels (:channels input) (:channels output)))
-        (fail "DSP process input and output channels must match"
-              source [:process] {:channels channels
-                                 :input (:channels input)
-                                 :output (:channels output)}))
+      ;; The input and output widths are independent (N6/R7e): a mono→stereo
+      ;; voice is the whole point, so there is no match to enforce.
       (when (seq duplicate-signature-names)
         (fail "DSP process signature names must be unique"
               source [:process]
@@ -896,11 +973,24 @@
        :frames frames
        :sample-rate sample-rate
        :controls controls
-       :channels channels
-       ;; `:channels` above is always concrete (default 1); this records whether
-       ;; the author actually wrote one, so the lowerer can count the width from
-       ;; the body otherwise (D40).
-       :channels-declared? (contains? process :channels)
+       ;; `:channels` keeps its historical meaning -- the *output* width -- so a
+       ;; host that sizes an output buffer from it is unaffected; `:input-channels`
+       ;; is new, and the asymmetric declaration (N6/R7e) sets either directly.
+       :channels output-channels
+       :input-channels input-channels
+       :output-channels output-channels
+       ;; These record whether the author declared a width (symmetrically or
+       ;; per direction, or with a tuple input type), so the lowerer counts from
+       ;; the body only otherwise (D40).
+       :input-channels-declared? (or declared?
+                                     (contains? process :input-channels)
+                                     (some? sample-width))
+       :output-channels-declared? (or declared?
+                                      (contains? process :output-channels))
+       :channels-declared? (or declared?
+                               (contains? process :input-channels)
+                               (contains? process :output-channels)
+                               (some? sample-width))
        :buffers buffers
        :lifecycle lifecycle})))
 
@@ -930,12 +1020,42 @@
                  :actual (:float->int options)}))
   options)
 
+(defn control-name
+  "The symbol a control binding or declaration is keyed by."
+  [name]
+  (if (keyword? name) (symbol (clojure.core/name name)) name))
+
+(defn normalize-control-binding
+  "A control binding as a map with a mode, so every consumer reads one shape.
+
+  A bare mode keyword names the control's own lane, in slice 0."
+  [binding]
+  (let [[mode binding] (if (map? binding) [(:mode binding) binding] [binding {}])]
+    (cond-> {:mode mode}
+      (:lane binding) (assoc :lane (control-name (:lane binding)))
+      (contains? binding :slot) (assoc :slot (long (:slot binding))))))
+
+(defn normalize-control-bindings
+  "Normalize a `:control-bindings` option, keyed by control symbol.
+
+  The value is either a bare mode keyword or a `{:mode ...}` map; both become
+  the map form, so lowering never has to branch on the two."
+  [bindings]
+  (into {}
+        (map (fn [[name binding]]
+               [(control-name name) (normalize-control-binding binding)]))
+        bindings))
+
 (defn normalize-options
   "Return complete compiler options with visible defaults."
   ([options]
    (normalize-options options {} nil))
   ([options source path]
-   (merge default-options (validate-options (or options {}) source path))))
+   (let [options (validate-options (or options {}) source path)]
+     (merge default-options
+            (cond-> options
+              (contains? options :control-bindings)
+              (update :control-bindings normalize-control-bindings))))))
 
 (defn- normalize-resolution
   [resolution source]
@@ -1036,13 +1156,22 @@
                controls))))
 
 (defn normalize
-  "Normalize and validate a source descriptor before IR lowering."
+  "Normalize and validate a source descriptor before IR lowering.
+
+  `:dsp/dependencies` is dropped first (N1/R6b): the normalized descriptor is
+  pure EDN and never carries it, and on the JVM its values are Vars, which the
+  schema would refuse. The source layer has already collected the graph through
+  `capture/carried-definitions` by the time a definition is normalized."
   [definition]
-  (let [source (source-location (when (map? definition)
+  (let [definition (if (map? definition)
+                     (dissoc definition :dsp/dependencies)
+                     definition)
+        source (source-location (when (map? definition)
                                   (:source definition)))]
     (validate-schema! DefinitionSource definition source [])
     (let [params (normalize-params (:params definition) source)
-          return-type (or (:return-type definition) :float)
+          return-type (normalize-type (or (:return-type definition) :float)
+                                      source [:return-type])
           states (normalize-states (:state definition) source)
           body (:body definition)
           collisions (seq (filter (set (map :name params))
@@ -1115,8 +1244,6 @@
                                                     source [:options])}
                          (:inline definition) (assoc :inline true)
                          (:dsp/forwarded-controls definition)
-                         (assoc :dsp/forwarded-controls true)
-                         (:dsp/lane-slots definition)
-                         (assoc :dsp/lane-slots (:dsp/lane-slots definition)))]
+                         (assoc :dsp/forwarded-controls true))]
         (validate-expression-types! (first body) params states return-type source)
         normalized))))

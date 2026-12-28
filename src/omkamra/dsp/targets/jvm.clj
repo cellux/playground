@@ -56,6 +56,54 @@
                   ^doubles float-controls ^ints int-controls
                   ^doubles lanes ^doubles shared]))
 
+;; Asymmetric shapes (N6/R7e): a mono->stereo or stereo->mono process. The input
+;; and output classes are independent, and bytecode has no planar-to-planar
+;; cast, so a mixed pair needs its own method descriptor on both the kernel and
+;; the process adapter.
+(definterface DspKernelIn1OutN
+  (^void process [^floats input ^"[[F" output ^int frames ^float sample-rate
+                  ^floats float-controls ^ints int-controls
+                  ^floats float-state ^ints int-state
+                  ^floats lanes ^floats shared]))
+
+(definterface DspKernelInNOut1
+  (^void process [^"[[F" input ^floats output ^int frames ^float sample-rate
+                  ^floats float-controls ^ints int-controls
+                  ^floats float-state ^ints int-state
+                  ^floats lanes ^floats shared]))
+
+(definterface DspKernelIn1OutND64
+  (^void process [^doubles input ^"[[D" output ^int frames ^double sample-rate
+                  ^doubles float-controls ^ints int-controls
+                  ^doubles float-state ^ints int-state
+                  ^doubles lanes ^doubles shared]))
+
+(definterface DspKernelInNOut1D64
+  (^void process [^"[[D" input ^doubles output ^int frames ^double sample-rate
+                  ^doubles float-controls ^ints int-controls
+                  ^doubles float-state ^ints int-state
+                  ^doubles lanes ^doubles shared]))
+
+(definterface DspProcessIn1OutN
+  (^void process [^floats input ^"[[F" output ^int frames ^float sample-rate
+                  ^floats float-controls ^ints int-controls
+                  ^floats lanes ^floats shared]))
+
+(definterface DspProcessInNOut1
+  (^void process [^"[[F" input ^floats output ^int frames ^float sample-rate
+                  ^floats float-controls ^ints int-controls
+                  ^floats lanes ^floats shared]))
+
+(definterface DspProcessIn1OutND64
+  (^void process [^doubles input ^"[[D" output ^int frames ^double sample-rate
+                  ^doubles float-controls ^ints int-controls
+                  ^doubles lanes ^doubles shared]))
+
+(definterface DspProcessInNOut1D64
+  (^void process [^"[[D" input ^doubles output ^int frames ^double sample-rate
+                  ^doubles float-controls ^ints int-controls
+                  ^doubles lanes ^doubles shared]))
+
 (deftype ^:private F32ProcessAdapter [^DspKernel kernel
                                       ^floats float-state
                                       ^ints int-state]
@@ -91,6 +139,46 @@
                                            ^ints int-state]
   DspMultiProcessD64
   (^void process [_ ^"[[D" input ^"[[D" output ^int frames ^double sample-rate
+                  ^doubles float-controls ^ints int-controls ^doubles lanes
+                  ^doubles shared]
+    (.process kernel input output frames sample-rate
+              float-controls int-controls float-state int-state lanes shared)))
+
+(deftype ^:private F32In1OutNProcessAdapter [^DspKernelIn1OutN kernel
+                                             ^floats float-state
+                                             ^ints int-state]
+  DspProcessIn1OutN
+  (^void process [_ ^floats input ^"[[F" output ^int frames ^float sample-rate
+                  ^floats float-controls ^ints int-controls ^floats lanes
+                  ^floats shared]
+    (.process kernel input output frames sample-rate
+              float-controls int-controls float-state int-state lanes shared)))
+
+(deftype ^:private F32InNOut1ProcessAdapter [^DspKernelInNOut1 kernel
+                                             ^floats float-state
+                                             ^ints int-state]
+  DspProcessInNOut1
+  (^void process [_ ^"[[F" input ^floats output ^int frames ^float sample-rate
+                  ^floats float-controls ^ints int-controls ^floats lanes
+                  ^floats shared]
+    (.process kernel input output frames sample-rate
+              float-controls int-controls float-state int-state lanes shared)))
+
+(deftype ^:private F64In1OutNProcessAdapter [^DspKernelIn1OutND64 kernel
+                                             ^doubles float-state
+                                             ^ints int-state]
+  DspProcessIn1OutND64
+  (^void process [_ ^doubles input ^"[[D" output ^int frames ^double sample-rate
+                  ^doubles float-controls ^ints int-controls ^doubles lanes
+                  ^doubles shared]
+    (.process kernel input output frames sample-rate
+              float-controls int-controls float-state int-state lanes shared)))
+
+(deftype ^:private F64InNOut1ProcessAdapter [^DspKernelInNOut1D64 kernel
+                                             ^doubles float-state
+                                             ^ints int-state]
+  DspProcessInNOut1D64
+  (^void process [_ ^"[[D" input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls ^doubles lanes
                   ^doubles shared]
     (.process kernel input output frames sample-rate
@@ -192,11 +280,6 @@
   (case (:op index)
     :frame [[:iload (:frame slots)]]
     :frame-offset [[:iload (:frame slots)] [:ldc (:offset index)] [:iadd]]
-    ;; A lane read in a fused artifact lands in the slice its call site was
-    ;; handed, so the slice base the callee was given comes first (F4).
-    :lane-frame-offset (vec (concat [[:iload (:lane-base slots)] [:iload (:frame slots)]
-                                     [:ldc (:offset index)]]
-                                    [[:iadd] [:iadd]]))
     :frame-plus (vec (concat [[:iload (:frame slots)]]
                              (expression-instructions (:offset index) slots labels)
                              [[:iadd]]))
@@ -542,18 +625,9 @@
             [[:iload (:frames slots)]]
             [[(real-local-load-op) (:sample-rate slots)]]
             ;; A callee that addresses anything by frame is handed the current
-            ;; frame (F2, F3) before its own arguments, matching
-            ;; `callee-descriptor`.
-            (when (or (seq (:region-slots definition))
-                      (:lane-region? definition))
+            ;; frame (F2) before its own arguments, matching `callee-descriptor`.
+            (when (seq (:region-slots definition))
               [[:iload (:frame slots)]])
-            ;; And a lane-reading one the lane region (F3): the caller's own, which
-            ;; is the one region every definition in the artifact shares — and, in
-            ;; a fused artifact, the base of the slice this call site reads, since
-            ;; that region holds one slice per voice (F4).
-            (when (:lane-region? definition) [[:aload (:lanes slots)]])
-            (when (:lane-base? definition)
-              (expression-instructions (:lane-base expression) slots labels))
             (mapcat #(expression-instructions % slots labels) args)
             [[:invokestatic (:class slots) (:method signature) (:desc signature)]])))))
 
@@ -582,7 +656,6 @@
                                              [[(if (= :float (:type entry))
                                                  (real-load-op) :iaload)]])))
     :frame [[:iload (:frame slots)]]
-    :lane-base [[:iload (:lane-base slots)]]
     :frames [[:iload (:frames slots)]]
     :sample-rate [[(real-local-load-op) (:sample-rate slots)]]
     :channel [[:iload (:channel slots)]]
@@ -807,9 +880,9 @@
   (if (f64?) (alength ^doubles value) (alength ^floats value)))
 
 (defn- check-buffer!
-  [ir value name frames]
+  [ir value name frames channels]
   (let [required-length (+ frames (get-in ir [:memory name :max-frame-offset] 0))]
-    (if (= 1 (:channels ir))
+    (if (= 1 (long channels))
       (do
         (check-float-array! value name)
         (let [length (real-array-length value)]
@@ -822,11 +895,11 @@
           (throw (ex-info (if (f64?) "DSP multi-channel process expects double[][] buffers"
                               "DSP multi-channel process expects float[][] buffers")
                           {:argument name :value value})))
-        (when-not (= (:channels ir) (alength ^objects value))
+        (when-not (= (long channels) (alength ^objects value))
           (throw (ex-info "DSP buffer has the wrong channel count"
-                          {:argument name :expected (:channels ir)
+                          {:argument name :expected (long channels)
                            :actual (alength ^objects value)})))
-        (dotimes [channel (:channels ir)]
+        (dotimes [channel (long channels)]
           (let [buffer (aget ^objects value channel)]
             (check-float-array! buffer [name channel])
             (let [length (real-array-length buffer)]
@@ -890,15 +963,27 @@
                      :actual (alength ^ints int-controls)}))))
 
 (defn- unchecked-adapter
-  [precision kernel multi-channel? state]
+  [precision kernel multi-input? multi-output? state]
   (let [float-state (:float state)
         int-state (:int state)]
     (case precision
-      :f32 (if multi-channel?
+      :f32 (cond
+             (and multi-input? multi-output?)
              (F32MultiProcessAdapter. ^DspMultiKernel kernel float-state int-state)
+             multi-input?
+             (F32InNOut1ProcessAdapter. ^DspKernelInNOut1 kernel float-state int-state)
+             multi-output?
+             (F32In1OutNProcessAdapter. ^DspKernelIn1OutN kernel float-state int-state)
+             :else
              (F32ProcessAdapter. ^DspKernel kernel float-state int-state))
-      :f64 (if multi-channel?
+      :f64 (cond
+             (and multi-input? multi-output?)
              (F64MultiProcessAdapter. ^DspMultiKernelD64 kernel float-state int-state)
+             multi-input?
+             (F64InNOut1ProcessAdapter. ^DspKernelInNOut1D64 kernel float-state int-state)
+             multi-output?
+             (F64In1OutNProcessAdapter. ^DspKernelIn1OutND64 kernel float-state int-state)
+             :else
              (F64ProcessAdapter. ^DspKernelD64 kernel float-state int-state)))))
 
 (defn- check-input!
@@ -908,7 +993,7 @@
   is nil and there is nothing to check; the kernel never loads it."
   [ir input frames]
   (when (some #(= :input (:direction %)) (:buffers ir))
-    (check-buffer! ir input :input frames)))
+    (check-buffer! ir input :input frames (or (:input-channels ir) 1))))
 
 (defn- check-lanes!
   "Validate the flat lane region against the artifact's lane layout.
@@ -986,7 +1071,8 @@
     shared]
    (let [artifact (or (:artifact holder) holder)
          adapter (:unchecked holder)
-         multi-channel? (:multi-channel? holder)]
+         multi-input? (:multi-input? holder)
+         multi-output? (:multi-output? holder)]
      ;; One field read, so the real-time path stays allocation-free.
      (when (and (:has-lanes? artifact) (nil? lanes))
        (throw (ex-info "this DSP process declares per-frame lanes"
@@ -995,14 +1081,30 @@
        (throw (ex-info "this DSP process declares shared controls"
                        {:shared (mapv :name (:shared (:process-ir artifact)))})))
      (case (:precision holder)
-       :f32 (if multi-channel?
+       :f32 (cond
+              (and multi-input? multi-output?)
               (.process ^DspMultiProcess adapter input output (int frames)
                         (float sample-rate) float-controls int-controls lanes shared)
+              multi-input?
+              (.process ^DspProcessInNOut1 adapter input output (int frames)
+                        (float sample-rate) float-controls int-controls lanes shared)
+              multi-output?
+              (.process ^DspProcessIn1OutN adapter input output (int frames)
+                        (float sample-rate) float-controls int-controls lanes shared)
+              :else
               (.process ^DspProcess adapter input output (int frames)
                         (float sample-rate) float-controls int-controls lanes shared))
-       :f64 (if multi-channel?
+       :f64 (cond
+              (and multi-input? multi-output?)
               (.process ^DspMultiProcessD64 adapter input output (int frames)
                         (double sample-rate) float-controls int-controls lanes shared)
+              multi-input?
+              (.process ^DspProcessInNOut1D64 adapter input output (int frames)
+                        (double sample-rate) float-controls int-controls lanes shared)
+              multi-output?
+              (.process ^DspProcessIn1OutND64 adapter input output (int frames)
+                        (double sample-rate) float-controls int-controls lanes shared)
+              :else
               (.process ^DspProcessD64 adapter input output (int frames)
                         (double sample-rate) float-controls int-controls lanes shared))))))
 
@@ -1028,7 +1130,8 @@
          (throw (ex-info "DSP process frame count must not be negative"
                          {:frames frames})))
        (check-input! ir input frames)
-       (check-buffer! ir output :output frames)
+       (check-buffer! ir output :output frames
+                      (or (:output-channels ir) (:channels ir) 1))
        (check-controls! (:control-layout holder) float-controls int-controls)
        (check-lanes! artifact lanes)
        (check-shared! artifact shared)
@@ -1037,27 +1140,53 @@
                            float-controls int-controls lanes shared)))))
 
 (defn- kernel-process!
-  [kernel multi-channel? input output frames sample-rate controls state lanes
-   shared]
-  (if (f64?)
-    (if multi-channel?
-      (.process ^DspMultiKernelD64 kernel input output frames sample-rate
-                ^doubles (:float controls) ^ints (:int controls)
-                ^doubles (:float state) ^ints (:int state)
-                ^doubles lanes ^doubles shared)
-      (.process ^DspKernelD64 kernel ^doubles input ^doubles output frames sample-rate
-                ^doubles (:float controls) ^ints (:int controls)
-                ^doubles (:float state) ^ints (:int state)
-                ^doubles lanes ^doubles shared))
-    (if multi-channel?
-      (.process ^DspMultiKernel kernel input output frames sample-rate
-                ^floats (:float controls) ^ints (:int controls)
-                ^floats (:float state) ^ints (:int state)
-                ^floats lanes ^floats shared)
-      (.process ^DspKernel kernel ^floats input ^floats output frames sample-rate
-                ^floats (:float controls) ^ints (:int controls)
-                ^floats (:float state) ^ints (:int state)
-                ^floats lanes ^floats shared))))
+  [kernel multi-input? multi-output? input output frames sample-rate controls
+   state lanes shared]
+  (let [f64 (f64?)]
+    (cond
+      (and multi-input? multi-output?)
+      (if f64
+        (.process ^DspMultiKernelD64 kernel input output frames sample-rate
+                  ^doubles (:float controls) ^ints (:int controls)
+                  ^doubles (:float state) ^ints (:int state)
+                  ^doubles lanes ^doubles shared)
+        (.process ^DspMultiKernel kernel input output frames sample-rate
+                  ^floats (:float controls) ^ints (:int controls)
+                  ^floats (:float state) ^ints (:int state)
+                  ^floats lanes ^floats shared))
+
+      multi-input?
+      (if f64
+        (.process ^DspKernelInNOut1D64 kernel input output frames sample-rate
+                  ^doubles (:float controls) ^ints (:int controls)
+                  ^doubles (:float state) ^ints (:int state)
+                  ^doubles lanes ^doubles shared)
+        (.process ^DspKernelInNOut1 kernel input output frames sample-rate
+                  ^floats (:float controls) ^ints (:int controls)
+                  ^floats (:float state) ^ints (:int state)
+                  ^floats lanes ^floats shared))
+
+      multi-output?
+      (if f64
+        (.process ^DspKernelIn1OutND64 kernel input output frames sample-rate
+                  ^doubles (:float controls) ^ints (:int controls)
+                  ^doubles (:float state) ^ints (:int state)
+                  ^doubles lanes ^doubles shared)
+        (.process ^DspKernelIn1OutN kernel input output frames sample-rate
+                  ^floats (:float controls) ^ints (:int controls)
+                  ^floats (:float state) ^ints (:int state)
+                  ^floats lanes ^floats shared))
+
+      :else
+      (if f64
+        (.process ^DspKernelD64 kernel ^doubles input ^doubles output frames
+                  sample-rate ^doubles (:float controls) ^ints (:int controls)
+                  ^doubles (:float state) ^ints (:int state)
+                  ^doubles lanes ^doubles shared)
+        (.process ^DspKernel kernel ^floats input ^floats output frames sample-rate
+                  ^floats (:float controls) ^ints (:int controls)
+                  ^floats (:float state) ^ints (:int state)
+                  ^floats lanes ^floats shared)))))
 
 (defn- process-callable
   [precision kernel ir layout state control-layout controls-state]
@@ -1071,10 +1200,13 @@
           (throw (ex-info "DSP process frame count must not be negative"
                           {:frames frames})))
         (check-input! ir input frames)
-        (check-buffer! ir output :output frames)
+        (check-buffer! ir output :output frames
+                       (or (:output-channels ir) (:channels ir) 1))
         (check-state! layout state)
         (write-controls! control-layout controls controls-state)
-        (kernel-process! kernel (> (:channels ir) 1) input output frames
+        (kernel-process! kernel (> (long (or (:input-channels ir) 1)) 1)
+                         (> (long (or (:output-channels ir) (:channels ir) 1)) 1)
+                         input output frames
                          (if (f64?) 0.0 (float 0.0))
                          controls-state state nil nil)
         nil))))
@@ -1092,10 +1224,13 @@
           (throw (ex-info "DSP process frame count must not be negative"
                           {:frames frames})))
         (check-input! ir input frames)
-        (check-buffer! ir output :output frames)
+        (check-buffer! ir output :output frames
+                       (or (:output-channels ir) (:channels ir) 1))
         (check-state! layout state)
         (write-controls! control-layout controls controls-state)
-        (kernel-process! kernel (> (:channels ir) 1) input output frames
+        (kernel-process! kernel (> (long (or (:input-channels ir) 1)) 1)
+                         (> (long (or (:output-channels ir) (:channels ir) 1)) 1)
+                         input output frames
                          (if (f64?) (double sample-rate) (float sample-rate))
                          controls-state state lanes shared)
         nil))))
@@ -1122,19 +1257,19 @@
   A callee that addresses anything by frame is handed the current frame: a
   region-writing callee's buffers are frame-indexed (F2) and a lane read is
   per-frame (F3), and a per-sample callee has no frame local of its own. A
-  lane-reading callee is also handed the lane region — one array for the whole
-  artifact, since a shared lane is laid out once by the entry — and, when the
-  artifact is fused, the base of the slice its call site reads, because that one
-  region holds a slice per voice (F4). A callee that needs neither gets neither
-  parameter."
+  A callee that addresses anything by frame is handed the current frame, and a
+  lane is read only by the entry that owns the region (N7), so a callee never
+  takes it."
   [definition]
-  (let [{:keys [frame? lane? lane-base?]} (common/abi-flags definition)]
+  (let [{:keys [frame?]} (common/abi-flags definition)]
     (conj (into [(real-array-class) int-array-class :int :int :int (real-type)]
                 (concat (when frame? [:int])
-                        (when lane? [(real-array-class)])
-                        (when lane-base? [:int])
                         (map (comp jvm-type :type) (:params definition))))
-          (jvm-type (:return-type definition)))))
+          ;; A record/tuple return is written into the callee's out-slots, so
+          ;; the method itself returns nothing (R7c).
+          (if (seq (:out-slots definition))
+            :void
+            (jvm-type (:return-type definition))))))
 
 (defn- callee-signatures
   "The method name and descriptor each callable definition is emitted under (D47).
@@ -1155,23 +1290,13 @@
   `sample-rate`. The process method names the same values through its own slots, so
   a call site reads one map either way. The state layout is the definition's own,
   addressed relative to the base registers it was handed. A callee that addresses
-  anything by frame takes the current frame after the ABI (F2, F3), and a
-  lane-reading one the lane region after that, in the order `callee-descriptor`
-  declares them — and, when the artifact is fused, the base of the lane slice it
-  reads after that (F4)."
+  anything by frame takes the current frame after the ABI (F2), in the order
+  `callee-descriptor` declares it."
   [definition layout]
   (let [region? (boolean (seq (:region-slots definition)))
-        lane? (boolean (:lane-region? definition))
-        lane-base? (boolean (:lane-base? definition))
-        frame? (or region? lane?)
+        frame? region?
         frame-slot (+ 5 (real-param-width))
-        lane-slot (when lane? (if frame? (inc frame-slot) frame-slot))
-        ;; Only a lane reader is handed a slice base, and a lane base implies the
-        ;; region it slices, so the base always follows it.
-        lane-base-slot (when lane-base? (inc lane-slot))
-        first-param (if lane-base?
-                      (inc lane-base-slot)
-                      (if lane? (inc lane-slot) (if frame? (inc frame-slot) frame-slot)))
+        first-param (if frame? (inc frame-slot) frame-slot)
         [param-slots next-slot] (slot-layout (:params definition) first-param)
         [local-slots next-slot] (slot-layout (:locals definition) next-slot)]
     (merge {:float-state 0
@@ -1189,8 +1314,6 @@
            param-slots
            local-slots
            (when frame? {:frame frame-slot})
-           (when lane? {:lanes lane-slot})
-           (when lane-base? {:lane-base lane-base-slot})
            {:next-temp (atom next-slot)})))
 
 (defn- callee-methods
@@ -1211,8 +1334,11 @@
              :name (keyword method)
              :desc desc
              :emit (let [emitted (statement-instructions (:body definition) slots (atom 0) [])]
-                     ;; A void module's body ends without a return; the JVM needs one.
-                     (if (= :void (:return-type definition))
+                     ;; A void module's body ends without a return; the JVM needs
+                     ;; one -- and a record/tuple-returning callee writes its
+                     ;; out-slots and returns nothing, so it needs one too (R7c).
+                     (if (or (= :void (:return-type definition))
+                             (seq (:out-slots definition)))
                        (conj emitted [:return])
                        emitted))}))
         signatures))
@@ -1249,7 +1375,13 @@
   (let [precision (:precision ir)]
     (binding [*precision* precision]
       (let [channels (:channels ir)
-            multi-channel? (> channels 1)
+            input-channels (long (or (:input-channels ir) channels))
+            output-channels (long (or (:output-channels ir) channels))
+            ;; The two directions are independent (N6/R7e), so each gets its own
+            ;; array class; a process is multi-channel if either is.
+            multi-input? (> input-channels 1)
+            multi-output? (> output-channels 1)
+            multi-channel? (or multi-input? multi-output?)
             control-layout (state-layout (:controls ir))
             ;; State and local-array scratch share one arena, so scratch slots
             ;; are additional entries in the same typed arrays. The state-only
@@ -1315,17 +1447,26 @@
                         [[:aload array-slot] [:ldc index] [load-op]
                          [store-op (get control-slots (:name control))]]))
                     (map vector (:controls ir) (:entries control-layout)))
-            input-class (if multi-channel? (real-2d-array-class) (real-array-class))
+            input-class (if multi-input? (real-2d-array-class) (real-array-class))
+            output-class (if multi-output? (real-2d-array-class) (real-array-class))
             interface (if (f64?)
-                        (if multi-channel? DspMultiKernelD64 DspKernelD64)
-                        (if multi-channel? DspMultiKernel DspKernel))
+                        (cond
+                          (and multi-input? multi-output?) DspMultiKernelD64
+                          multi-input? DspKernelInNOut1D64
+                          multi-output? DspKernelIn1OutND64
+                          :else DspKernelD64)
+                        (cond
+                          (and multi-input? multi-output?) DspMultiKernel
+                          multi-input? DspKernelInNOut1
+                          multi-output? DspKernelIn1OutN
+                          :else DspKernel))
             type {:name class-symbol
                   :flags #{:public :final}
                   :interfaces [interface]
                   :methods (conj (callee-methods ir class-symbol signatures)
                                  {:flags #{:public}
                                   :name :process
-                                  :desc [input-class input-class :int (real-type)
+                                  :desc [input-class output-class :int (real-type)
                                          (real-array-class) int-array-class
                                          (real-array-class) int-array-class
                                          (real-array-class)
@@ -1391,6 +1532,8 @@
                  :partitions partitions
                  :control-layout control-layout
                  :precision precision
+                 :multi-input? multi-input?
+                 :multi-output? multi-output?
                  :multi-channel? multi-channel?
                  :reset-partition
                  (fn [slot]
@@ -1424,7 +1567,8 @@
                                     (java.util.Arrays/fill ^ints (:int state) 0)))))
                  :has-lanes? (boolean (seq (:lanes ir)))
                  :has-shared? (boolean (seq (:shared ir)))
-                 :unchecked (unchecked-adapter precision kernel multi-channel? state)
+                 :unchecked (unchecked-adapter precision kernel multi-input?
+                                               multi-output? state)
                  :invoke (process-callable precision kernel ir state-layout state
                                            control-layout controls-state)
                  :invoke-context (process-context-callable precision kernel ir state-layout state

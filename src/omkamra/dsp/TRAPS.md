@@ -180,3 +180,32 @@ fell through to the JavaScript branch, so the Wasm artifact was never assembled.
 mapping on one side. A guard helps too: the shim's own "base not loaded" message is
 what made the blank name visible, so it is worth keeping the error text specific
 enough to show an empty string when the name is empty.
+
+## DSP-T8 — a `dsp/defn` body may only name symbols that *resolve*
+
+**Symptom:** defining a voice fails at macroexpansion with
+`Syntax error compiling var at (…)` and `Unable to resolve var: <ns>/<sym>`, for a
+body that looks like ordinary arithmetic — e.g. `(double sample)` in a scratch
+namespace. The message names a symbol the author never wrote as a reference.
+
+**Cause:** the expansion is not pure data. For every external call head the macro
+emits the JVM's dependency map as `(var <resolved-symbol>)`, so the *compiler*
+resolves each one while the definition is being compiled:
+
+```clojure
+(def trap-voice (assoc {...} :dsp/dependencies
+                       {'user/f … (var user/f)}))
+```
+
+`f` must therefore be a Var in the defining namespace. A DSP library function
+qualifies (`omkamra.dsp.library.oscillator/sine-oscillator`), and so does any
+`clojure.core` *function* (`clojure.core/abs`); a bare Clojure **special form**
+does not — `double` and `float` are special forms, so `(double sample)` tries
+`(var user/double)` and fails, while `(clojure.core/double sample)` succeeds.
+Symbols the DSP language owns (`if`, `let`, `+`, …) are excluded from the
+dependency walk and are fine.
+
+**Remedy:** use a name that resolves — a library definition, a `clojure.core`
+function, or the same name through a namespace alias — or define the voice in the
+namespace that owns its helpers. When writing a throwaway voice in a REPL or a
+test, prefer `(* 1.0 …)`/`(clojure.core/double …)` over the bare cast.

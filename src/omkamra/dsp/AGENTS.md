@@ -59,8 +59,13 @@ Hosting a voice or a synth:
 - `omkamra.dsp.modulation` — the modulation matrix: `instrument-step` is the
   zero-allocation host step and `instrument-reducer` the readable oracle it is held
   against.
+- `omkamra.dsp.render-target` — the `RenderTarget` protocol: what the sequencer
+  renders (a voice pool, a live instrument, or a host's own target), and
+  `render-target?` the capability test that replaced the `(map? …)` guess.
 - `omkamra.dsp.sequencer` with `omkamra.dsp.schedule` — the host render loop and
   its block segmentation, and with `omkamra.dsp.event` its bounded event queue.
+  It drives `RenderTarget`s, so one API covers a mono pool, a stereo pool, and a
+  live instrument, and refuses a set whose widths or precisions disagree.
 - `omkamra.dsp.hosts.browser` and `omkamra.dsp.worklet-adapters.*` — the page host
   and the per-voice and pool AudioWorklet runtimes (ClojureScript).
 

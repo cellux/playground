@@ -59,15 +59,24 @@
   (* sample amount))
 
 (dsp/defn lane-in-callee
-  "A callee that reads per-frame automation itself (F3).
+  "A callee that multiplies by per-frame automation the caller hands it.
 
-  A callee has no lane region of its own, so the entry's region is handed to it:
-  the entry lays the lanes out once, and a call site passes the region on. The
-  name in `(lane amount)` is the *caller's* lane for `amount`, not a control of
-  this definition, so the same slice is read wherever the accessor appears."
+  A callee has no lane region of its own and no lane binding: the entry reads the
+  lane and passes the value as an ordinary argument (N7), so a callee is an
+  ordinary function of its parameters and the region lives in exactly one place."
   [sample amount]
   {:process {:input false}}
-  (* sample (lane amount)))
+  (* sample amount))
+
+(dsp/defn tuple-swap
+  "A tuple-taking callee: its first parameter is a `[:tuple 2 :float]`, which a
+  caller passes as its two flattened lanes (N6/R7d). It returns the lanes swapped
+  and scaled by `amount`, so a target that reordered or dropped a lane changes an
+  output rather than merely its magnitude."
+  {:params [{:name pair :type [:tuple 2 :float]}
+            {:name amount :type :float}]
+   :return-type [:tuple 2 :float]}
+  [(nth pair 1) (* amount (nth pair 0))])
 
 (dsp/defn region-gain
   "A *process-shaped* callee: it writes its own `:output` buffer instead of

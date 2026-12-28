@@ -22,7 +22,8 @@
   of a preallocated scratch. That is the honest price of block-relative
   rendering against an ABI with no block offset; a host that grows one would drop
   both copies."
-  (:require [omkamra.dsp.event :as event]))
+  (:require [omkamra.dsp.event :as event]
+            [omkamra.dsp.kernels.mixing :as mixing]))
 
 ;; ---------------------------------------------------------------------------
 ;; Preallocated mutable state
@@ -171,13 +172,27 @@
   scratch buffer and copied back to its own place in the block.
 
   Public because a real-time host writes this slicing into its own segment loop
-  rather than paying for `render-block!`'s context map per segment."
-  [source source-offset target target-offset count]
-  #?(:clj (System/arraycopy source (int source-offset) target (int target-offset)
-                            (int count))
-     :cljs (dotimes [index count]
-             (aset target (+ target-offset index)
-                   (aget source (+ source-offset index))))))
+  rather than paying for `render-block!`'s context map per segment. The
+  one-array form is a mono block; the `channels` form copies every plane of a
+  planar block, so a host that renders stereo slices the same way (N3).
+
+  The planar branch indexes through `mixing/channel-of`, whose `^objects` hint
+  is what keeps the JVM's `aget` from allocating."
+  ([source source-offset target target-offset count]
+   #?(:clj (System/arraycopy source (int source-offset) target
+                             (int target-offset) (int count))
+      :cljs (dotimes [index count]
+              (aset target (+ target-offset index)
+                    (aget source (+ source-offset index))))))
+  ([channels source source-offset target target-offset count]
+   (if (= 1 channels)
+     (copy-range! source source-offset target target-offset count)
+     (dotimes [channel channels]
+       (copy-range! (mixing/channel-of channels source channel)
+                    source-offset
+                    (mixing/channel-of channels target channel)
+                    target-offset
+                    count)))))
 
 (defn render-block!
   "Render one block, splitting it at event boundaries.

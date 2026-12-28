@@ -9,8 +9,7 @@
   `prepare-for-target` decides what one entry on one target needs, including
   P15's size-limited inlining (D112). Each carries its own contract, and
   `omkamra.dsp.ir` re-exports all three."
-  (:require [clojure.string :as str]
-            [omkamra.dsp.ir.lowering :as lowering]
+  (:require [omkamra.dsp.ir.lowering :as lowering]
             [omkamra.dsp.ir.optimize :as optimize]))
 
 (def ^:private inlining-statement-limit
@@ -231,8 +230,8 @@
                            locals (mapv (fn [leaf]
                                           {:path (:path leaf)
                                            :name (symbol (str base-name "__"
-                                                              (str/join "_"
-                                                                        (map name (:path leaf)))))
+                                                              (lowering/path-label
+                                                               (:path leaf))))
                                            :type (:type leaf)})
                                         (:record-leaves record))]
                        (swap! state assoc-in [:records base-name]
@@ -300,13 +299,18 @@
 (defn- uncallable-definition?
   "Whether the calling convention cannot take this definition (D47).
 
-  A call produces one value, so a **record return** cannot be a call. A
-  definition with **scratch arrays** cannot either: `lower-process` seeds the
+  A **record return** is callable once the artifact has a state arena: the callee
+  writes its lanes into the out-slots of its call partition (R7c), so
+  `lower-process` gives such a definition `:out-slots`. A definition lowered for
+  a *function* artifact — no arena — has none, and a record-returning definition
+  with **scratch arrays** has none either, so both stay inlined. A definition with
+  scratch arrays is uncallable whatever it returns: `lower-process` seeds the
   entry's scratch offsets after the whole state region, but the function path
-  never resets them, so a callee's arrays start at 0 and overlap its own state —
-  and a call partition covers state only. Both stay inlined at every call site."
+  never resets them, so a callee's arrays would start at 0 and overlap its own
+  state — and a call partition covers state only."
   [definition]
-  (or (= :record (:return-type definition))
+  (or (and (= :record (:return-type definition))
+           (empty? (:out-slots definition)))
       (boolean (seq (:scratch definition)))))
 
 (defn uncallable-definition-ids
@@ -359,10 +363,16 @@
      (assoc ir :effects (lowering/collect-effects body)))))
 
 (defn- requested-inline-ids
-  "The definitions that asked to be copied into their call sites (D47)."
+  "The definitions that asked to be copied into their call sites (D47).
+
+  A definition whose record/tuple return is written into out-slots cannot be
+  copied into a caller — it has no return value to substitute (R7c) — so a
+  request to inline it is ignored."
   [lowered]
   (into #{}
-        (keep (fn [[id definition]] (when (:inline definition) id)))
+        (keep (fn [[id definition]]
+                (when (and (:inline definition) (empty? (:out-slots definition)))
+                  id)))
         (:definitions lowered)))
 
 (defn- small-definition-ids
@@ -382,6 +392,7 @@
         (keep (fn [[id definition]]
                 (when (and (empty? (:buffers definition))
                            (empty? (:region-slots definition))
+                           (empty? (:out-slots definition))
                            (<= (optimize/node-count (:body definition))
                                optimize/inline-node-threshold))
                   id)))

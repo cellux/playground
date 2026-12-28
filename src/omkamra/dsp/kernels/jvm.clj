@@ -294,7 +294,7 @@
   and never walks a map on the audio path.
 
   The chain is instrument-level, so its regions are too: one lane region and one
-  shared region for the whole instrument, handed to every channel's instance.
+  shared region for the whole instrument, handed to the chain's one instance.
   The host writes them with `:write-lane!` / `:write-shared!`, so the instance
   reads the region the host owns — the same arrangement every other bus kernel
   uses.

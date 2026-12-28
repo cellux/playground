@@ -1,11 +1,19 @@
 (ns omkamra.dsp.tests.sequencer
-  "M1: the sequencer drives a pool from timestamped events, sample-accurately and
-  invariant under block partitioning."
+  "M1/N3: the sequencer drives a *render target* from timestamped events,
+  sample-accurately and invariant under block partitioning.
+
+  The target may be a mono pool, a stereo pool, or a live instrument; the events
+  and the API are the same, and the width and precision come from the target
+  rather than from a `map?` guess."
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
-            [omkamra.dsp.harness.fixtures :refer [allocated-bytes
-                                                  thread-allocation-meter]]
+            [omkamra.dsp.harness.fixtures :as fixtures
+             :refer [allocated-bytes thread-allocation-meter]]
             [omkamra.dsp.hosts.jvm :as hosts]
+            [omkamra.dsp.instrument :as inst]
+            [omkamra.dsp.instrument.program :as inst-program]
+            [omkamra.dsp.reference :as reference]
+            [omkamra.dsp.render-target :as render-target]
             [omkamra.dsp.schedule :as schedule]
             [omkamra.dsp.sequencer :as sequencer]
             [omkamra.dsp.synth.pool :as pool]
@@ -216,7 +224,278 @@
 
 (deftest routing-is-validated
   (let [pool (hosts/synth-pool @bundle)]
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown pool"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown target"
                           (sequencer/sequencer {:a pool} {:routing {0 :b}})))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unrouted"
-                          (sequencer/sequencer {:a pool} {:routing {0 :a}})))))
+                          (sequencer/sequencer {:a pool} {:routing {0 :a}})))
+    (is (= :invalid-synth
+           (:dsp/error (try (sequencer/sequencer {:a pool} {:routing {0 :b}})
+                            (catch clojure.lang.ExceptionInfo e (ex-data e))))))))
+
+;; ---------------------------------------------------------------------------
+;; N3: a render target is not a pool
+;; ---------------------------------------------------------------------------
+
+(def ^:private stereo-bundle
+  "A voice of two channels: the *pool* itself is a stereo render target, so one
+  sequencer renders a planar block with no post-mix chain in the way."
+  (delay (hosts/compile-synth fixtures/stereo-unity-description {:target :jvm})))
+
+(def ^:private cross-program
+  "The lowered `fixtures/cross-bus-instrument`: a live stereo instrument whose
+  post-mix chain crosses its channels. Compiled once, because a target is built
+  fresh for each render below and only the lowering is expensive."
+  (delay (hosts/compile-instrument fixtures/cross-bus-instrument)))
+
+(defn- make-block
+  "A block for `channels` channels: the flat array itself for mono, a planar
+  block otherwise -- exactly the shape `pool/render!` and an instrument's
+  `render!` are handed."
+  [channels frames]
+  (if (= 1 channels)
+    (float-array frames)
+    (into-array (Class/forName "[F")
+                (repeatedly channels (clojure.core/fn [] (float-array frames))))))
+
+(defn- block-channel
+  [block channels channel]
+  (if (= 1 channels) block (aget block channel)))
+
+(defn- block->vectors
+  [block channels]
+  (mapv (clojure.core/fn [channel]
+          (vec (block-channel block channels channel)))
+        (range channels)))
+
+(defn- render-partitioned
+  "Render `events` through a fresh target, in blocks of `block-size` frames,
+  returning the rendered channels as vectors of samples.
+
+  `target-fn` builds the target on each call, so no state leaks between two
+  invocations -- which is what makes them comparable."
+  [target-fn channels block-size events total]
+  (let [seqr (sequencer/sequencer (target-fn))
+        out (make-block channels total)]
+    (doseq [event events] (sequencer/submit! seqr event))
+    (loop [start 0]
+      (when (< start total)
+        (let [frames (min block-size (- total start))
+              block (make-block channels frames)]
+          (sequencer/render! seqr block frames 48000.0)
+          (dotimes [channel channels]
+            (System/arraycopy (block-channel block channels channel) 0
+                              (block-channel out channels channel) start
+                              frames))
+          (recur (+ start frames)))))
+    (block->vectors out channels)))
+
+(deftest a-lone-live-instrument-is-one-target
+  ;; The bug this replaces: a live instrument is a *map*, so `(map? target)`
+  ;; classified it as a routing table of targets and the sequencer looked for
+  ;; voices named `:program` and `:pool` (N3).
+  (let [live (inst-program/instrument-pool @cross-program)
+        seqr (sequencer/sequencer live)]
+    (is (render-target/render-target? live))
+    (is (identical? live (sequencer/sequencer-target seqr)))
+    (is (= {:main live} (sequencer/sequencer-targets seqr)))
+    (testing "and it renders as the one target"
+      (let [out (make-block 2 4)]
+        (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
+                                 :note 60 :velocity 1.0})
+        (sequencer/render! seqr out 4 48000.0)
+        (is (= [1.0 1.0 1.0 1.0] (mapv double (vec (aget out 0)))))
+        (is (= [2.0 2.0 2.0 2.0] (mapv double (vec (aget out 1)))))))))
+
+(deftest one-api-drives-every-target-shape
+  (testing "a mono pool"
+    (let [pool (hosts/synth-pool (hosts/compile-synth fixtures/bus-lane-description
+                                                      {:target :jvm}))
+          seqr (sequencer/sequencer pool)
+          out (make-block 1 4)]
+      (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
+                               :note 72 :velocity 1.0})
+      (sequencer/render! seqr out 4 48000.0)
+      (is (= [1.0 1.0 1.0 1.0] (mapv double (vec out))))))
+  (testing "a stereo pool, into a planar block"
+    (let [pool (hosts/synth-pool @stereo-bundle)
+          seqr (sequencer/sequencer pool)
+          out (make-block 2 4)]
+      (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
+                               :note 60 :velocity 1.0})
+      (sequencer/render! seqr out 4 48000.0)
+      (is (= [1.0 1.0 1.0 1.0] (mapv double (vec (aget out 0)))))
+      (is (= [2.0 2.0 2.0 2.0] (mapv double (vec (aget out 1)))))))
+  (testing "a live stereo instrument, through its post-mix chain"
+    (let [live (inst-program/instrument-pool @cross-program)
+          seqr (sequencer/sequencer live)
+          out (make-block 2 4)]
+      (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
+                               :note 60 :velocity 1.0})
+      ;; `:cross` is a shared instrument parameter, and the chain's control of
+      ;; the same name binds to it: a `:parameter` event is a bus change.
+      (sequencer/submit! seqr {:frame 2 :sequence 1 :type :parameter
+                               :name :cross :value 1.0})
+      (sequencer/render! seqr out 4 48000.0)
+      (is (= [1.0 1.0 2.0 2.0] (mapv double (vec (aget out 0)))))
+      (is (= [2.0 2.0 1.0 1.0] (mapv double (vec (aget out 1))))))))
+
+(deftest a-parameter-event-reaches-an-instruments-bus-at-its-frame
+  ;; The bus stage's gain *is* the shared parameter, so the samples are the
+  ;; event's own frame: the chain shows the change from frame 3 on, not from the
+  ;; start of the block.
+  (let [live (inst-program/instrument-pool
+              (hosts/compile-instrument fixtures/bus-shared-instrument))
+        seqr (sequencer/sequencer live)
+        out (make-block 1 8)]
+    (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
+                             :note 60 :velocity 1.0})
+    (sequencer/submit! seqr {:frame 3 :sequence 1 :type :parameter
+                             :name :post-amount :value 0.25})
+    (sequencer/render! seqr out 8 48000.0)
+    (is (= [1.0 1.0 1.0 0.25 0.25 0.25 0.25 0.25] (mapv double (vec out))))))
+
+;; A live instrument whose controls are *modulated*, so the test can see when the
+;; modulation ran: `amount` is the whole output, and it comes from the matrix's
+;; source rather than from the voice.
+
+(dsp/defn modulated-gain-voice
+  "A voice whose output is its `amount` control, so the matrix's own effect is
+  the samples."
+  [gate amount]
+  {:process {:input false
+             :controls [{:name gate} {:name amount}]}}
+  (* gate amount))
+
+(def modulated-description
+  {:id :modulated-gain
+   :capacity 1
+   :max-block-frames 8
+   :mode :poly
+   :parameters {:mod {:scope :shared :default 0.0}}
+   :voice {:definition #'modulated-gain-voice}})
+
+(def ^:private modulated-program
+  (delay (hosts/compile-instrument (inst/instrument modulated-description))))
+
+(def ^:private modulated-matrix
+  [{:from :mod :to :amount :depth 1.0}])
+
+(defn- modulated-live
+  "The live instrument with `reference/new-host`'s matrix step attached, exactly
+  as `examples.reference-synth` attaches one."
+  []
+  (let [live (inst-program/instrument-pool @modulated-program)]
+    (merge live (reference/new-host (:pool live) modulated-matrix))))
+
+(deftest a-live-instrument-modulates-per-segment
+  ;; The instrument's modulation step runs inside `target-render!`, which the
+  ;; sequencer calls once per segment. So the frames after an event are modulated
+  ;; by it and the ones before it are not -- the block is not modulated at one
+  ;; value (N3).
+  (let [live (modulated-live)
+        seqr (sequencer/sequencer live)
+        out (make-block 1 8)]
+    (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
+                             :note 60 :velocity 1.0})
+    (sequencer/submit! seqr {:frame 3 :sequence 1 :type :parameter
+                             :name :mod :value 0.5})
+    (sequencer/render! seqr out 8 48000.0)
+    (is (= [0.0 0.0 0.0 0.5 0.5 0.5 0.5 0.5] (mapv double (vec out))))))
+
+(deftest a-modulated-instrument-is-invariant-under-block-partitioning
+  ;; A `:note-on`, a `:parameter`, and a `:note-off` all land *inside* the block,
+  ;; and [0, 8) partitions differently at each block size. Per-segment dispatch
+  ;; alone is not enough: the *modulation* has to re-run for the segment the
+  ;; parameter lands in, or a larger block would modulate the frames before it
+  ;; too.
+  (let [events [{:frame 0 :sequence 0 :type :note-on :channel 0 :note 60
+                 :velocity 1.0}
+                {:frame 3 :sequence 1 :type :parameter :name :mod :value 0.5}
+                {:frame 6 :sequence 2 :type :note-off :channel 0 :note 60}]
+        render (fn [block-size]
+                 (render-partitioned modulated-live 1 block-size events 8))
+        reference (render 8)]
+    (testing "the events move the audio, or the comparison is vacuous"
+      (is (= [0.0 0.0 0.0 0.5 0.5 0.5 0.0 0.0] (first reference))))
+    (doseq [block-size [8 5 3 2 1 7]]
+      (is (= reference (render block-size))
+          (str "block size " block-size " differs")))))
+
+(deftest a-stereo-instrument-is-invariant-under-block-partitioning
+  ;; The same claim across a post-mix chain that crosses its channels: the
+  ;; `:parameter` is a *bus* control, and the chain's state (its one instance)
+  ;; must follow the partition too.
+  (let [events [{:frame 0 :sequence 0 :type :note-on :channel 0 :note 60
+                 :velocity 1.0}
+                {:frame 3 :sequence 1 :type :parameter :name :cross :value 0.5}
+                {:frame 6 :sequence 2 :type :note-off :channel 0 :note 60}]
+        render (fn [block-size]
+                 (render-partitioned (fn [] (inst-program/instrument-pool
+                                             @cross-program))
+                                     2 block-size events 8))
+        reference (render 8)]
+    (testing "the events move the audio, or the comparison is vacuous"
+      ;; cross 0 passes each channel through, cross 0.5 averages them, and the
+      ;; note-off silences the tail -- so all three events are visible.
+      (is (= [1.0 1.0 1.0 1.5 1.5 1.5 0.0 0.0] (first reference)))
+      (is (= [2.0 2.0 2.0 1.5 1.5 1.5 0.0 0.0] (second reference))))
+    (doseq [block-size [8 5 3 2 1 7]]
+      (is (= reference (render block-size))
+          (str "block size " block-size " differs")))))
+
+(deftest targets-that-disagree-are-refused
+  (let [mono (hosts/synth-pool (hosts/compile-synth fixtures/bus-lane-description
+                                                    {:target :jvm}))
+        mono64 (hosts/synth-pool (hosts/compile-synth fixtures/bus-lane-description
+                                                      {:target :jvm
+                                                       :precision :f64}))
+        stereo (hosts/synth-pool @stereo-bundle)]
+    (testing "a channel width mismatch fails at construction, not in a kernel"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"disagree on their channel width"
+                            (sequencer/sequencer {:a mono :b stereo})))
+      (is (= :invalid-synth
+             (:dsp/error (try (sequencer/sequencer {:a mono :b stereo})
+                              (catch clojure.lang.ExceptionInfo e
+                                (ex-data e)))))))
+    (testing "a precision mismatch too"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"disagree on their precision"
+                            (sequencer/sequencer {:a mono :b mono64}))))
+    (testing "and an explicit precision that contradicts its targets"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"does not match its targets"
+                            (sequencer/sequencer mono64 {:precision :f32}))))
+    (testing "an empty set of targets"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"at least one render target"
+                            (sequencer/sequencer {}))))))
+
+(deftest a-live-instruments-block-adds-a-constant-over-its-own-render
+  ;; The instrument's own render has a fixed per-block cost -- the pool's and the
+  ;; bus's own bookkeeping -- and the sequencer's segment loop is not free at the
+  ;; boundary either: a `long` handed to a `Var` is boxed at the call *site*, and
+  ;; that is the residual the namespace docstring describes. What the loop must
+  ;; not add is a *per-segment* map, a closure, or a rebuilt target list. So the
+  ;; claim is a comparison, and a constant one: the same block through the
+  ;; sequencer costs the instrument's own render plus a few dozen bytes, whatever
+  ;; it holds and however long it is.
+  (if-let [meter (thread-allocation-meter)]
+    (let [live (inst-program/instrument-pool @cross-program)
+          seqr (sequencer/sequencer live)
+          out (make-block 2 8)
+          blocks 20000
+          measure (fn [f]
+                    (dotimes [_ blocks] (f))
+                    (/ (double (allocated-bytes meter
+                                                (fn [] (dotimes [_ blocks] (f)))))
+                       blocks))]
+      (inst-program/note-on! live 60 1.0)
+      (let [direct (measure (fn [] (inst-program/render! live out 8 48000.0)))
+            via (measure (fn [] (sequencer/render! seqr out 8 48000.0)))]
+        (is (<= via 256.0)
+            (str "a stereo instrument block allocated " via " bytes"))
+        (is (<= via (+ direct 128.0))
+            (str "the sequencer's loop added " (- via direct)
+                 " bytes over the instrument's own " direct " bytes"))))
+    (is true "thread allocation measurement is unavailable on this JVM")))

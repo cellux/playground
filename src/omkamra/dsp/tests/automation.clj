@@ -4,6 +4,7 @@
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.library.control :as control]
             [omkamra.dsp.event :as event]
+            [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.schedule :as schedule]
             #_{:clj-kondo/ignore [:unused-referred-var]}
             [omkamra.dsp.harness.fixtures :refer [abi-controls allocated-bytes first-difference lane-carried-control lane-carrying-caller lane-gain lane-smoothed-gain one-pole one-pole-samples render-automation render-gain render-lane render-manual-split render-on render-single-parameter-event render-timeline shared-gain smoothed-targets thread-allocation-meter two-lane-mix]]))
@@ -250,10 +251,10 @@
          clojure.lang.ExceptionInfo
          #"no values"
          (render-lane #'lane-gain {} 2))))
-  (testing "invalid lanes are rejected"
+  (testing "a lane is bound at compile time, not declared in the definition"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
-         #"must have type :float"
+         #"control binding is a compile option"
          (descriptor/normalize {:dsp/kind :function
                                 :name 'bad-lane
                                 :params ['sample 'count]
@@ -319,31 +320,31 @@
           out (float-array 2)]
       (aset region 0 (float 0.5))
       (aset region 1 (float 0.25))
-      (dsp/process-checked! artifact (float-array [1.0 1.0]) out 2 48000.0
-                            (float-array 0) (int-array 0) region)
+      (instance-jvm/process-checked! artifact (float-array [1.0 1.0]) out 2 48000.0
+                                     (float-array 0) (int-array 0) region)
       (is (= [0.5 0.25] (vec out)))
-      (dsp/process-unchecked! artifact (float-array [1.0 1.0]) out 2 48000.0
-                              (float-array 0) (int-array 0) region)
+      (instance-jvm/process-unchecked! artifact (float-array [1.0 1.0]) out 2 48000.0
+                                       (float-array 0) (int-array 0) region)
       (is (= [0.5 0.25] (vec out)))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shorter than the lane layout"
-                            (dsp/process-checked! artifact (float-array 2) (float-array 2) 2
-                                                  48000.0 (float-array 0) (int-array 0)
-                                                  (float-array 10))))
+                            (instance-jvm/process-checked! artifact (float-array 2) (float-array 2) 2
+                                                           48000.0 (float-array 0) (int-array 0)
+                                                           (float-array 10))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"wrong primitive type"
-                            (dsp/process-checked! artifact (float-array 2) (float-array 2) 2
-                                                  48000.0 (float-array 0) (int-array 0)
-                                                  (double-array 1024))))
+                            (instance-jvm/process-checked! artifact (float-array 2) (float-array 2) 2
+                                                           48000.0 (float-array 0) (int-array 0)
+                                                           (double-array 1024))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"declares per-frame lanes"
-                            (dsp/process-checked! artifact (float-array 2) (float-array 2) 2
-                                                  48000.0 (float-array 0) (int-array 0))))
+                            (instance-jvm/process-checked! artifact (float-array 2) (float-array 2) 2
+                                                           48000.0 (float-array 0) (int-array 0))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"declares per-frame lanes"
-                            (dsp/process-unchecked! artifact (float-array 2) (float-array 2) 2
-                                                    48000.0 (float-array 0) (int-array 0)))))))
+                            (instance-jvm/process-unchecked! artifact (float-array 2) (float-array 2) 2
+                                                             48000.0 (float-array 0) (int-array 0)))))))
 
 (deftest a-control-carries-an-optional-lane-beside-its-scalar
-  ;; `:has-lane` is the additive counterpart of `:lane`: the control keeps its
-  ;; block-rate scalar, gains a per-frame lane beside it in the ABI, and the DSP
-  ;; composes the two itself through the `(lane control)` accessor. Because the
+  ;; `:additive-lane` is the additive counterpart of `:lane`: the control keeps
+  ;; its block-rate scalar and gains a per-frame lane beside it in the ABI, and
+  ;; the entry *sums* the two before the body reads the control (N7). Because the
   ;; region is optional, a host that never sends automation gets the scalar.
   (let [render (fn [target controls lanes frames]
                  (let [artifact (dsp/compile #'lane-carried-control
@@ -374,20 +375,21 @@
     (testing "a mandatory lane still has to be supplied"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"declares per-frame lanes"
                             (render-lane #'lane-gain nil 2))))
-    (testing "an accessor with no lane is refused"
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo
-           #"carries no lane"
-           (dsp/compile {:dsp/kind :function
-                         :name 'no-lane
-                         :params '[sample amount]
-                         :process {:controls [{:name 'amount}]}
-                         :body '[(lane amount)]}
-                        {:target :interpreter :entry :process}))))
-    (testing "an accessor inside a callee reads the caller's lane (F3)"
-      ;; There is one lane region and the entry lays it out, so a callee is
-      ;; *handed* it rather than reaching for one: the same slice is read wherever
-      ;; the accessor appears, which is what makes automation survive composition.
+    (testing "the `(lane ...)` accessor is gone"
+      ;; A lane-bound control's own name *is* the lane read, so the accessor has
+      ;; no purpose and no meaning (N7).
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (dsp/compile {:dsp/kind :function
+                                 :name 'no-lane
+                                 :params '[sample amount]
+                                 :process {:controls [{:name 'amount}]}
+                                 :body '[(lane amount)]}
+                                {:target :interpreter :entry :process}))))
+    (testing "a lane-bound control crosses a call boundary as a value (N7)"
+      ;; There is one lane region and the *entry* lays it out, so a callee is
+      ;; handed the summed value rather than reaching for a region: a lane read
+      ;; happens in exactly one place, which is what makes automation survive
+      ;; composition without the callee knowing where the curve came from.
       (let [render-callee (fn [target controls lanes frames]
                             (let [artifact (dsp/compile #'lane-carrying-caller
                                                         {:target target :entry :process})
@@ -404,18 +406,19 @@
               (name target))
           (is (= [10.0 10.0 10.0] (render-callee target [10.0] nil 3))
               (str (name target) " with no automation")))))
-    (testing "a control cannot be a lane and lane-carrying at once"
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo
-           #"cannot be a lane and lane-carrying"
-           (descriptor/normalize {:dsp/kind :function
-                                  :name 'both
-                                  :params '[amount]
-                                  :process {:input false
-                                            :controls [{:name 'amount
-                                                        :lane true
-                                                        :has-lane true}]}
-                                  :body [1.0]}))))))
+    (testing "the binding flags are refused, and belong to the compile"
+      (doseq [flag [:lane :has-lane :shared]]
+        (is (thrown-with-msg?
+             clojure.lang.ExceptionInfo
+             #"control binding is a compile option"
+             (descriptor/normalize {:dsp/kind :function
+                                    :name 'both
+                                    :params '[amount]
+                                    :process {:input false
+                                              :controls [{:name 'amount
+                                                          flag true}]}
+                                    :body [1.0]}))
+            (name flag))))))
 
 (deftest a-shared-control-is-read-from-the-pool-wide-region
   ;; A shared control leaves the scalar control list and is read from the
@@ -454,15 +457,14 @@
                                                       :sample-rate 48000.0
                                                       :controls []
                                                       :shared {}})))))
-    (testing "a control cannot be shared and a lane at once"
+    (testing "the shared flag is a compile option, refused in a definition"
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo
-           #"cannot be a shared variable and a lane"
+           #"control binding is a compile option"
            (descriptor/normalize {:dsp/kind :function
                                   :name 'both
                                   :params '[amount]
                                   :process {:input false
                                             :controls [{:name 'amount
-                                                        :shared true
-                                                        :lane true}]}
+                                                        :shared true}]}
                                   :body [1.0]}))))))

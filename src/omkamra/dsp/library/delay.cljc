@@ -1,13 +1,13 @@
 (ns omkamra.dsp.library.delay
   "Delay lines and circular buffers."
-  #?(:clj (:require [omkamra.dsp :as dsp]
-                    ;; The `refer`s resolve through the quoted DSP bodies, which
-                    ;; clj-kondo cannot see as uses.
-                    #_{:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
-                    [omkamra.dsp.library.math
-                     :refer [allpass-coefficient linear-interpolate]]
-                    #_{:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
-                    [omkamra.dsp.library.oscillator :refer [lfo]])
+  ;; The cross-namespace `:refer`s are unconditional so the ClojureScript
+  ;; analyzer records them in `:uses`: a static `.cljc` definition resolves an
+  ;; unqualified call through them (N1/R6c). The `dsp/defn` clj-kondo hook reads
+  ;; the body's symbols, so the refers are not reported unused.
+  (:require [omkamra.dsp.library.math
+             :refer [allpass-coefficient linear-interpolate]]
+            [omkamra.dsp.library.oscillator :refer [lfo]])
+  #?(:clj (:require [omkamra.dsp :as dsp])
      :cljs (:require-macros [omkamra.dsp :as dsp])))
 
 (dsp/defn delay-line

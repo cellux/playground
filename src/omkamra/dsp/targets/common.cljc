@@ -27,15 +27,11 @@
 (defn abi-flags
   "The ABI flags a callee's call site and signature agree on, from its definition.
 
-  A callee that addresses anything by frame is handed the current frame; one that
-  reads a lane is handed the lane region; and, in a fused artifact, one that
-  reads a lane is also handed the slice base it adds to each lane read (F3, F4)."
+  A callee that addresses anything by frame is handed the current frame. A lane
+  is read only by the entry that owns the region (N7), so a callee never needs
+  the region itself."
   [definition]
-  (let [frame? (boolean (or (seq (:region-slots definition))
-                            (:lane-region? definition)))]
-    {:frame? frame?
-     :lane? (boolean (:lane-region? definition))
-     :lane-base? (boolean (:lane-base? definition))}))
+  {:frame? (boolean (seq (:region-slots definition)))})
 
 (defn zero-initializer?
   "True when `value` is the bit pattern a zero-filled arena holds for its slot.

@@ -126,14 +126,9 @@
       (:element-index expression)
       (assoc :element-index (lower-expression (:element-index expression))))
     :frame {:op :frame :type :int}
-    ;; The slice base a fused entry hands a lane-reading callee (F4): a value the
-    ;; callee adds to every lane read, exactly as it adds a partition base to
-    ;; every state access (D19).
-    :lane-base {:op :lane-base :type :int}
     :frames {:op :frames :type :int}
     :sample-rate {:op :sample-rate :type :float}
     :frame-offset expression
-    :lane-frame-offset expression
     :frame-plus {:op :frame-plus
                  :offset (lower-expression (:offset expression))
                  :type :int}
@@ -164,13 +159,7 @@
                    :base (:state-base expression)
                    :args (mapv lower-expression (:args expression))
                    :type (:type expression)}
-            (contains? *region-ids* (:function-id expression)) (assoc :frame? true)
-            ;; A lane-reading callee is handed the lane region (F3); the IR already
-            ;; knows which callees those are, and, in a fused artifact, which
-            ;; slice of it this call site reads (F4).
-            (:lanes expression) (assoc :lane? true)
-            (:lane-base expression) (assoc :lane-base
-                                           (lower-expression (:lane-base expression))))
+            (contains? *region-ids* (:function-id expression)) (assoc :frame? true))
     (throw (ex-info "unsupported expression in JS lowering"
                     {:expression expression}))))
 
@@ -223,8 +212,7 @@
                :body (lower-statement (:body ir))}
     :process (binding [*region-ids* (into #{}
                                           (keep (fn [[id definition]]
-                                                  (when (or (seq (:region-slots definition))
-                                                            (:lane-region? definition))
+                                                  (when (seq (:region-slots definition))
                                                     id)))
                                           (:definitions ir))]
                {:op :process
@@ -456,11 +444,6 @@
     :sample-rate 'sampleRate
     :channel 'channel
     :frame-offset (list '+ frame-counter (:offset expression))
-    ;; A lane read in a fused artifact resolves inside the slice this call site was
-    ;; handed, so the base the callee was given comes before the lane's own offset
-    ;; (F4).
-    :lane-frame-offset (list '+ 'lbase frame-counter (:offset expression))
-    :lane-base 'lbase
     :frame-plus (list '+ frame-counter (expression-form (:offset expression)))
     (:state-load :array-load)
     (coerce-form (:type expression) (list 'aget state-arena (index-form expression)))
@@ -510,9 +493,6 @@
                  ;; would splice only the last and a `when`'s nil would become a
                  ;; literal argument.
                  (concat (when (:frame? expression) ['frame])
-                         (when (:lane? expression) ['lanes])
-                         (when (:lane-base expression)
-                           [(expression-form (:lane-base expression))])
                          (map expression-form (:args expression))))
     :convert (case (:operator expression)
                :int->float (coerce-form :float (expression-form (:value expression)))
@@ -706,8 +686,6 @@
     (list name
           (vec (concat [arena-base-name 'frames 'sampleRate]
                        (when (:frame? definition) ['frame])
-                       (when (:lane? definition) ['lanes])
-                       (when (:lane-base? definition) ['lbase])
                        (map parameter-symbol (:params definition))))
           (normalize-booleans (:params definition)
                               (cons 'do (statement-forms [(:body definition)]))))))

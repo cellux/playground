@@ -21,7 +21,6 @@
             [omkamra.dsp.harness.compare :as compare]
             [omkamra.dsp.harness.source-cases :as source-cases]
             [omkamra.dsp.ir :as ir]
-            [omkamra.dsp.library-registry :as library]
             [omkamra.dsp.linker :as linker]
             [omkamra.dsp.re-export :as re-export]
             [omkamra.dsp.source :as source]))
@@ -117,10 +116,14 @@
        :entry :process
        :precision precision
        :ir ir
-       ;; The process's channel count: the shape of both audio ports, and the one
-       ;; thing a runner needs to allocate them. It is a property of the
-       ;; definition, so it belongs in the target-neutral plan.
-       :channels (long (or (get-in artifact [:abi :channels :count]) 1))
+       ;; The process's channel counts: the shape of each audio port, and the
+       ;; one thing a runner needs to allocate them. They are properties of the
+       ;; definition, so they belong in the target-neutral plan. `:channels` is
+       ;; the output width (its historical meaning); `:input-channels` is 0 for a
+       ;; generator (no input) and the input width otherwise (N6/R7e).
+       :channels (long (or (get-in artifact [:abi :output-channels])
+                           (get-in artifact [:abi :channels :count]) 1))
+       :input-channels (long (or (get-in artifact [:abi :inputs 0 :channels]) 0))
        :controls (:controls case)
        ;; The lane region's shape is the ABI's, shared by every target: each
        ;; lane is one `:lane-stride`-frame slice, named individually. Targets
@@ -154,8 +157,13 @@
 (defn- run-process-once
   [artifact input controls sample-rate frames lanes]
   (let [precision (:precision (:ir artifact))
-        channels (long (or (get-in artifact [:abi :channels :count]) 1))
-        out (per-channel precision channels (repeat frames 0.0))
+        ;; The two audio ports have independent widths (N6/R7e), so each is
+        ;; allocated from its own count: a mono->stereo process takes one input
+        ;; channel and produces two.
+        output-channels (long (or (get-in artifact [:abi :output-channels])
+                                  (get-in artifact [:abi :channels :count]) 1))
+        input-channels (long (or (get-in artifact [:abi :inputs 0 :channels]) 1))
+        out (per-channel precision output-channels (repeat frames 0.0))
         ;; Whether an input is passed is a property of the process, not of the
         ;; block: a 0-frame invocation still has an (empty) input buffer, while a
         ;; generator has none at any length.
@@ -164,7 +172,7 @@
                                     :frames frames
                                     :sample-rate sample-rate
                                     :controls controls}
-                             input? (assoc :input (per-channel precision channels (or input [])))
+                             input? (assoc :input (per-channel precision input-channels (or input [])))
                              ;; A lane is supplied by name; the artifact flattens
                              ;; the names into its own region.
                              (seq lanes)
@@ -172,7 +180,7 @@
                                                  (map (fn [[name values]]
                                                         [name (real-array precision values)]))
                                                  lanes))))
-    (if (= 1 channels) (vec out) (mapv vec out))))
+    (if (= 1 output-channels) (vec out) (mapv vec out))))
 
 (defn run-function-plan
   [artifact plan]
@@ -343,7 +351,8 @@
   (if (catalog/function-case? case)
     {:entry :function :channels 1}
     {:entry :process
-     :channels (long (or (get-in definition [:process :channels])
+     :channels (long (or (get-in definition [:process :output-channels])
+                         (get-in definition [:process :channels])
                          (:channels case) 1))}))
 
 ;; ---------------------------------------------------------------------------
@@ -498,6 +507,26 @@
      :canonical (ir/canonical-text ir-value)
      :emissions (emission/emissions unit {:entry entry :channels channels})}))
 
+(defn- dependency-symbols
+  "A definition safe to serve: every Var in `:dsp/dependencies` is replaced by
+  the qualified symbol naming it. A JVM Var is a link-time reference for live
+  redefinition and is not readable EDN; a page resolves the symbol through its
+  own registry instead (N1).
+
+  Only map values can hold a Var (a `:dsp/dependencies` entry); walking vectors
+  and sets keeps the transform total without touching a definition's data
+  bodies, which hold no Vars."
+  [x]
+  (cond
+    (var? x) (let [{:keys [ns name]} (meta x)]
+               (symbol (str (ns-name ns)) (str name)))
+    (map? x) (into (empty x)
+                   (map (fn [[k v]] [(dependency-symbols k) (dependency-symbols v)]))
+                   x)
+    (vector? x) (mapv dependency-symbols x)
+    (set? x) (into #{} (map dependency-symbols) x)
+    :else x))
+
 (defn compiled-definition-payload
   "The JVM's own compile of each entry, as data for a page to compare against.
 
@@ -520,7 +549,7 @@
                [id (cond-> (compiled-description definition {:entry entry
                                                              :channels channels})
                      definition-id (assoc :definition-id definition-id)
-                     carry-definition? (assoc :definition definition))]))
+                     carry-definition? (assoc :definition (dependency-symbols definition)))]))
         entries))
 
 ;; ---------------------------------------------------------------------------
@@ -585,11 +614,29 @@
             'dsp.reference-source
             '[[omkamra.dsp :as dsp] [omkamra.dsp.combinators :as comb]])})
 
+(defn native-evaluate
+  "Evaluate DSP source with the JVM's own reader and macros, the oracle the SCI
+  front end is held against (N4).
+
+  `:evaluator :native` left the public facade, so this is the one place that
+  front end survives, in harness code. It returns the same shape
+  `source/evaluate` does: `{:definition … :definitions {}}`."
+  [source {:keys [definition]}]
+  (binding [*ns* (or (find-ns 'user) *ns*)]
+    (load-string source)
+    (let [v (resolve definition)]
+      (when-not (var? v)
+        (throw (ex-info "the DSP source did not define the requested name"
+                        {:definition definition})))
+      {:definition @v
+       ;; `find-ns` reaches them, so no supplied definitions are needed.
+       :definitions {}})))
+
 (defn source-equivalence-payload
   "The JVM's half of the source equivalence check (P13d).
 
   Each case is DSP source text. This evaluates it with the JVM's own reader and
-  macros — `:evaluator :native` — links it, and records the descriptor, the
+  macros — `native-evaluate` (N4) — links it, and records the descriptor, the
   canonical IR and what both emitters make of it. The page evaluates the same
   text with SCI and compares, which is what pins the SCI macro's capture to the
   real macro's: identical descriptors, identical IR, identical artifacts.
@@ -607,9 +654,7 @@
      (into {}
            (map (fn [{:keys [id source definition entry channels precisions]}]
                   (let [{evaluated :definition definitions :definitions}
-                        (source/evaluate source {:definition definition
-                                                 :evaluator :native
-                                                 :library library/library-definitions})
+                        (native-evaluate source {:definition definition})
                         unit (source/link-definition evaluated {:definitions definitions})
                         ir-value (if (= entry :function)
                                    (ir/lower-unit unit)

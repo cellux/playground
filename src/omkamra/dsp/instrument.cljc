@@ -8,7 +8,7 @@
 
   * `voice` names the DSP definition the polyphony runs and maps its per-voice
     controls;
-  * `with-effect` appends a stage to the post-mix chain, a processor applied
+  * `with-bus-effect` appends a stage to the post-mix chain, a processor applied
     once to the summed voices rather than once per voice;
   * `routes` carries the (provisional) modulation matrix.
 
@@ -43,7 +43,7 @@
   [instrument matrix]
   (assoc instrument :routes matrix))
 
-(defn with-effect
+(defn with-bus-effect
   "Append a **post-mix** effect stage.
 
   `effect` is a processor definition — its first parameter is the signal and the

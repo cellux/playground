@@ -1,8 +1,8 @@
 (ns omkamra.dsp.library.effect
   "Waveshaping and other effects."
-  #?(:clj (:require [omkamra.dsp :as dsp]
-                    #_{:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
-                    [omkamra.dsp.library.delay :refer [delay-line]])
+  ;; Unconditional for the ClojureScript analyzer's `:uses` (N1/R6c).
+  (:require [omkamra.dsp.library.delay :refer [delay-line]])
+  #?(:clj (:require [omkamra.dsp :as dsp])
      :cljs (:require-macros [omkamra.dsp :as dsp])))
 
 ;; Soft saturation: `tanh` under a drive control, normalised so that a full-scale

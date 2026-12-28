@@ -20,9 +20,9 @@
   the linker only ever asks whether a symbol is one of them; a caller that needs
   the operators alone takes the difference against its own list of forms."
   (into '#{if let do set! while break continue buffer-load buffer-store lane
-           with-buffers
+           with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
-           field set-field! int->float float->int
+           get-field set-field! int->float float->int
            + - * / = not= < <= > >= and or not
            bit-and bit-or bit-xor bit-not
            bit-shift-left bit-shift-right unsigned-bit-shift-right
@@ -56,14 +56,47 @@
        (fail "DSP reference does not resolve to a Var" {:reference v}))
      @v))
 
+(defn- entry-value
+  "A definition entry's value: a Var's deref, or the value itself."
+  [entry]
+  #?(:clj (if (var? entry) (var-value entry) entry)
+     :cljs entry))
+
+(defn- struct-entry?
+  "True when an entry names a `:struct` definition — a shape the linker inlines
+  rather than links, and normalizes apart from functions."
+  [entry]
+  (= :struct (:dsp/kind (entry-value entry))))
+
 (defn- definition-value
-  "Normalize a definition value: it must be a `:function` descriptor, with its
-  struct references inlined. `runtime` is the failure data, so a caller can say
-  what it resolved."
-  [resolve-id value runtime]
+  "Normalize a function definition value, with its struct references inlined.
+
+  `:dsp/dependencies` is stripped first: on the JVM its values are Vars and in
+  ClojureScript they are live references, and neither passes the descriptor
+  schema. The source layer has already collected them
+  (`capture/carried-definitions`), so by this point they have done their job.
+  `runtime` is the failure data, so a caller can say what it resolved."
+  [structs resolve-id value runtime]
   (when-not (and (map? value) (= :function (:dsp/kind value)))
     (fail "DSP reference must resolve to a value defined with dsp/defn" runtime))
-  (descriptor/normalize (resolve-structs resolve-id value)))
+  (descriptor/normalize (resolve-structs structs resolve-id
+                                         (dissoc value :dsp/dependencies))))
+
+(defn- as-definition
+  [entry structs resolve-id]
+  (cond
+    #?@(:clj
+        [(var? entry)
+         (let [value (var-value entry)]
+           [(var-id entry)
+            (definition-value structs resolve-id value {:var entry :value value})])]
+        :cljs [])
+    (map? entry) (let [definition (descriptor/normalize
+                                   (resolve-structs structs resolve-id
+                                                    (dissoc entry :dsp/dependencies)))]
+                   [(definition-id definition) definition])
+    :else (fail "DSP linking expects a descriptor map or Var"
+                {:entry entry})))
 
 #?(:clj
    (defn- jvm-resolver
@@ -92,22 +125,44 @@
   [options]
   (or (:resolve options) jvm-resolver))
 
-(defn- as-definition
-  [entry resolve-id]
-  (cond
-    #?@(:clj
-        [(var? entry)
-         (let [value (var-value entry)]
-           [(var-id entry)
-            (definition-value resolve-id value {:var entry :value value})])]
-        :cljs [])
-    (map? entry) (let [definition (descriptor/normalize (resolve-structs resolve-id entry))]
-                   [(definition-id definition) definition])
-    :else (fail "DSP linking expects a descriptor map or Var"
-                {:entry entry})))
+(defn- check-definition-id
+  "The index key for a supplied definition, after checking the key and the
+  descriptor's own name agree and that the id is not already taken."
+  [index supplied-id actual-id definition]
+  (when (and (namespace supplied-id)
+             (namespace actual-id)
+             (not= supplied-id actual-id))
+    (fail "DSP linker definition key does not match its descriptor name"
+          {:definition-id supplied-id :descriptor-id actual-id
+           :definition definition}))
+  (let [id (if (namespace supplied-id) supplied-id actual-id)]
+    (when (contains? index id)
+      (fail "DSP linker definitions have duplicate fully-qualified names"
+            {:definition-id id :definition definition}))
+    id))
+
+(defn- normalize-structs
+  "Normalize the `:struct` entries among `definitions` into `{id struct}`.
+
+  Structs stay apart from functions: a struct is inlined where it is referenced
+  rather than linked as a unit, and `descriptor/normalize` would refuse one. They
+  may arrive through `:definitions`, `:library`, or a carried
+  `:dsp/dependencies` (N1/R6b)."
+  [definitions]
+  (reduce-kv
+   (fn [index supplied-id entry]
+     (if (struct-entry? entry)
+       (let [raw (entry-value entry)
+             definition (descriptor/normalize-struct raw)
+             id (check-definition-id index supplied-id (definition-id raw)
+                                     definition)]
+         (assoc index id definition))
+       index))
+   {}
+   (or definitions {})))
 
 (defn- normalize-definitions
-  [definitions resolve-id]
+  [definitions structs resolve-id]
   (when-not (or (nil? definitions) (map? definitions))
     (fail "DSP linker :definitions must be a map" {:definitions definitions}))
   (reduce-kv
@@ -115,18 +170,11 @@
      (when-not (symbol? supplied-id)
        (fail "DSP linker definition keys must be symbols"
              {:definition-id supplied-id :definition entry}))
-     (let [[actual-id definition] (as-definition entry resolve-id)
-           id (if (namespace supplied-id) supplied-id actual-id)]
-       (when (and (namespace supplied-id)
-                  (namespace actual-id)
-                  (not= supplied-id actual-id))
-         (fail "DSP linker definition key does not match its descriptor name"
-               {:definition-id supplied-id :descriptor-id actual-id
-                :definition definition}))
-       (when (contains? index id)
-         (fail "DSP linker definitions have duplicate fully-qualified names"
-               {:definition-id id :definition definition}))
-       (assoc index id definition)))
+     (if (struct-entry? entry)
+       index
+       (let [[actual-id definition] (as-definition entry structs resolve-id)
+             id (check-definition-id index supplied-id actual-id definition)]
+         (assoc index id definition))))
    {}
    (or definitions {})))
 
@@ -218,24 +266,187 @@
     id))
 
 (defn- resolve-struct-var
-  [resolve-id id]
-  (when-let [[_ value] (resolve-id id)]
-    (descriptor/normalize-struct value)))
+  "The struct a reference names: from the explicit struct index first (a struct
+  supplied by `:definitions`/`:library` need not be reachable by the resolver),
+  then from the resolver itself."
+  [structs resolve-id id]
+  (or (get structs id)
+      (when-let [[_ value] (resolve-id id)]
+        (descriptor/normalize-struct value))))
 
 (def ^:private logical-return-types #{:float :int :boolean :void})
 
+(defn- tuple-return-type?
+  "True when a `:return-type` is a tuple type, as either the `[:tuple n :float]`
+  shorthand or the canonical map (N6). The linker resolves structs before
+  normalization, so the shorthand is what it sees most often."
+  [return-type]
+  (or (and (map? return-type) (= :tuple (:type return-type)))
+      (and (vector? return-type) (= :tuple (first return-type)))))
+
+(defn- tuple-return-shape
+  "`{:count n :element e}` for a tuple return type in either written form."
+  [return-type]
+  (if (vector? return-type)
+    {:count (second return-type) :element (or (nth return-type 2) :float)}
+    {:count (:count return-type) :element (or (:element return-type) :float)}))
+
+(defn- unwrap-reference
+  "A struct reference as written: a symbol, or a quoted symbol."
+  [reference]
+  (if (and (seq? reference) (= 'quote (first reference)) (= 2 (count reference)))
+    (second reference)
+    reference))
+
+(defn- binding-pattern-names
+  "The names a `let` binding pattern binds, destructuring included."
+  [pattern]
+  (cond
+    (symbol? pattern) (if (= '& pattern) [] [pattern])
+    (vector? pattern) (mapcat binding-pattern-names (remove #{'&} pattern))
+    (map? pattern) (mapcat (fn [[key value]]
+                             (if (= :or key)
+                               []
+                               (binding-pattern-names value)))
+                           pattern)
+    :else []))
+
+(defn- scoped-call-sites
+  "The call heads in `forms` that are *not* lexically bound where they appear.
+
+  `call-sites` collects the heads without tracking scope, so every name a `let`
+  binds anywhere in the body is treated as lexical everywhere. A `let` binds only
+  its own body, though: a sibling branch that calls an external definition of the
+  same name still names a dependency, and omitting it would leave a static
+  ClojureScript build without it (N1). `lexical` is seeded with a definition's
+  parameters and state names, which are in scope everywhere."
+  [forms lexical]
+  (letfn [(walk [form lexical out]
+            (cond
+              (seq? form)
+              (let [head (first form)
+                    out (if (and (symbol? head)
+                                 (not (contains? language-symbols head))
+                                 (not (contains? lexical head)))
+                          (conj out {:symbol head :form form})
+                          out)]
+                (cond
+                  ;; A `let` is sequential: an init expression sees the bindings
+                  ;; before it, and the body sees them all.
+                  (and (= 'let head) (vector? (second form)))
+                  (let [[out scope] (reduce (fn [[out scope] [pattern init]]
+                                              [(walk init scope out)
+                                               (into scope (binding-pattern-names
+                                                            pattern))])
+                                            [out lexical]
+                                            (partition 2 (second form)))]
+                    (reduce (fn [out body] (walk body scope out))
+                            out (drop 2 form)))
+
+                  ;; A `with-buffers` binding is in scope for its call.
+                  (and (= 'with-buffers head) (symbol? (second form)))
+                  (let [scope (conj lexical (second form))]
+                    (reduce (fn [out child] (walk child scope out)) out (vec form)))
+
+                  :else (reduce (fn [out child] (walk child lexical out))
+                                out (vec form))))
+              (vector? form)
+              (reduce (fn [out child] (walk child lexical out)) out form)
+              (map? form)
+              (reduce (fn [out [_ value]] (walk value lexical out)) out form)
+              (set? form)
+              (reduce (fn [out value] (walk value lexical out)) out
+                      (sort-by pr-str form))
+              :else out))]
+    (reduce (fn [out form] (walk form lexical out)) [] forms)))
+
+(defn external-dependencies
+  "The external definitions a captured descriptor references, as
+  `{qualified-id reference-symbol}`.
+
+  `reference-symbol` is the fully-qualified symbol a macro emits as a real
+  reference. Callees are the body's and every state `:next`'s call heads;
+  structs are the `:struct` state references and a record `:return-type`. A
+  reference is left out when it is a language symbol, a lexical binding
+  (parameter, `let` pattern, `with-buffers` name, or state name), a field-access
+  head, or the definition itself — a self-reference is never a dependency, so
+  recursion still fails at link time with `:cyclic-dependency` rather than at
+  `def` time with an unbound Var."
+  [definition]
+  (let [record-names (state-record-names definition)
+        lexical (set (concat (map #(if (symbol? %) % (:name %)) (:params definition))
+                             (map :name (:state definition))))
+        self-id (definition-id definition)
+        emit (fn [id]
+               (when (and (symbol? id) (not= id self-id))
+                 [id id]))
+        call-deps (keep (fn [call]
+                          (let [symbol (:symbol call)
+                                form (:form call)]
+                            (when-not (or (= 'quote symbol)
+                                          (contains? lexical symbol)
+                                          (contains? record-names symbol)
+                                          (and (= 2 (count form))
+                                               (keyword? (second form))))
+                              (emit (resolve-symbol-id definition symbol)))))
+                        (scoped-call-sites (concat (:body definition)
+                                                   (keep :next (:state definition)))
+                                           lexical))
+        struct-refs (concat (keep :struct (:state definition))
+                            (let [return-type (:return-type definition)]
+                              (when-not (or (contains? logical-return-types return-type)
+                                            (tuple-return-type? return-type))
+                                [return-type])))
+        struct-deps (keep (fn [reference]
+                            (emit (resolve-symbol-id definition
+                                                     (unwrap-reference reference))))
+                          struct-refs)]
+    (into (array-map)
+          (sort-by (comp pr-str first) (concat call-deps struct-deps)))))
+
+(defn- resolve-return-tuple
+  "Resolve a tuple-typed `:return-type` into `:record` plus one anonymous
+  positional field per lane, so the same multi-output machinery a named struct
+  uses carries the tuple (N6)."
+  [definition]
+  (let [return-type (:return-type definition)
+        {:keys [count element]} (tuple-return-shape return-type)]
+    ;; The linker resolves structs and tuples *before* `descriptor/normalize`,
+    ;; so a shorthand tuple type is validated here rather than by the schema.
+    (when-not (and (integer? count) (pos? count))
+      (fail "DSP tuple types require a positive element count"
+            (merge (source-data definition [:return-type] return-type)
+                   {:type return-type :count count})))
+    (when-not (= :float element)
+      (fail "DSP tuple elements must be :float"
+            (merge (source-data definition [:return-type] return-type)
+                   {:type return-type :element element})))
+    (assoc definition
+           :return-type :record
+           :return-record {:tuple true
+                           :count count
+                           :element :float
+                           :fields (mapv (fn [index] {:name index :type :float})
+                                         (range count))})))
+
 (defn- resolve-return-struct
-  "Resolve a struct-typed `:return-type` into `:record` plus the struct's fields,
-  so a module can return several typed values (multi-output)."
-  [resolve-id definition]
+  "Resolve a tuple- or struct-typed `:return-type` into `:record` plus its
+  fields, so a module can return several typed values (multi-output)."
+  [structs resolve-id definition]
   (let [return-type (:return-type definition)]
-    (if (or (nil? return-type) (contains? logical-return-types return-type))
+    (cond
+      (tuple-return-type? return-type)
+      (resolve-return-tuple definition)
+
+      (or (nil? return-type) (contains? logical-return-types return-type))
       definition
+
+      :else
       (let [reference (if (and (seq? return-type) (= 'quote (first return-type)))
                         (second return-type)
                         return-type)
             id (resolve-symbol-id definition reference)
-            resolved (or (resolve-struct-var resolve-id id)
+            resolved (or (resolve-struct-var structs resolve-id id)
                          (fail "DSP :return-type refers to a missing struct"
                                (merge (source-data definition [:return-type] return-type)
                                       {:reference reference :resolved-id id})))]
@@ -249,8 +460,8 @@
   A struct reference resolves through the same captured namespace resolution
   used for calls, so an aliased struct from another namespace resolves
   identically. The struct's fully-qualified id is retained as `:struct-name`."
-  [resolve-id definition]
-  (let [definition (resolve-return-struct resolve-id definition)]
+  [structs resolve-id definition]
+  (let [definition (resolve-return-struct structs resolve-id definition)]
     (if (seq (:state definition))
       (update
        definition
@@ -263,7 +474,7 @@
                                      (second reference)
                                      reference)
                          id (resolve-symbol-id definition reference)
-                         resolved (or (resolve-struct-var resolve-id id)
+                         resolved (or (resolve-struct-var structs resolve-id id)
                                       (fail "DSP :struct refers to a missing struct"
                                             (merge (source-data definition [:state] state)
                                                    {:reference reference
@@ -279,9 +490,10 @@
 
 (defn- resolve-var-definition
   "Resolve a fully-qualified id to `[canonical-id definition]`, or nil."
-  [resolve-id id]
+  [structs resolve-id id]
   (when-let [[resolved-id value] (resolve-id id)]
-    [resolved-id (definition-value resolve-id value {:reference id :value value})]))
+    [resolved-id (definition-value structs resolve-id value
+                   {:reference id :value value})]))
 
 (defn- definition-buffer-access?
   [definition]
@@ -289,10 +501,10 @@
       (some #(some forms/buffer-access-form? [(:next %)]) (:state definition))))
 
 (defn- resolve-definition
-  [definitions definition call resolve-id]
+  [definitions structs definition call resolve-id]
   (let [id (resolve-symbol-id definition (:symbol call))
         resolved (or (when-let [candidate (get definitions id)] [id candidate])
-                     (resolve-var-definition resolve-id id)
+                     (resolve-var-definition structs resolve-id id)
                      (fail "DSP call refers to a missing definition"
                            (merge (source-data definition (:path call) (:form call))
                                   {:reference (:symbol call)
@@ -361,8 +573,9 @@
    (when-not (every? #{:definitions :resolve} (keys options))
      (fail "DSP linker received unsupported options" {:options options}))
    (let [resolve-id (id-resolver options)
-         [entry-id entry-definition] (as-definition entry resolve-id)
-         supplied (normalize-definitions definitions resolve-id)
+         structs (normalize-structs definitions)
+         [entry-id entry-definition] (as-definition entry structs resolve-id)
+         supplied (normalize-definitions definitions structs resolve-id)
          supplied (if-let [existing (get supplied entry-id)]
                     (if (= existing entry-definition)
                       supplied
@@ -377,7 +590,7 @@
          visiting (atom [])
          visited (atom #{})]
      (letfn [(resolve-call [definition call]
-               (let [[id resolved] (resolve-definition @definitions definition call
+               (let [[id resolved] (resolve-definition @definitions structs definition call
                                                        resolve-id)]
                  (when-let [existing (get @definitions id)]
                    (when-not (= existing resolved)
