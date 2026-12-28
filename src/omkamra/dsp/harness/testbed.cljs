@@ -12,7 +12,13 @@
             [cljs.reader :as reader]
             [goog.object :as gobj]
             [omkamra.dsp.harness.catalog :as catalog]
+            [omkamra.dsp.harness.compare :as compare]
+            [omkamra.dsp.harness.vectors :as vectors]
+            [omkamra.dsp :as dsp]
             [omkamra.dsp.event :as event]
+            [omkamra.dsp.ir :as ir]
+            [omkamra.dsp.modulation :as modulation]
+            [omkamra.dsp.synth :as synth]
             [omkamra.dsp.examples.reference-synth :as reference-synth]
             [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.harness.equivalence :as equivalence]
@@ -82,72 +88,37 @@
   [layout region]
   (long (get-in layout [:regions region :offset] 0)))
 
-(defn- matches-value?
-  [actual expected]
-  (if (and (number? actual) (number? expected))
-    (cond
-      (and (js/Number.isNaN actual) (js/Number.isNaN expected)) true
-      (or (js/Number.isNaN actual) (js/Number.isNaN expected)) false
-      (and (zero? actual) (zero? expected))
-      (= (js/Object.is actual -0.0) (js/Object.is expected -0.0))
-      :else (= actual expected))
-    (= actual expected)))
-
-(defn- within-tolerance?
-  [precision actual expected]
-  (and (number? actual)
-       (number? expected)
-       (js/Number.isFinite actual)
-       (js/Number.isFinite expected)
-       (let [relative (if (= :f64 precision) 1.0e-9 1.0e-6)
-             absolute (if (= :f64 precision) 1.0e-12 1.0e-7)]
-         (<= (js/Math.abs (- actual expected))
-             (+ absolute (* relative (js/Math.abs expected)))))))
-
-(defn- scalar-match?
-  "Compare one target value against the interpreter's expected value.
-
-  Exact by default; `:wasm` additionally allows the documented tolerance
-  because its transcendental emulations cannot reproduce the host `Math`
-  bit-for-bit (DECISIONS.md D14). That tolerance is why a signed-zero difference in
-  an emulated result is not a failure here: `sin(-0.0)` is `+0.0` on Wasm and the
-  tolerance accepts it, which is the documented policy and not an oversight. A
-  constant or a stored value that loses its sign is caught where it is emitted, by
-  `omkamra.dsp.tests.wasm`'s initialization tests, because no differential check can
-  see through this tolerance."
-  [target precision actual expected]
-  (if (= :wasm target)
-    (or (matches-value? actual expected)
-        (within-tolerance? precision actual expected))
-    (matches-value? actual expected)))
-
-(defn- results-match?
-  [target precision actual expected]
-  (and (= (count actual) (count expected))
-       (every? true?
-               (map (fn [a e]
-                      (if (and (sequential? e) (sequential? a))
-                        (results-match? target precision a e)
-                        (scalar-match? target precision a e)))
-                    actual expected))))
-
 (defn- show-number
+  "A number as a failure should read it, with the sign of a zero spelled out:
+  `-0` against `+0` is the difference that `=` cannot see."
   [x]
   (if (and (number? x) (zero? x))
     (if (js/Object.is x -0.0) "-0" "+0")
     (str x)))
 
 (defn- describe-mismatch
+  "Where the first difference between a target's result and the interpreter's is:
+  the path, the kind, and both values with their signs.
+
+  The path is the point of it. A block index and a sample index say where in a
+  result a difference is; a report says the same thing for any shape of result, in
+  the vocabulary `omkamra.dsp.harness.compare` defines, so a check on blocks and a
+  check on a compiled artifact print the same kind of sentence."
   [target precision actual expected]
-  (or (first
-       (for [i (range (min (count actual) (count expected)))
-             :let [a (nth actual i) e (nth expected i)]
-             :when (not (results-match? target precision a e))
-             j (range (min (count a) (count e)))
-             :when (not (scalar-match? target precision (nth a j) (nth e j)))]
-         (str "block " i " sample " j " actual " (show-number (nth a j))
-              " expected " (show-number (nth e j)))))
-      (str "block count actual " (count actual) " expected " (count expected))))
+  ;; The count is read through the report and never bound: any binding named
+  ;; `count` -- a `:keys` entry or a plain one -- shadows `clojure.core/count` for
+  ;; the whole `let`, and the lengths below are why this sentence exists.
+  (let [report (compare/report actual expected {:target target :precision precision})
+        {:keys [match? first max-abs-diff]} report]
+    (if match?
+      ;; The tolerance forgave every leaf, so all that is left is the shape --
+      ;; the one thing a report does not count as a leaf difference.
+      (str "block count actual " (count actual) " expected " (count expected))
+      (str "at " (pr-str (:path first)) " (" (name (:kind first)) ") actual "
+           (show-number (:actual first)) " expected " (show-number (:expected first))
+           (when max-abs-diff (str ", largest absolute difference " max-abs-diff))
+           (when (> (:count report) 1)
+             (str ", " (:count report) " differences"))))))
 
 (defn- dynamic-import
   [url]
@@ -333,7 +304,7 @@
                (.then
                 (clojure.core/fn [actual]
                   (let [expected (interpreter-process-outputs plan)]
-                    (require! (results-match? :js precision actual expected)
+                    (require! (compare/results-match? :js precision actual expected)
                               (str (:id c) " " (name precision)
                                    " JavaScript mismatch: "
                                    (describe-mismatch :js precision actual expected)))
@@ -447,7 +418,7 @@
                (.then
                 (clojure.core/fn [actual]
                   (let [expected (interpreter-process-outputs plan)]
-                    (require! (results-match? :wasm precision actual expected)
+                    (require! (compare/results-match? :wasm precision actual expected)
                               (str (:id c) " " (name precision)
                                    " Wasm mismatch: "
                                    (describe-mismatch :wasm precision actual expected)))
@@ -509,7 +480,7 @@
                (.then
                 (clojure.core/fn [actual]
                   (let [expected (interpreter-function-values (plan-ir plan) (:vectors plan))]
-                    (require! (results-match? :js precision actual expected)
+                    (require! (compare/results-match? :js precision actual expected)
                               (str (:id c) " " (name precision)
                                    " function mismatch"))
                     {:target :js :passed? true})))))))))
@@ -577,6 +548,25 @@
                       (.then (fn [f64]
                                [(matrix-result (str label " f32") [:js :wasm] f32)
                                 (matrix-result (str label " f64") [:js :wasm] f64)])))))))))
+
+(defn- run-vector-matrix!
+  "The systematic operator vectors, on JavaScript and Wasm at both precisions.
+
+  A check of its own rather than more cases in the shared matrices: a vector is
+  one operator swept over its whole operand pool, so folding them in would stop
+  the catalog's counts from describing what the catalog proves, and an operator
+  that regressed would be one case among a hundred and fifty. Named so `:only
+  [\"operator vectors\"]` runs the sweep alone and `:only [\"vector-mul\"]` runs
+  one operator through it."
+  [cases]
+  (-> (run-process-matrix-precision! :f32 cases false)
+      (.then
+       (clojure.core/fn [f32]
+         (-> (run-process-matrix-precision! :f64 cases false)
+             (.then
+              (clojure.core/fn [f64]
+                [(matrix-result "operator vectors f32" [:js :wasm] f32)
+                 (matrix-result "operator vectors f64" [:js :wasm] f64)])))))))
 
 (defn- run-function-matrix!
   ([cases] (run-function-matrix! cases false))
@@ -931,7 +921,7 @@
                            (.call init nil)
                            (.set input #js [1.0])
                            (.call process nil input-offset output-offset 1 44100.0 1)
-                           (require! (matches-value? (aget output 0) 2.0)
+                           (require! (compare/matches? (aget output 0) 2.0)
                                      (str "expected bounded-loop output 2, got "
                                           (aget output 0)))
                            (.call reset nil)
@@ -2038,7 +2028,7 @@
                                   both sum))]
            (require! (> first-peak 1e-4)
                      (str name " rendered silence for a gated slot: " first-peak))
-           (require! (matches-value? (/ second-peak first-peak) 2.0)
+           (require! (compare/matches? (/ second-peak first-peak) 2.0)
                      (str name ": slot 1's frequency is twice slot 0's, so its block"
                           " should be too, but the peaks were " first-peak " and "
                           second-peak))
@@ -4197,7 +4187,9 @@
   [selection results]
   (let [names (mapv (clojure.core/fn [result] (str/lower-case (str (:name result))))
                     results)
-        ids (mapv (clojure.core/fn [c] (str/lower-case (str (:id c)))) catalog/all-cases)
+        ids (mapv (clojure.core/fn [c] (str/lower-case (str (:id c))))
+                  (into (vec catalog/all-cases)
+                        (concat vectors/vector-cases vectors/refusals)))
         substring? (clojure.core/fn [haystacks needle]
                      (boolean (some (clojure.core/fn [haystack]
                                       (str/includes? haystack (str/lower-case (str needle))))
@@ -4292,39 +4284,139 @@
                    (or (get-in abi [:channels :count]) 1)
                    kernel)))))))))
 
-(defn- source-error-classification-test
-  "A source read error and a source eval error both arrive as `:sci-error` (P15).
+(defn- refusal-error-data
+  "The `ex-data` of what `f` throws, or `::no-throw`."
+  [f]
+  (try
+    (f)
+    ::no-throw
+    (catch :default failure
+      (let [data (ex-data failure)]
+        (if (map? data) data {:unclassified-host-error (str (type failure))})))))
 
-  The browser half of the JVM's `tests/error.clj`: a page never sees a raw SCI
-  exception it would have to know SCI to interpret, only the canonical envelope."
-  []
-  (let [name "source error classification"]
+(def ^:private page-refusal-stages
+  "The refusal stages a page can reach from data alone.
+
+  The table holds the definitions themselves, so the page links and compiles them
+  with the compiler compiled into it — the same pipeline the equivalence check
+  uses. `:backend` is not here (it means replacing a backend with a broken one)
+  and `:memory` is not either (its refusal is the artifact's own bounds check,
+  which the page would have to drive through a host); the check reports how many
+  refusals it did not run rather than passing quietly without them."
+  #{:source :link :compile :ir :event :matrix :synth})
+
+(defn- run-page-refusal
+  "Reach one refusal the way its stage is reached, in this page."
+  [{:keys [stage input]}]
+  (case stage
+    :source (refusal-error-data
+             (clojure.core/fn []
+               (source/evaluate (:source input) {:definition (:definition input)})))
+    :link (refusal-error-data
+           (clojure.core/fn []
+             (dsp/link (:definition input) (select-keys input [:definitions]))))
+    :compile (refusal-error-data
+              (clojure.core/fn []
+                (dsp/compile (:definition input) (:options input))))
+    :ir (refusal-error-data
+         (clojure.core/fn [] (ir/validate-runtime-policy! (:form input))))
+    :event (refusal-error-data
+            (clojure.core/fn [] (event/validate-event (:event input))))
+    :matrix (refusal-error-data
+             (clojure.core/fn [] (modulation/normalize-matrix (:matrix input))))
+    :synth (refusal-error-data
+            (clojure.core/fn [] (synth/normalize-description (:description input))))
+    (throw (js/Error. (str "a refusal stage this page cannot reach: " stage)))))
+
+(defn- page-refusal-mismatch
+  "What is wrong with one refusal's answer here, or nil.
+
+  The three questions `tests/refusals.clj` asks, in the same order: did it refuse
+  at all, is it the kind written down, and does it carry the context written down.
+  An `:unclassified?` entry asks the third only, and asks that the kind be absent."
+  [refusal]
+  (let [data (run-page-refusal refusal)
+        id (:id refusal)]
+    (cond
+      (= data ::no-throw)
+      (str id ": nothing was refused")
+
+      (:unclassified? refusal)
+      ;; The taxonomy is the authority on what counts as classified, not the
+      ;; presence of the key: a stage that carried a made-up kind would be a
+      ;; worse bug than one that carried none.
+      (when (error/classified? data)
+        (str id ": expected nothing classified, got " (:dsp/error data)))
+
+      (not= (:kind refusal) (:dsp/error data))
+      (str id ": expected " (:kind refusal) ", got " (pr-str data))
+
+      :else
+      (let [wrong (into {}
+                        (remove (clojure.core/fn [[key value]]
+                                  (compare/matches? (get data key) value)))
+                        (:context refusal))]
+        (when (seq wrong)
+          (str id ": context " (pr-str wrong) " (error data: " (pr-str data) ")"))))))
+
+(defn- selected-refusals
+  "The refusals a selection names, and the ones this page can run.
+
+  All of them when the selection names the check; otherwise the ones whose id it
+  names, so `:only [\"refuse-link-cycle\"]` runs that entry through the same
+  runner. Empty means the check does not run at all — which is what makes a
+  selection that named nothing visible rather than a green nothing."
+  [selection]
+  (filterv (clojure.core/fn [refusal]
+             (and (page-refusal-stages (:stage refusal))
+                  (or (selected? selection "refusals")
+                      (selected? selection (str (:id refusal))))))
+           vectors/refusals))
+
+(defn- refusals-test
+  "Every refusal the page can reach, refused exactly as the shared table says (P16).
+
+  The table is `omkamra.dsp.harness.vectors/refusals`, compiled into both worlds,
+  and the JVM's `tests/refusals.clj` runs the same entries: a malformed source
+  arrives as `:sci-error` here as there, and a malformed descriptor, an unclearable
+  dependency, a cycle, a capability a target lacks, an option it does not serve, an
+  unsafe path, and the three domain kinds are all refused by the page's own copy of
+  the pipeline. This replaces the narrower source-error check it grew out of: those
+  two cases are the table's first two entries.
+
+  One row per refusal, so a failure names the refusal rather than the check, and so
+  a selection that named a refusal id has something to match. Every row is built
+  before any is reported: one refusal answering wrongly must not hide the rest."
+  [reachable]
+  (let [name "refusals"
+        rows (mapv (clojure.core/fn [refusal]
+                     (let [mismatch (page-refusal-mismatch refusal)]
+                       {:case (:id refusal)
+                        :stage (:stage refusal)
+                        :passed? (nil? mismatch)
+                        :detail mismatch}))
+                   reachable)
+        failed (filterv (complement :passed?) rows)
+        skipped (- (count vectors/refusals)
+                   (count (filterv (clojure.core/fn [refusal]
+                                     (page-refusal-stages (:stage refusal)))
+                                   vectors/refusals)))]
     (-> (js/Promise.resolve nil)
         (.then
          (clojure.core/fn []
-           (let [classified (fn [text]
-                              (try
-                                (source/evaluate text {:definition 'oops})
-                                nil
-                                (catch :default error (ex-data error))))
-                 read (classified "(dsp/defn oops [s]")
-                 evaluated (classified "(ns user) (never-defined 1 2)")]
-             (require! (= :sci-error (:dsp/error read))
-                       (str "a read failure was not a :sci-error: " (pr-str read)))
-             (require! (= :sci-error (:dsp/error evaluated))
-                       (str "an eval failure was not a :sci-error: "
-                            (pr-str evaluated)))
-             (require! (error/classified? read)
-                       "the read failure was not on the canonical envelope")
-             (require! (string? (:dsp/source read))
-                       "the read failure did not carry its source")
-             {:name name
-              :passed? true
-              :detail (str "a source read error and a source eval error both "
-                           "arrive as :sci-error")})))
+           {:name name
+            :passed? (empty? failed)
+            :cases rows
+            :detail (if (empty? failed)
+                      (str (count rows) " refusals refused as documented, over "
+                           (count (distinct (map :stage reachable))) " stages; "
+                           skipped " are JVM-only")
+                      (str (count failed) " of " (count rows) " answered wrongly; first: "
+                           (:detail (first failed))))}))
         (.catch (clojure.core/fn [error]
                   {:name name
                    :passed? false
+                   :cases rows
                    :detail (or (.-message error) (str error))})))))
 
 (defn- bitwise-equal?
@@ -4336,7 +4428,7 @@
   (if (and (sequential? a) (sequential? b))
     (and (= (count a) (count b))
          (every? true? (map bitwise-equal? a b)))
-    (matches-value? a b)))
+    (compare/matches? a b)))
 
 (defn- optimize-process-case!
   "Run one process case with and without the optimizer and compare the kernels'
@@ -4449,14 +4541,26 @@
                     (run-process-matrix! cases)
                     (js/Promise.resolve [])))))
        (.then (fn [process-results]
+                ;; The catalog's function cases plus the vectors' one function
+                ;; case: the exact `float->int` table, whose return type is an
+                ;; int and so cannot be a process vector (a process port is
+                ;; floats). Selecting it by name still runs the whole matrix.
                 (let [cases (matrix-cases selection "shared function matrix"
                                           (filterv catalog/function-case?
-                                                   catalog/all-cases))]
+                                                   (into (vec catalog/all-cases)
+                                                         vectors/vector-cases)))]
                   (-> (if (seq cases)
                         (run-function-matrix! cases)
                         (js/Promise.resolve []))
                       (.then (fn [function-results]
                                (into process-results function-results)))))))
+       (.then (fn [matrix-results]
+                (let [cases (matrix-cases selection "operator vectors" vectors/cases)]
+                  (-> (if (seq cases)
+                        (run-vector-matrix! cases)
+                        (js/Promise.resolve []))
+                      (.then (fn [vector-results]
+                               (into matrix-results vector-results)))))))
        (.then (fn [matrix-results]
                 (render-results! summary results-list matrix-results)
                 matrix-results))
@@ -4475,9 +4579,10 @@
                    ;; macros (P13d).
                    (when (selected? selection "source equivalence")
                      (fn [] (-> (equivalence/source-check!) (.then (fn [r] [r])))))
-                   (when (selected? selection "source error classification")
-                     (fn [] (-> (source-error-classification-test)
-                                (.then (clojure.core/fn [r] [r])))))
+                   (let [refusals (selected-refusals selection)]
+                     (when (seq refusals)
+                       (fn [] (-> (refusals-test refusals)
+                                  (.then (clojure.core/fn [r] [r]))))))
                    (when (selected? selection "optimized")
                      (fn [] (optimize-differential-test)))
                    ;; The reference instrument: the large, real case. The page

@@ -80,9 +80,10 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   slice (capability table; `synth/bundle` explicit `:target`; `instance.cljc`;
   `hosts/browser.cljs`; `instrument/program.cljc` portability; `targets/common.cljc`;
   `kernels/regions.cljc` + `pool_support.cljc`; dead-code removal; `ir` split).
-- **Verification:** the `PLAN.md` §3 acceptance greps; parity 211 and compiler
-  equivalence (62 cases) remain green; `clj-kondo`/`cljfmt` clean.
-- **Status:** **partial**. Done: the `ir -> targets` inversion (`prepare-for-target`
+- **Verification:** the `PLAN.md` §3 acceptance greps; the parity matrix (217
+  cases, 0 gaps) and the compiler-equivalence checks remain green; `clj-kondo`/
+  `cljfmt` clean.
+- **Status:** **done** (`D120`/`D121` close its last item). Done: the `ir -> targets` inversion (`prepare-for-target`
   takes `calls?` as data); one authoritative target list
   (`omkamra.dsp.capabilities`); `instance.clj` → `instance.cljc` with a portable
   `real-region?`/`make-region` and the `dsp.cljs` facade aligned (`link` and the
@@ -199,6 +200,12 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   down to 195 bytes). `schedule/render-block!` stays as the harness's entry with a
   note saying what it costs. Measured with the minimum over repetitions, since
   allocation depends on the JIT tier (`D119`).
+  The one thing in this slice that is *not* met as written is completion criterion
+  8's "**0 bytes**/step" and "**0 bytes**/block": the floors are 48 bytes per host
+  step (`D117` explains the residual — the pool's own `read-controls!`) and 325
+  bytes per eventless render block, 341 per segment (`D118`/`D119`, which also
+  record that the per-segment claim is stated by mechanism rather than by a byte
+  bound). Revising the criterion is a `PLAN.md` edit awaiting a decision, not code.
 
 ## C6 — H1 worklet runtime owning a voice pool (`PLAN.md` §5)
 
@@ -221,9 +228,9 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   block (check "pool worklet planar split", differential against a consuming
   replay *and* a restarting one, which must differ). What the acceptance list
   still has unchecked -- channel lanes, shared controls, `:activity` freeing,
-  per-slot reset, and post-render lifecycle messages -- is recorded in
-  `HANDOFF.md`, with `OfflineAudioContext.suspend` as the tool the last group
-  needs.
+  per-slot reset, and post-render lifecycle messages -- is recorded in the handoff
+  at the end of [`DIARY.md`](DIARY.md), with `OfflineAudioContext.suspend` as the
+  tool the last group needs.
 
 ## C7 — P16 three-target nREPL suites and release gates (`PLAN.md` §7)
 
@@ -231,4 +238,22 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
 - **Scope:** `harness/compare.cljc`, `vectors.cljc`, three suites, EDN budgets,
   CDP zero-alloc check, doc reconciliation.
 - **Verification:** `PLAN.md` §7 acceptance and the completion criteria.
-- **Status:** **open**.
+- **Status:** **open**, and started (`D126`). Done: the harness's comparison is one
+  `.cljc` module, `omkamra.dsp.harness.compare` — the leaf rule, the one tolerance
+  and the target allowed it, and a walk that reports a difference as a path, a
+  kind, both values, an absolute and relative difference, a count and a maximum.
+  The JVM suite's `conformance.clj` re-exports the four names it had, `harness.diff`
+  is a facade over the same code, and the page's own copy of the leaf rule and the
+  tolerance is gone. Also done: `omkamra.dsp.harness.vectors` — one swept case per
+  operator (all 47, plus the `float->int` conversion), run by a JVM test namespace
+  and by a browser check of its own, with the pools as data and the checks that
+  keep the data honest (`D127`). It found four Wasm emulation bugs, one JS target
+  bug, and a divergence between the JVM's and the page's copies of the *oracle*
+  itself (`D128`, `D129`). The **negative half is done too** (`D131`): the refusal
+  table — malformed source, missing dependencies, cycles, capabilities and options
+  a target lacks, unsafe paths, the three domain kinds, and the memory refusals —
+  is data in the same module, its kinds are exactly `error/kinds` (checked, so a
+  kind no refusal exercises fails the suite), and the page runs the 18 of 20 it can
+  reach while reporting the 2 it cannot. What remains is the rest of `PLAN.md` §7:
+  the three nREPL target suites over the testbed build, the EDN budgets, the
+  worklet-isolate CDP check, and this section's document reconciliation.

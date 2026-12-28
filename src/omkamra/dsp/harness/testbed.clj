@@ -7,6 +7,7 @@
             [omkamra.dsp.harness.bench :as bench]
             [omkamra.dsp.harness.catalog :as catalog]
             [omkamra.dsp.harness.conformance :as conformance]
+            [omkamra.dsp.harness.vectors :as vectors]
             [omkamra.dsp.harness.fixtures :as fixtures]
             [omkamra.dsp.harness.worklet :as worklet]
             [omkamra.dsp.examples.reference-synth :as reference-synth]
@@ -41,10 +42,23 @@
               (when (= parameter (decode key)) (decode value))))
           (str/split (or (:query-string request) "") #"&"))))
 
+(defn- all-cases
+  "Every case an endpoint can serve: the catalog's, then the vectors'.
+
+  One list because a vector *is* a case — same shape, same runners, same
+  endpoints — and the page selects one by id without knowing which table it came
+  from. The two registries stay separate where it matters (`catalog/all-cases` is
+  what the parity table counts); this is the serving-side union."
+  []
+  (into (vec catalog/all-cases) vectors/vector-cases))
+
 (defn- requested-case
   [request]
-  (catalog/case-by-id
-   (keyword (or (request-parameter request "case") "one-pole"))))
+  (let [id (keyword (or (request-parameter request "case") "one-pole"))]
+    (or (some #(when (= id (:id %)) %) (all-cases))
+        (throw (ex-info "Unknown DSP conformance case"
+                        {:case id
+                         :available (mapv :id (all-cases))})))))
 
 (defn- requested-precision
   [request]

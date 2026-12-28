@@ -10,7 +10,15 @@
             [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]))
 
-(def ^:private language-forms
+(def language-symbols
+  "Every symbol the linker treats as part of the language rather than as a call.
+
+  Public because it is the authoritative list of what a definition may use
+  without defining it, and because a vector suite that claims to cover *every*
+  operator has to be checked against something that is not its own copy of the
+  answer (P16). The structural forms and the operators are one set here because
+  the linker only ever asks whether a symbol is one of them; a caller that needs
+  the operators alone takes the difference against its own list of forms."
   (into '#{if let do set! while break continue buffer-load buffer-store lane
            with-buffers
            state-load state-store store-special array array-load array-store aget aset
@@ -139,7 +147,7 @@
   [record-names form]
   (and (seq? form)
        (symbol? (first form))
-       (not (contains? language-forms (first form)))
+       (not (contains? language-symbols (first form)))
        (not (contains? record-names (first form)))))
 
 (defn- with-buffers-form?

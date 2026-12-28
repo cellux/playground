@@ -1030,46 +1030,335 @@ them.
 
 ---
 
+## 2026-12-28T19:40Z — the completion documents brought up to what is done
+
+No code changed. The plan's own status files caught up with the slices, and with
+each other.
+
+`PHASES.md`: C3's status word said "partial" while its own text ended with the last
+item done — it now says so, and its verification line quotes the parity matrix as
+it is (217 cases, 0 gaps, not 211). C5's status stays "partial" for one honest
+reason, which its entry now names: completion criterion 8 asks for "0 bytes/step"
+and "0 bytes/block" where the floors are 48 bytes per host step and 325 per
+eventless block, which is a `PLAN.md` edit rather than more code.
+
+`CURRENT_STATUS.md` was still the *pre-completion* audit: its estimate, its test
+numbers (284/2,620 and 54/54 from 2026-10-25) and its "not yet done" list all
+described the baseline. Its summary now says where the work stands (C1–C5 and
+C6's 5a–5c done, C7 open), quotes the current run (330/2,955, 67/67, 217 parity
+cases, 26 test namespaces), and keeps §2's table as written with the rows that
+have closed marked — the audit is what the work was planned from, so it is
+annotated rather than rewritten, and §3 says so at its head.
+
+`CURRENT_ARCHITECTURE.md` described a world that no longer exists: the browser
+"with ad-hoc assembly inside `harness/testbed.cljs`", the adapters "being replaced
+by P14 and H1", `instance.clj`, `instrument-reducer`/`publisher` on the host path,
+23 test namespaces, two Shadow builds. It now names `hosts/browser.cljs`,
+`kernels/pool_support.cljc`, the `ir.cljc` facade over its five children, the
+safety/diagnostics/optimization layer, the pool worklet as a third adapter, and
+the three Shadow builds — and says what P16 will still change there.
+
+`TESTING.md` (the MVP's) describes the harness as it was on 2026-10-23: endpoints
+that P14 removed, `acceptance/*` names, the old check counts. A scope note at its
+head says so and points at `PHASES.md` and at today's entrypoints, and the names
+that are simply wrong are corrected; the endpoint catalogue is P16's to rewrite.
+
+Two small things were wrong in the handoff itself and are fixed with it: the
+"Done" paragraph called the 5a work "5b" and then repeated 5b, and its next-step
+list labelled H1's leftovers "(C4)" (they are C6's). It is now a bullet list per
+workstream with the two unverified bugs (2 and 3) named in it, and its third item
+is the criterion-8 and criterion-10 decisions above.
+
+---
+
+## 2026-12-28T20:10Z — P16 started: one comparator for both worlds (`D126`)
+
+JVM **336 / 3,017 / 0 / 0** (up six tests); browser **67/67 checks**; lint and
+format clean.
+
+`omkamra.dsp.harness.compare` is new, and it is the only place either world
+decides what "the same" means. Before it, `conformance.clj` had the leaf rule, the
+tolerance and the recursive walk, and the testbed had its own copy of all three —
+with a comment in `conformance.clj` admitting that the page's copy was the live
+one. A change to what the Wasm tolerance forgives could therefore apply to one side
+only, and neither side could say *where* two results differed. Now
+`conformance.clj` re-exports the four names it had (the JVM vocabulary is
+unchanged), the page calls the functions directly, and `harness.diff` — the exact
+comparison of compiled results from P13 — is a facade over the same code, so the
+emission and equivalence checks kept their names and lost their own copy of the
+bit-pattern rule.
+
+What a difference *is* got written down once, too: `{:path :kind :actual :expected}`
+with `:kind` one of `:value`, `:signed-zero`, `:nan`, `:non-finite`, `:type`,
+`:length`, `:key`, `:set`, `:shape`, `:text`; a text difference puts its line in the
+path, so a difference inside a WebAssembly module is still a place; and a report is
+`{:match? :count :differences :truncated? :first :max-abs-diff}` where the count and
+the maximum cover everything while the list keeps eight. The page's
+`describe-mismatch` now prints that report instead of its own block/sample
+counters, so a failing check on audio and a failing check on a compiled artifact
+say the same kind of sentence.
+
+Both R5 controls behaved. Withholding the signed-zero comparison turns the reported
+kind into `:value`; reading the maximum off the kept list reports 1.0 where the
+answer is 100.0. The first of those two was caught by the *tests* the moment they
+were written, the second only by the negative control — which is the point of
+taking it.
+
+Two slips are worth the ink. One was mine in the code: `(get min-normal precision
+:f64)` reads the keyword `:f64` as a *value*, so `subnormal?` tried to cast it to a
+double and every comparison with a difference in it threw. The pinned contract in
+`tests/equivalence.clj` found it in one run. The other was mine in the page: a `let`
+binding named `count` shadows `clojure.core/count`, and my first attempt at fixing
+it *renamed* the destructured key and bound it anyway. A browser run found that one.
+
+And one process note: after the second R5 I restored the file but not the loaded
+namespace, so the gate failed on the violation I thought I had removed, and then
+failed again after a `tools/reload` whose *return value* I never looked at (it had
+refused — `T16`). Restoring an R5 control means reloading it and saying so, not just
+writing the file back.
+
+---
+
+## 2026-12-28T23:30Z — P16: the operator vectors, and the bugs they were for
+
+JVM **347 / 3,201 / 0 / 0**; browser **69 / 69 checks** (85s); lint and format
+clean; `run-everything` green. Two new browser checks ("operator vectors f32" and
+"f64") cover 61 cases each, and `omkamra.dsp.tests.vectors` covers the same 61 plus
+the function-shaped conversion case.
+
+`omkamra.dsp.harness.vectors` is the second half of the harness's case data. The
+catalog's 217 cases reach 45 of the language's 47 operators once each with
+hand-picked operands; these are one case per operator — all 47, plus `float->int` —
+swept through fifteen values each (both zeros, both infinities, a NaN, both ends of
+the subnormal range, the smallest normal, the largest finite, `±0.5`, `±1`, `±2`),
+and for an integer operator through fifteen integers that are exact at f32 *and*
+f64. Each is a `:process` case, because a Wasm module serves `:process` entries only
+and a vector that four targets cannot all run is not a vector. The operands travel
+as *values*: `sample` is the sweep and a binary operator's right operand is a lane,
+both written into the conformance plan, so the page runs what the JVM chose. Frame
+`f` pairs `pool[f mod 15]` with `pool[(quot f 15) mod 15]`, so 225 frames — inside
+one `:lane-stride` slice — visit every ordered pair exactly once, and a binary
+operator's whole cross product is a single invocation. The vectors stay out of
+`catalog/all-cases` on purpose: the catalog's count is what the parity table is
+quoted as proving.
+
+**The first honest run failed eleven ways**, and every one was a Wasm emulation:
+
+- `i32.abs` — an instruction that does not exist (WebAssembly's integer
+  `min`/`max`/`abs`/`neg` were never in the MVP), so `(abs x)` on an int did not
+  compile at all. Integer `abs` had never been compiled for Wasm by anything.
+- `atan2(±0, ±0)` answered `±π/2` instead of `±0`/`±π`, and a NaN argument did not
+  propagate: the `x == 0` branch took a NaN through `copysign` as if it had a sign.
+- `pow` applied the odd-exponent sign without asking whether the base was negative
+  (`0.5^1` was `-0.5`), could not see a base of negative zero at all, and followed
+  C's `pow(1, y) = 1` where the oracle follows Java's `Math.pow` and says `NaN`.
+- `sin`/`cos`/`tan` of the largest finite value are NaN, which `D101` already
+  documented as deliberate (the reduction is bounded at `1.0e19`), and `log` of a
+  subnormal is off by 35 because the exponent split needs a *normal* number.
+
+The first three are fixed; the last two are limits, so the pools that feed the
+emulated operators are bounded to the domain the emulation is answerable in, with
+the substitutions named (and `tests/vectors.clj` asserts each name still holds what
+it says, and that every substituted value is inside `D101`'s bound).
+
+**The finding that matters most was not in a target.** The integer multiply case
+failed with a *sign of zero* difference — and the same case, run on the JVM,
+passed. Both suites were comparing a target against an interpreter, and the two
+interpreters disagreed: ClojureScript's `unchecked-add-int`/`unchecked-subtract-int`/
+`unchecked-multiply-int` are plain `+`/`-`/`*` with no wrapping, so the page's
+oracle answered `4.6e18` for `2147483647²` where the JVM's answered `1`, and `-0.0`
+for `-1 * 0` where the JVM's int is `0`. The oracle is the one thing both halves
+share and neither half could check. Fixed by wrapping explicitly in both worlds
+(`Math.imul` for the product), and the JS *target* had the same bug one layer down
+— `((a * b) | 0)` rounds the double product before taking its low bits — and now
+emits `Math.imul`. `D128` records it; the ClojureScript half is now a root trap.
+
+Two smaller things worth the ink: `largest-subnormal` was written as
+`min-normal * (1 - 2^-52)`, and at f64 that product rounds the fraction back to
+`1.0`, so the value was the smallest *normal* — a test that says the pool's range
+ends are what they claim (`Float/MIN_VALUE`, `Float/MIN_NORMAL`, `Float/MAX_VALUE`)
+caught it in one run. And an operator dropped from the table fails the completeness
+check by name — the R5 for the check that makes "all operators" a fact rather than
+a comment, where a `bit-not` removed from the table reported `(bit-not)` back.
+
+Also: a `:run-timeout` that fires reports the *timeout* rather than a hang, which
+is how a stale `testbed` endpoint (my change unloaded in the dev JVM, so the page's
+fetches were 500s) looked like a 121-second "operator vectors" run instead of a
+failure. Reload the JVM side before believing a browser number.
+
+---
+
+## 2026-12-28T23:45Z — the `log` subnormal fix, and what it cost until it didn't
+
+JVM **347 / 3,197 / 0 / 0**; browser **69 / 69 checks**; lint and format clean.
+
+The question was whether fixing `log`'s subnormal accuracy (`D129`'s third limit)
+would cost time. It would have, badly — and the reason is worth more than the
+answer.
+
+The fix is five instructions of work: a subnormal has no exponent field, so the
+bit split read `0 - 1023` for the whole subnormal range; scaling the value by `2^52`
+first (exact, and inert for a normal value through a `select`) makes the split read
+a real exponent, and `k` pays the 52 back. As emitted, that change took `f64-log`
+from **1,414 instructions to 3,036** and, measured in Chromium over one 128-frame
+f64 block, made a `log` kernel **3.18x slower** and a `pow` kernel **2.16x
+slower**. Nothing was wrong with the arithmetic: a WAT body is a tree, each use of
+a value is emitted as its own copy, and the series reads `t2` eleven times and `t`
+twenty-three — so the new subexpression, feeding 141 readers, arrived 141 times.
+`D130`.
+
+With the split bound to **locals** — the shape `f64-atan-body` already used for its
+running argument — the same fix lands in a body of **181 instructions**, and the
+measurement flips: `log` **2.39x faster** than before the change and `pow`
+**1.60x faster**, with bit-identical audio. The rig was `/tmp/wasmbench`'s: both
+arms assembled by the same WABT and run in the same page, a plain-vs-plain control
+run to show the harness's own bias (0.3%), five rounds and the minimum taken
+(`D119`). It is a real browser measurement, not a node one (`D116`); the first
+attempt at it reported `0.00000` for everything because `--virtual-time-budget`
+makes `performance.now()` virtual.
+
+So the answer is: **the fix, alone, costs 2-3x; the fix with the duplicated split
+hoisted is a net 1.6-2.4x *speedup*, and the hoist is the change worth having on its
+own**, because `log`/`pow` are per-sample on the Wasm hot path — the reference
+voice converts pitch to frequency in its frame loop. Both changes are in the tree
+(`D130`), the subnormals are back in the operator vectors' pool, and the sweep that
+found the bug is the sweep that now passes on it.
+
+`exp` (358 instructions) and the rest of the emulated set have the same shape and
+the same opportunity, and are left for a change of their own; `pow`'s remaining
+cost is mostly `exp`. `DSP-T3` records the trap and the one-line check that costs
+nothing to run before and after an edit to one of these bodies.
+
+---
+
+## 2026-12-29T00:05Z — the same treatment for the rest of the emulated set
+
+JVM **347 / 3,196 / 0 / 0**; browser **69 / 69 checks**; lint and format clean.
+
+`D130` ended by naming the emulated bodies that still had the tree's shape and
+saying the change was left for another day. This is that day.
+
+Every emulated body was measured first, because "which of these is fat" is a fact
+about the *emitted* text and not about the source: the `+.`/`sin`/`cos` reduction
+was **2,313 instructions for each of `sin` and `cos`** — over half of a
+78 KB module, and more than everything else together — with `exp` at 358, `log` at
+1,414 and `atan` at 163. Binding each body's repeatedly-read values to locals took
+the shared reduction to **186 each**, `exp` to **100**, `log` to **181** and
+`atan` to **114**; a module using every emulated operator went from 5,737
+instructions and 78 KB of WAT to **1,176 and 17.5 KB**.
+
+Measured in Chromium over one 128-frame f64 block, against a plain-vs-plain control
+run whose own bias was at most 1%: `sin` **5.4x faster** (0.01633 to 0.00305 ms),
+`exp` **2.2x** , `pow` **2.1x** (0.02479 to 0.01202 ms) — and since the previous
+slice had already taken `log`, `pow` is now twice what it was two slices ago.
+Audio is bit-identical in every arm and the operator vectors, which sweep all of
+these, pass on both halves.
+
+One structural change came with it: `sin` and `cos` share one body that answers
+with *both*, so an emulated body may now be `{:locals .. :statements ..
+:results {:sin .. :cos ..}}` and the emitter takes the key the operator asked for.
+`f32-table-lookup` (the f32 `:wasm-math :table` path, 84 instructions) was left
+alone: it is already the size it looks like.
+
+What is left of P16 is the negative half of its vectors — malformed source, missing
+dependencies, cycles, memory/export validation — then the three nREPL target
+suites, the EDN budgets and the CDP worklet-isolate check.
+
+---
+
+## 2026-12-29T00:35Z — the negative half: 20 refusals, 11 kinds, two worlds
+
+JVM **352 / 3,246 / 0 / 0**; browser **69 / 69 checks**; lint and format clean.
+
+The other half of the vectors is the inputs the language must *not* survive.
+`vectors/refusals` is that table, in the same module and the same shape: a
+`:stage` (how a runner reaches the refusal), an `:input` (data, so a page can be
+handed the same definitions), the `:dsp/error` it must arrive as, and the keys of
+the error data that must have exactly these values — because the kind says which
+stage refused and the context says what it knew when it did.
+
+**Twenty refusals, eleven kinds, and the kinds are exactly `error/kinds`.** That
+last part is the claim worth having: the taxonomy is closed, so a table that covers
+all of it says every kind a caller can see is reachable and pinned, and
+`tests/refusals.clj` fails *naming* the kind that is missing. It found three —
+`:invalid-synth`, `:invalid-event` and `:invalid-matrix` were raised and tested
+only by message, never by kind. R5 twice: removing the `:invalid-ir` entry makes
+the completeness check report `(:invalid-ir)` back, and flipping a kind makes the
+per-entry check say `expected :invalid-definition, got :unsupported-option`.
+
+The table is data both worlds can hold — no Var, no function — so the page runs
+the same entries through its own copy of the pipeline: SCI for a source, the
+bundled compiler and linker for definitions, `validate-runtime-policy!` for the IR,
+and the three domain entry points. Eighteen of the twenty are reachable there; the
+two that are not are excluded *by name* (`:worlds #{:jvm}`) and the check says so
+in its own sentence — "18 refusals refused as documented, over 7 stages; 2 are
+JVM-only (:backend, :memory)" — rather than passing quietly without them.
+
+The two JVM-only ones are the memory refusals, and they are why the table has an
+`:unclassified?` marker: the artifact's bounds check refuses with real context
+(`{:buffer-id :input :index -1 :length 3 :frame 0}`) and **no `:dsp/error` at
+all**, because the closed taxonomy has no member for "the caller asked for an
+access that does not exist". The layout invariants are worse: they throw a bare
+`ex-info`. Both are asserted as they are, so that classifying them later is a
+deliberate edit here instead of a silent improvement. Whether the taxonomy should
+grow a kind for a runtime memory refusal is a decision this table now makes
+visible and does not take.
+
+**The table paid for itself on its first page run.** `:refuse-link-duplicate-entry`
+compares a supplied definition against the entry of the same name; in the page it
+failed *earlier* and for a different reason — a type error with `:form 1` — because
+the duplicate's body was `[1.0]` and in ClojureScript `1.0` and `1` are the same
+number. That is `D78`'s rule in a place it had not been: not a *source* string
+(which `#dsp/float` was introduced for) and not a *value* in a plan (those travel
+from the JVM), but a definition written in a shared `.cljc` table and compiled by
+both worlds. The table's definitions carry the tag now, `vectors.cljc` requires
+`omkamra.dsp.readers` for it, and `DSP-T4` records it.
+
+The page check also replaces the narrower "source error classification" one it grew
+out of — those two cases are the table's first two entries — so the browser suite
+still reports 69 checks while covering much more. What is left of P16: the three
+nREPL target suites over the testbed build, the EDN budgets, the worklet-isolate
+CDP check, and the document reconciliation.
+
+---
+
 ## HANDOFF
 
-**Done:** H1's **5c** (`D125`: a planar split with one preallocated scratch plane
-per channel, and the lane rule a split needs -- the runtime owns every curve a
-page publishes, shifts a working copy per fragment, and restores a consumed curve
-for the next block; verified against an interpreter replay that consumes *and*
-against one that restarts, which must differ) and **5b** (`D124`: the pool runs inside an AudioWorklet as a Shadow
-`:esm` module, with the interpreter, JavaScript, and Wasm kernels all
-bit-identical to the JVM-side interpreter replay) and **5b** (`D124`: the pool's
-own API over the node's port, AudioWorklet parameters through a per-artifact
-shim, diagnostics, and sample-accurate *mono* event dispatch — verified at 32,
-64, and 128 frames against the interpreter's own split replay, with the runtime's
-segmentation logged and read back; plus four fixes it turned up: descriptor
-defaults, a render loop that must always advance, a port-message race, and an
-unbounded run). Earlier: Section 1, Section 2,
-all of P14, bug 19, bug 14, Section 3 up to and
-including the portable `instrument/program`, **all of P15** — the optimizer and
-both zero-allocation host paths: the modulation step (`D117`) and the sequencer's
-render loop, with the event queue's overflow path (`D118`/`D119`) — the whole
-`ir.cljc` decomposition — `ir.cljc` is a 45-line facade over `ir.lowering`,
-`ir.inline`, `ir.canonical`, `ir.policy`, and `ir.optimize`, behind the shared
-`re-export/defalias` and its facade-re-export mechanism (`D120`/`D121`) — and
-Section 3's leftovers (`D122`: the library enumerated once; the unused `channels`
-parameter out; the rest of that audit list verified stale or deliberate)
-(`comb/guard` for process-shaped `:void` voices; `:strict-safety?` + the derived
-`:realtime` flags; the `omkamra.dsp.debug` dump API with `compiler/stages`; the
-unified `:dsp/error` envelope and boundary; diagnostics over function entries and
-retained callees plus the host-adapter guarantees; and **all** of conservative
-`:optimize true` — folding (including `abs`/`floor`/`ceil`/`trunc`), branch,
-dead-local and constant-false-loop elimination, local copy propagation,
-size-limited inlining, stateless CSE, and identical-declaration dedup — with its
-bitwise differential on JVM/interpreter/JS/Wasm, its structural tests on
-hand-built IR, and a catalog benchmark that measures size *and* time per host,
-which is how `D114` was found). The JVM suite is **330 / 2,955 / 0 / 0** and the
-browser suite **67/67 checks**; lint/format clean. The gate for
-both at once is `omkamra.dsp.tests.suite/run-everything`, which is green.
+**Done:** every workstream of `PLAN.md` sections 1–6.
 
+- **Section 1 — bugs.** Every defect in `CURRENT_STATUS.md` §3, with the
+  regression tests named in `PHASES.md` C1. Two are fixed in the code but have no
+  browser check asserting the behaviour yet: bug 2 (the Wasm bus kernel's initial
+  `reset`) and bug 3 (the per-voice adapter's `status` and its latched event set).
+- **Section 2 — `:float->int`** (`D97`): `:saturating` by default, `:native`
+  opt-in.
+- **Section 3 — cleanup, domain separation, and dedup**, closed by `D122`: one
+  authoritative target list (`capabilities`), the async browser host, the shared
+  pool description (`kernels/pool_support.cljc`), and the `ir.cljc` decomposition
+  — a 45-line facade over `ir.lowering`, `ir.inline`, `ir.canonical`, `ir.policy`,
+  and `ir.optimize`, re-exported as identical Vars (`D120`/`D121`).
+- **P14** (`D102`, `D103`): artifact-driven worklet installation, canonical Wasm
+  metadata, symmetric JS/Wasm adapters, and a zero-allocation audio callback.
+- **P15**: `comb/guard` for process-shaped `:void` voices (`D106`); the
+  `:strict-safety?` and `:realtime` split (`D107`); the debug-dump API (`D108`);
+  the unified `:dsp/error` envelope (`D109`); diagnostics over entries and
+  retained callees (`D110`); conservative `:optimize true`, bit-exact on all four
+  targets (`D111`/`D112`); and the two zero-allocation host paths — the modulation
+  step (`D117`) and the sequencer's render loop with the event queue's overflow
+  path (`D118`/`D119`).
+- **H1**: **5a** (`D123`) the pool itself runs inside an AudioWorklet as a Shadow
+  `:esm` module, with the interpreter, JavaScript, and Wasm kernels bit-identical
+  to the JVM-side interpreter replay; **5b** (`D124`) the pool's own API over the
+  node's port, AudioWorklet parameters through a per-artifact shim, diagnostics,
+  and sample-accurate mono dispatch; **5c** (`D125`) the planar split, one
+  preallocated scratch plane per channel, and the lane rule a split needs.
+
+The JVM suite is **330 / 2,955 / 0 / 0** and the browser suite **67/67 checks**;
+`parity` is **217 cases, 0 gaps**; lint and format are clean. The gate for both
+suites at once is `omkamra.dsp.tests.suite/run-everything`, which is green.
 **Next (larger pieces, in order):**
 
-1. **H1's remaining acceptance items (C4).** Steps 5a-5c are done (`D123`,
+1. **H1's remaining acceptance items (C6).** Steps 5a-5c are done (`D123`,
    `D124`, `D125`). What the plan's acceptance list still has *unchecked* --
    implemented over the port, never compared against the pool in a browser -- is
    channel lanes, shared controls, `:activity`-driven tail-aware freeing, per-slot
@@ -1078,14 +1367,30 @@ both at once is `omkamra.dsp.tests.suite/run-everything`, which is green.
    render, so a page cannot ask for anything afterwards --
    `OfflineAudioContext.suspend(frame)` is what makes sending a message at an exact
    frame deterministic, and a check built on it can cover the rest of the API.
-2. **P16** — three-target nREPL suites, EDN budgets (allocation as the acceptance
-   gate, since allocation survives every tier), and the CDP worklet-isolate
-   zero-alloc check. That last one now has a home: the pool worklet's audio path
-   is where the allocation question lives, and the scope's own clock is too coarse
-   to answer it (`T19`), so it has to come from CDP on the worklet isolate.
-Section 3 is otherwise closed: its leftovers were worked item by item, one
-removed and one deduped, four verified stale or deliberate. There is nothing else
-outstanding except H1 and P16.
+2. **P16**, started (`D126`). Done: `omkamra.dsp.harness.compare` (one comparator,
+   structured mismatch reports) and `omkamra.dsp.harness.vectors` (one swept case
+   per operator, run by `omkamra.dsp.tests.vectors` and by the "operator vectors"
+   browser check — `D127`–`D129`). Remaining, in the order the plan lists them: the
+   *negative* vectors (malformed source, missing dependencies, cycles,
+   memory/export validation — the half of `PLAN.md` §7's `vectors.cljc` bullet that
+   is still prose), the three nREPL target suites over the existing testbed build
+   with `tests.suite` kept as wrappers, the EDN budgets (`budgets.edn` +
+   `bench/check-budgets!`, allocation as the acceptance gate since allocation
+   survives every tier), and the CDP worklet-isolate zero-alloc check — which now
+   has a home: the pool worklet's audio path is where the allocation question lives,
+   and the scope's own clock is too coarse to answer it (`T19`), so it has to come
+   from CDP on the worklet isolate.
+3. **The two decisions the plan still owes (see `PHASES.md` C5).** Completion
+   criterion 8 demands "0 bytes/step" and "0 bytes/block" where the measured
+   floors are 48 bytes per host step and 325 per eventless render block (341 per
+   segment), and `D117`–`D119` argue the residual is not the audio path; and
+   criterion 10's document reconciliation, which is what `CURRENT_STATUS.md`,
+   `CURRENT_ARCHITECTURE.md`, and the MVP-era `TESTING.md` are waiting on. Both
+   are `PLAN.md` edits, and both are recorded where they apply.
+
+Section 3 is otherwise closed: its leftovers were worked item by item, one removed
+and one deduped, four verified stale or deliberate. There is nothing else
+outstanding.
 
 **Where the P15 budgets stand:** `apply-modulation!` is 48 bytes/step, of which
 the step's own share is 0 (an empty matrix costs the same as the reference one;

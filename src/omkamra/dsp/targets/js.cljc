@@ -271,6 +271,7 @@
 
 (def ^:private fround-helper '__dsp_fround)
 (def ^:private i32-helper '__dsp_i32)
+(def ^:private imul-helper '__dsp_imul)
 (def ^:private sat-helper '__dsp_sat_int)
 
 (defn- number-form
@@ -466,10 +467,18 @@
     :buffer-load (coerce-form :float
                               (list 'aget (buffer-form expression)
                                     (expression-form (:index expression))))
-    :binary (coerce-form (:type expression)
-                         (js-binary binary-tokens (:operator expression)
-                                    (expression-form (:left expression))
-                                    (expression-form (:right expression))))
+    :binary (let [left (expression-form (:left expression))
+                  right (expression-form (:right expression))
+                  operator (:operator expression)]
+              (coerce-form
+               (:type expression)
+               (if (and (= :int (:type expression)) (= :* operator))
+                 ;; `((a * b) | 0)` is not the int32 product: a product past
+                 ;; 2^53 is rounded to a double first, so `| 0` keeps the low bits
+                 ;; of the *rounding*. `Math.imul` is the operation the language
+                 ;; means, and the operands are already int32 (P16).
+                 (list imul-helper left right)
+                 (js-binary binary-tokens operator left right))))
     :compare (let [left (expression-form (:left expression))
                    right (expression-form (:right expression))
                    operator (:operator expression)]
@@ -775,9 +784,14 @@
   [name template]
   (list 'defn- name (vector 'x) (list 'js* template 'x)))
 
+(defn- binary-helper-definition
+  [name template]
+  (list 'defn- name (vector 'x 'y) (list 'js* template 'x 'y)))
+
 (def ^:private helper-definitions
   [[fround-helper (helper-definition fround-helper "Math.fround(~{})")]
    [i32-helper (helper-definition i32-helper "(~{} | 0)")]
+   [imul-helper (binary-helper-definition imul-helper "Math.imul(~{}, ~{})")]
    [sat-helper (helper-definition
                 sat-helper
                 (str "((v) => v !== v ? 0"

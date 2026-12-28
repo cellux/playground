@@ -10,6 +10,7 @@
             [omkamra.dsp.harness.conformance :as conformance]
             [omkamra.dsp.tests.automation]
             [omkamra.dsp.tests.combinators]
+            [omkamra.dsp.tests.compare]
             [omkamra.dsp.tests.composition]
             [omkamra.dsp.tests.conformance]
             [omkamra.dsp.tests.debug]
@@ -30,9 +31,11 @@
             [omkamra.dsp.tests.optimize]
             [omkamra.dsp.tests.process]
             [omkamra.dsp.tests.reference]
+            [omkamra.dsp.tests.refusals]
             [omkamra.dsp.tests.sequencer]
             [omkamra.dsp.tests.source-reader]
             [omkamra.dsp.tests.synth]
+            [omkamra.dsp.tests.vectors]
             [omkamra.dsp.tests.wasm]))
 
 (def test-namespaces
@@ -56,12 +59,15 @@
     omkamra.dsp.tests.numbers
     omkamra.dsp.tests.optimize
     omkamra.dsp.tests.conformance
+    omkamra.dsp.tests.compare
     omkamra.dsp.tests.automation
     omkamra.dsp.tests.modulation
     omkamra.dsp.tests.synth
     omkamra.dsp.tests.reference
+    omkamra.dsp.tests.refusals
     omkamra.dsp.tests.sequencer
     omkamra.dsp.tests.source-reader
+    omkamra.dsp.tests.vectors
     omkamra.dsp.tests.harness])
 
 (defn run-jvm

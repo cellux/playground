@@ -35,7 +35,13 @@
 (def block-lengths [0 1 127 128 256])
 (def sample-rate 44100.0)
 
-(defn- real
+(defn real
+  "One literal at the precision a case is being run at.
+
+  Public because a vector's operand pool is rounded the way a case's inputs are:
+  a pool member that is an f32 subnormal is only one after it has been through
+  here, and a vector that skipped this would be handing f64 values to an f32
+  target."
   [precision value]
   ;; `unchecked-float` avoids Clojure's range check, which rejects infinities.
   #?(:clj (if (= :f64 precision) (double value) (unchecked-float value))

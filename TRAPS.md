@@ -336,3 +336,43 @@ than reused so the citations already written stay resolvable.
 **Relocated:** this is behavior of *the dsp project's* browser testbed and its
 replay convention, so its canonical entry is
 [`DSP-T2`](src/omkamra/dsp/TRAPS.md), for the same reason as `T21`.
+
+## T23 — ClojureScript's `unchecked-*-int` do not wrap
+
+**Symptom:** the same `.cljc` reference code answers differently in the two
+worlds it is compiled into: an integer product of two large-but-legal int32 values
+comes back as `4.6e18` in the browser and as `1` on the JVM, or an integer `-1 * 0`
+comes back as `-0.0` in the browser and as `0` on the JVM. A case that passes on
+one side fails on the other, in a way that looks like a target bug and is not.
+
+**Cause:** on the JVM `unchecked-add-int`, `unchecked-subtract-int` and
+`unchecked-multiply-int` are 32-bit wrapping operations. In ClojureScript they are
+`(+ x y)` and `(* x y)` with no wrapping at all, so a result keeps whatever width
+the JavaScript number has, and JavaScript's `-1 * 0` is a negative zero. Any
+`.cljc` arithmetic that relies on the JVM names for its *width* is therefore not
+shared behavior, whatever the source looks like.
+
+**Remedy:** wrap explicitly on the ClojureScript side (`(bit-or (+ a b) 0)` for a
+sum, `js/Math.imul` for a product — `| 0` on a double product rounds before it
+takes the low bits, which is not the wrap). Where the code is an *oracle* both
+worlds consult, treat the two worlds as two programs and check them against each
+other with an input both see.
+
+## T24 — WebAssembly has no integer `abs`, `neg`, `min` or `max`
+
+**Symptom:** a module fails to assemble with a message that names the instruction
+as a token: `parseWat failed: kernel.wat:1:453: error: unexpected token "i32.abs",
+expected an expr.` No value error, no trap — the module never exists.
+
+**Cause:** the WebAssembly MVP's integer instruction set has no sign or
+order operations: `i32.abs` and `i32.neg` do not exist, and neither do `i32.min`
+and `i32.max`. (The float set does have `.abs`/`.neg`/`.min`/`.max`.) A target
+that emits one of them emits text no engine accepts, and because the failure is at
+assembly time, a code path that no test *compiles* keeps it invisible
+indefinitely.
+
+**Remedy:** expand each to `select` between the value and a comparison's other
+arm — `abs` as `select (0 - x) x (x < 0)`, which is also the only expansion that
+is right at `INT_MIN` — and evaluate the operand once into a scratch local, since
+`select` reads it twice. Keep a code path that emits one of these covered by
+something that actually assembles it.

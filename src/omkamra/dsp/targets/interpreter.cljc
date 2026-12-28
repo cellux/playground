@@ -526,9 +526,20 @@
        :/ (/ (double left) (double right))))
     :int
     (case operator
-      :+ (unchecked-add-int left right)
-      :- (unchecked-subtract-int left right)
-      :* (unchecked-multiply-int left right)
+      ;; 32-bit wrapping on *both* sides of the `.cljc`, which is not what the
+      ;; host's `unchecked-*-int` give in ClojureScript: there they are `(+ x y)`
+      ;; and `(* x y)` with no wrapping at all, so the page's oracle answered with
+      ;; a product past 2^53, and with `-0` for a negative operand times zero,
+      ;; where the JVM's (and every target's) is an int32. The operator vectors
+      ;; found it (P16): the same IR, the same case, two different oracle answers.
+      :+ #?(:clj (unchecked-add-int left right)
+            :cljs (bit-or (+ left right) 0))
+      :- #?(:clj (unchecked-subtract-int left right)
+            :cljs (bit-or (- left right) 0))
+      ;; `Math.imul` is the int32 product, exactly: a double product is rounded
+      ;; before its low bits are taken, so `| 0` on it is not the wrap.
+      :* #?(:clj (unchecked-multiply-int left right)
+            :cljs (js/Math.imul left right))
       ;; Total and wrapping (D12): division by zero yields zero, and
       ;; INT_MIN / -1 wraps to INT_MIN rather than overflowing.
       :/ (if (zero? right)

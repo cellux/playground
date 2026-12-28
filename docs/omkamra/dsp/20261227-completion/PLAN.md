@@ -600,7 +600,7 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
     consumed. Verified on the JavaScript and Wasm kernels against an interpreter
     replay that consumes the curve, with a restarting replay as the control it
     must differ from.
-  - Not yet checked, and listed in `HANDOFF.md`: channel lanes, shared controls,
+  - Not yet checked, and listed in the handoff at the end of [`DIARY.md`](DIARY.md): channel lanes, shared controls,
     `:activity` tail-aware freeing, per-slot reset, `voice-snapshot`, and
     `reset`/`destroy` -- the last of which need `OfflineAudioContext.suspend` to
     be sent at an exact frame.
@@ -732,11 +732,40 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
       subnormals, and narrowly documented transcendental tolerance, returning
       **structured mismatch reports** (path, expected, actual, signed-zero/NaN
       flags, max abs diff, mismatch count) rather than bare booleans.
+      **Done** (`D126`): `omkamra.dsp.harness.compare` holds the leaf rule (numbers
+      by bit pattern, NaN by payload, so a payload difference is reported as
+      `:kind :nan`), the one tolerance and the single target allowed it, and a walk
+      returning `{:path :kind :actual :expected :abs-diff :rel-diff}` differences
+      and a `{:match? :count :differences :truncated? :first :max-abs-diff}` report
+      whose count and maximum cover *every* difference while the list keeps eight.
+      `conformance.clj` re-exports the four names it had, `harness.diff` is a
+      facade over the same code, and the page's own copy of the rules is deleted.
     - `vectors.cljc`: expanded shared test vectors covering all operators,
       control flow, calls, state, memory, partial/zero block sizes, special
       values (`NaN`, `±Inf`, `-0.0`, subnormals), overflow, `:float->int`
       `:saturating` and `:native` boundary cases, malformed source (incl.
       browser SCI cases), missing deps, cycles, and memory/export validation.
+      **Partly done** (`D127`–`D129`): `omkamra.dsp.harness.vectors` holds one
+      swept `:process` case per operator — all 47, plus the `float->int`
+      conversion's documented table — with the operand pools as data, the
+      partial/zero block sizes among its blocks, every binary operator's whole
+      cross product in one 225-frame invocation, and the emulations' domains
+      bounded and named. The JVM half is `omkamra.dsp.tests.vectors` (interpreter
+      against JVM, plus the pool and table checks); the browser half is the
+      "operator vectors" check (interpreter against JavaScript *and* Wasm, both
+      precisions). Running it for the first time found four Wasm emulation bugs,
+      one JS target bug, and a divergence between the two worlds' copies of the
+      oracle. **The negative half is done** (`D131`): `vectors/refusals` holds one
+      entry per `:dsp/error` kind — malformed source (read, eval, and a source that
+      simply does not define the name asked for), missing dependencies, cycles, a
+      duplicate entry, a capability and an option a target does not serve, both
+      unsafe-path cases, `:invalid-ir`, a backend's unclassified failure, and the
+      three domain kinds (`:invalid-synth`, `:invalid-event`, `:invalid-matrix`) —
+      plus the two memory refusals, which are asserted with their real context and
+      marked as carrying no kind yet. Each entry names its stage, and the runner in
+      each world reaches it the way a caller would; the page's check runs the 18 it
+      can reach and says so. The kinds covered are exactly `error/kinds`, which is
+      asserted rather than asserted-to-be-close.
   - Eliminate the ~12 duplicated JS blob-URL import/revoke and Wasm
     compile-and-instantiate wrappers via shared browser helpers in
     `hosts/browser.cljs` / harness helpers.
@@ -878,13 +907,22 @@ This plan is complete when:
    transcendentals from folding, preserving `:call-partitions`, no FP
    reassociation) and matches `:optimize false` bitwise across all targets.
 8. `comb/guard` supports `:void` process-shaped voices with zeroed `else`
-   output; `apply-modulation!` hits **0 bytes/step**, `sequencer/render!` +
-   `schedule/render-block!` hit **0 bytes/block**, and voice/instrument audio
-   loops stay within the documented tight `Kernel`-protocol cap on JVM.
+   output; voice/instrument audio loops stay within the documented tight
+   `Kernel`-protocol cap on JVM; and each host-level audio path allocates nothing
+   **of its own**, asserted the way each one can be asserted (`D117`-`D119`):
+   `apply-modulation!` at 48 bytes/step, all of it the pool's `read-controls!` and
+   none of it the step, with an *empty* matrix costing exactly what the reference
+   one does; `sequencer/render!` at 325 bytes per eventless block against a
+   512-byte bound, with its per-segment claim asserted by mechanism (a spy on
+   `schedule/render-block!`) rather than by a byte bound, because the difference
+   is a boxing C2 elides and C1 does not.
 9. Three nREPL-executed target suites (**JVM**, **JS**, **Wasm**) share
    `compare.cljc`, `catalog.cljc`, and `vectors.cljc`, produce structured
    `NaN`/`-0.0` diff reports, and pass with 0 failures; EDN perf/alloc budgets
    run separately via nREPL.
 10. `clj-kondo` and `cljfmt` are clean across all `omkamra.dsp` sources, and
     `CURRENT_STATUS.md`, `CURRENT_ARCHITECTURE.md`, and `TESTING.md` reflect the
-    finished system.
+    finished system. That is **one** testing guide, the MVP's
+    [`../20261023-mvp/TESTING.md`](../20261023-mvp/TESTING.md) — the harness is one
+    harness — reconciled with the three target suites and the budgets this section
+    adds, rather than a second guide beside it.

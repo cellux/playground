@@ -622,7 +622,24 @@
             (emit-expression (second (:args expression)))))
 
 (defmethod emit-builtin [:abs :float] [e] (wat-unary (str (float-type) ".abs") e))
-(defmethod emit-builtin [:abs :int] [e] (wat-unary "i32.abs" e))
+
+;; WebAssembly has no integer `abs` either — the same gap as min/max below, and
+;; the same shape of answer: `select` between the wrapped negation and the value
+;; itself. Wrapping is not a compromise here, it is the meaning: `abs(INT_MIN)`
+;; is `INT_MIN` on every target, which two's-complement negation already gives.
+;; A bare `(i32.abs x)` was emitted before, which no engine accepts.
+(defmethod emit-builtin [:abs :int]
+  [expression]
+  (let [operand (next-temp-local "i32")]
+    (wat-form "select"
+              (wat-form "i32.sub"
+                        (wat-form "i32.const" 0)
+                        (wat-form "local.tee" operand
+                                  (emit-expression (first (:args expression)))))
+              (wat-form "local.get" operand)
+              (wat-form "i32.lt_s"
+                        (wat-form "local.get" operand)
+                        (wat-form "i32.const" 0)))))
 (defmethod emit-builtin [:min :float] [e] (wat-binary (str (float-type) ".min") e))
 (defmethod emit-builtin [:max :float] [e] (wat-binary (str (float-type) ".max") e))
 
@@ -714,39 +731,60 @@
 
   The `:wasm-math` strategy selects this or the polynomial emulation; the f32
   sine table is implemented, f64 stays polynomial. See the lookup-table
-  follow-ups in `DIARY.md`. Keep any
-  emulation fixed-size: nesting a self-referential term duplicates the tree.
+  follow-ups in `DIARY.md`. Keep any emulation fixed-size: nesting a
+  self-referential term duplicates the tree.
 
   `x = k*ln2 + r` with `k = nearest(x*log2e)` and `|r| <= ln2/2`; `exp(r)` is a
   fixed-degree Taylor polynomial and `2^k` is built from the f64 exponent
-  field, so the expression tree stays linear in size. `\u00b1inf` and NaN cannot
-  reach the i64 conversion, so they are clamped and then restored with
-  `select`.
+  field. `+/-inf` and NaN cannot reach the i64 conversion, so they are clamped
+  and then restored with `select`.
+
+  Every value the polynomial or the scale reads is bound to a local, because a
+  WAT body is a tree and each term of the series reads `r`, `k` and `safe` again
+  (`D130`): the expression form was 358 instructions for about forty.
 
   This is the `:wasm` emulation (D14); the JVM and JavaScript use `Math`."
   [x]
-  (let [nan? (wat-form "f64.ne" x x)
+  (let [nan-local (wat-symbol "$nan")
+        safe-local (wat-symbol "$safe")
+        k-local (wat-symbol "$k")
+        r-local (wat-symbol "$r")
+        general-local (wat-symbol "$general")
+        read (fn [value] (wat-form "local.get" value))
+        nan? (wat-form "f64.ne" x x)
         clamped (wat-form "f64.min"
                           (wat-form "f64.max" x (f64-const -708.0))
                           (f64-const 710.0))
         ;; Keep the integer conversion finite when `x` is NaN.
-        safe (wat-form "select" (f64-const 0.0) clamped nan?)
-        k (wat-form "f64.nearest" (f64-mul safe (f64-const log2e)))
-        r (wat-form "f64.sub" safe (f64-mul k (f64-const ln2)))
-        poly (f64-horner r (taylor-coefficients 11))
+        safe (wat-form "select" (f64-const 0.0) clamped (read nan-local))
+        k (wat-form "f64.nearest" (f64-mul (read safe-local) (f64-const log2e)))
+        r (wat-form "f64.sub" (read safe-local)
+                    (f64-mul (read k-local) (f64-const ln2)))
+        poly (f64-horner (read r-local) (taylor-coefficients 11))
         bits (wat-form "i64.shl"
-                       (wat-form "i64.add" (wat-form "i64.trunc_f64_s" k)
+                       (wat-form "i64.add"
+                                 (wat-form "i64.trunc_f64_s" (read k-local))
                                  (i64-const 1023))
                        (i64-const 52))
         scale (wat-form "f64.reinterpret_i64" bits)
         general (f64-mul poly scale)
         positive-infinity (wat-form "select" (f64-const numbers/positive-infinity)
-                                    general
-                                    (wat-form "f64.eq" x (f64-const numbers/positive-infinity)))
+                                    (read general-local)
+                                    (wat-form "f64.eq" x
+                                              (f64-const numbers/positive-infinity)))
         negative-infinity (wat-form "select" (f64-const 0.0)
                                     positive-infinity
-                                    (wat-form "f64.eq" x (f64-const numbers/negative-infinity)))]
-    (wat-form "select" (f64-const numbers/not-a-number) negative-infinity nan?)))
+                                    (wat-form "f64.eq" x
+                                              (f64-const numbers/negative-infinity)))]
+    {:locals [["nan" "i32"] ["safe" "f64"] ["k" "f64"] ["r" "f64"]
+              ["general" "f64"]]
+     :statements [(wat-form "local.set" nan-local nan?)
+                  (wat-form "local.set" safe-local safe)
+                  (wat-form "local.set" k-local k)
+                  (wat-form "local.set" r-local r)
+                  (wat-form "local.set" general-local general)]
+     :result (wat-form "select" (f64-const numbers/not-a-number)
+                       negative-infinity (read nan-local))}))
 
 (defn- alternating-sign
   "Apply `(-1)^k`: `k = (n-1)/2` for an odd sine term, `k = n/2` for an even
@@ -782,43 +820,80 @@
   polynomial gives `sin(r)`/`cos(r)`, and the quadrant `n mod 4` selects among
   them and their negations. Non-finite inputs are replaced before the i64
   conversion and their results forced to NaN, which is what `Math.sin`/`cos`
-  return for `\u00b1inf` and NaN. Fixed-size; the emulation is `:wasm` only (D14)."
+  return for `+/-inf` and NaN. Fixed-size; the emulation is `:wasm` only (D14).
+
+  **Every value here is read more than once, so every one of them is a local.**
+  A WAT body is a tree: the quadrant selects read `sin(r)`, `cos(r)` and their
+  negations two at a time, and each polynomial term reads `r`, which reads `n`,
+  which reads the guarded input. Emitted as an expression this body was **2,313
+  instructions for each of `sin` and `cos`**; with the locals it is about a
+  hundred, and the kernels got 5-8x faster (`D130`)."
   [x]
-  (let [abs-x (wat-form "f64.abs" x)
+  (let [abs-x-local (wat-symbol "$abs-x")
+        nonfinite-local (wat-symbol "$nonfinite")
+        safe-local (wat-symbol "$safe")
+        n-local (wat-symbol "$n")
+        r-local (wat-symbol "$r")
+        sin-local (wat-symbol "$sin-r")
+        cos-local (wat-symbol "$cos-r")
+        neg-sin-local (wat-symbol "$neg-sin")
+        neg-cos-local (wat-symbol "$neg-cos")
+        quadrant-local (wat-symbol "$quadrant")
+        read (fn [value] (wat-form "local.get" value))
+        abs-x (wat-form "f64.abs" x)
         ;; A finite argument this large would overflow the i64 conversion below
         ;; and trap, so it is treated like a non-finite one and its result is
         ;; forced to NaN. The argument reduction is only valid up to this bound
         ;; anyway (CURRENT_STATUS bug 11).
         nonfinite (wat-form "i32.or"
                             (wat-form "i32.or"
-                                      (wat-form "f64.eq" abs-x
+                                      (wat-form "f64.eq" (read abs-x-local)
                                                 (f64-const numbers/positive-infinity))
                                       (wat-form "f64.ne" x x))
-                            (wat-form "f64.ge" abs-x
+                            (wat-form "f64.ge" (read abs-x-local)
                                       (f64-const sin-cos-max-argument)))
-        safe (wat-form "select" (f64-const 0.0) x nonfinite)
-        n (wat-form "f64.nearest" (f64-mul safe (f64-const two-over-pi)))
-        r (f64-sub safe (f64-mul n (f64-const half-pi)))
-        sin-r (f64-horner r (sin-coefficients 13))
-        cos-r (f64-horner r (cos-coefficients 14))
-        neg-sin (wat-form "f64.neg" sin-r)
-        neg-cos (wat-form "f64.neg" cos-r)
-        quadrant (wat-form "i64.and" (wat-form "i64.trunc_f64_s" n) (i64-const 3))
-        zero? (wat-form "i64.eq" quadrant (i64-const 0))
-        one? (wat-form "i64.eq" quadrant (i64-const 1))
-        two? (wat-form "i64.eq" quadrant (i64-const 2))
-        sin-general (wat-form "select" sin-r
-                              (wat-form "select" cos-r
-                                        (wat-form "select" neg-sin neg-cos two?)
+        safe (wat-form "select" (f64-const 0.0) x (read nonfinite-local))
+        n (wat-form "f64.nearest" (f64-mul (read safe-local) (f64-const two-over-pi)))
+        r (f64-sub (read safe-local) (f64-mul (read n-local) (f64-const half-pi)))
+        sin-r (f64-horner (read r-local) (sin-coefficients 13))
+        cos-r (f64-horner (read r-local) (cos-coefficients 14))
+        neg-sin (wat-form "f64.neg" (read sin-local))
+        neg-cos (wat-form "f64.neg" (read cos-local))
+        quadrant (wat-form "i64.and"
+                           (wat-form "i64.trunc_f64_s" (read n-local))
+                           (i64-const 3))
+        zero? (wat-form "i64.eq" (read quadrant-local) (i64-const 0))
+        one? (wat-form "i64.eq" (read quadrant-local) (i64-const 1))
+        two? (wat-form "i64.eq" (read quadrant-local) (i64-const 2))
+        sin-general (wat-form "select" (read sin-local)
+                              (wat-form "select" (read cos-local)
+                                        (wat-form "select" (read neg-sin-local)
+                                                  (read neg-cos-local) two?)
                                         one?)
                               zero?)
-        cos-general (wat-form "select" cos-r
-                              (wat-form "select" neg-sin
-                                        (wat-form "select" neg-cos sin-r two?)
+        cos-general (wat-form "select" (read cos-local)
+                              (wat-form "select" (read neg-sin-local)
+                                        (wat-form "select" (read neg-cos-local)
+                                                  (read sin-local) two?)
                                         one?)
                               zero?)]
-    {:sin (wat-form "select" (f64-const numbers/not-a-number) sin-general nonfinite)
-     :cos (wat-form "select" (f64-const numbers/not-a-number) cos-general nonfinite)}))
+    {:locals [["abs-x" "f64"] ["nonfinite" "i32"] ["safe" "f64"] ["n" "f64"]
+              ["r" "f64"] ["sin-r" "f64"] ["cos-r" "f64"] ["neg-sin" "f64"]
+              ["neg-cos" "f64"] ["quadrant" "i64"]]
+     :statements [(wat-form "local.set" abs-x-local abs-x)
+                  (wat-form "local.set" nonfinite-local nonfinite)
+                  (wat-form "local.set" safe-local safe)
+                  (wat-form "local.set" n-local n)
+                  (wat-form "local.set" r-local r)
+                  (wat-form "local.set" sin-local sin-r)
+                  (wat-form "local.set" cos-local cos-r)
+                  (wat-form "local.set" neg-sin-local neg-sin)
+                  (wat-form "local.set" neg-cos-local neg-cos)
+                  (wat-form "local.set" quadrant-local quadrant)]
+     :results {:sin (wat-form "select" (f64-const numbers/not-a-number)
+                              sin-general (read nonfinite-local))
+               :cos (wat-form "select" (f64-const numbers/not-a-number)
+                              cos-general (read nonfinite-local))}}))
 
 (defn- i32-const [value] (wat-form "i32.const" (wat-symbol (numbers/integer-text value))))
 
@@ -944,72 +1019,137 @@
 (defn- f64-lt [a b] (wat-form "f64.lt" a b))
 (defn- f64-eq [a b] (wat-form "f64.eq" a b))
 (defn- i32-and [a b] (wat-form "i32.and" a b))
+(defn- i32-or [a b] (wat-form "i32.or" a b))
+(defn- i64-eqz [a] (wat-form "i64.eqz" a))
 (defn- i32-eqz [a] (wat-form "i32.eqz" a))
+(defn- f64-nan? [a] (i32-eqz (f64-eq a a)))
 
 (defn- f64-log
   "Portable f64 natural log: split x = m*2^k with m in [1/sqrt2, sqrt2), then
-  `log(m) = 2*atanh((m-1)/(m+1))` as a series. The general path is total (it
-  only reinterprets bits), so NaN/zero/negative/infinity are corrected by
-  `select` rather than by branching."
+  `log(m) = 2*atanh((m-1)/(m+1))` as a series. The general path is total (it only
+  reinterprets bits), so NaN/zero/negative/infinity are corrected by `select`
+  rather than by branching.
+
+  **The split is bound to locals, and that is not a style choice.** A WAT
+  expression is a tree, so a value read twice is *emitted* twice; this series
+  reads `t2` eleven times and `t` twenty-three, and the body came to **1,414
+  instructions for about a hundred and fifty instructions of work** (`D130`).
+  Anything added to a value with many readers was multiplied by the number of
+  readers it had: a five-instruction correction for the subnormal case became a
+  doubling of the whole function (measured at 3.2x on a `log` kernel and 2.2x on
+  a `pow` one, in Chromium). With the split in locals, the body is what it says
+  it is, and a correction costs what it looks like it costs."
   [x]
-  (let [bits (wat-form "i64.reinterpret_f64" x)
+  (let [bits-local (wat-symbol "$bits")
+        subnormal-local (wat-symbol "$subnormal")
+        exponent-local (wat-symbol "$exponent")
+        m-local (wat-symbol "$m")
+        t-local (wat-symbol "$t")
+        t2-local (wat-symbol "$t2")
+        k-local (wat-symbol "$k")
+        read (fn [value] (wat-form "local.get" value))
+        raw (wat-form "i64.reinterpret_f64" x)
+        raw-exponent (wat-form "i64.and"
+                               (wat-form "i64.shr_u" raw (i64-const 52))
+                               (i64-const 2047))
+        ;; A subnormal has no exponent field to read: its value's exponent is
+        ;; implied, so the split read `0 - 1023` for the *whole* subnormal range
+        ;; and answered every value in it with one number. Scaling by 2^52 makes
+        ;; the value normal and is exact; the split then reads an exponent 52 too
+        ;; large, which `k` pays back. A `select`, so the path stays branch-free.
+        subnormal? (i64-eqz raw-exponent)
+        bits (wat-form "i64.reinterpret_f64"
+                       (wat-form "select"
+                                 (f64-mul x (f64-const 4503599627370496.0))
+                                 x (read subnormal-local)))
         exponent (wat-form "i64.and"
-                           (wat-form "i64.shr_u" bits (i64-const 52))
+                           (wat-form "i64.shr_u" (read bits-local) (i64-const 52))
                            (i64-const 2047))
-        biased (wat-form "i64.sub" exponent (i64-const 1023))
+        biased (wat-form "i64.sub" (read exponent-local) (i64-const 1023))
         mantissa (wat-form "i64.or"
-                           (wat-form "i64.and" bits (i64-const 4503599627370495))
+                           (wat-form "i64.and" (read bits-local)
+                                     (i64-const 4503599627370495))
                            (i64-const 4607182418800017408))
         m0 (wat-form "f64.reinterpret_i64" mantissa)
         halve? (wat-form "f64.ge" m0 (f64-const sqrt2))
         m (wat-form "select" (f64-mul m0 (f64-const 0.5)) m0 halve?)
-        k (wat-form "select" (wat-form "i64.add" biased (i64-const 1)) biased halve?)
-        t (f64-div (f64-sub m (f64-const 1.0)) (f64-add m (f64-const 1.0)))
-        t2 (f64-mul t t)
-        poly (f64-horner t2 [1.0 (/ 1.0 3.0) (/ 1.0 5.0) (/ 1.0 7.0) (/ 1.0 9.0)
-                             (/ 1.0 11.0) (/ 1.0 13.0) (/ 1.0 15.0) (/ 1.0 17.0)
-                             (/ 1.0 19.0) (/ 1.0 21.0) (/ 1.0 23.0)])
-        log-m (f64-mul (f64-const 2.0) (f64-mul t poly))
-        kf (wat-form "f64.convert_i64_s" k)
+        k (wat-form "select"
+                    (wat-form "i64.add" biased (i64-const 1))
+                    biased halve?)
+        k (wat-form "select"
+                    (wat-form "i64.sub" k (i64-const 52))
+                    k (read subnormal-local))
+        t (f64-div (f64-sub (read m-local) (f64-const 1.0))
+                   (f64-add (read m-local) (f64-const 1.0)))
+        t2 (f64-mul (read t-local) (read t-local))
+        poly (f64-horner (read t2-local)
+                         [1.0 (/ 1.0 3.0) (/ 1.0 5.0) (/ 1.0 7.0) (/ 1.0 9.0)
+                          (/ 1.0 11.0) (/ 1.0 13.0) (/ 1.0 15.0) (/ 1.0 17.0)
+                          (/ 1.0 19.0) (/ 1.0 21.0) (/ 1.0 23.0)])
+        log-m (f64-mul (f64-const 2.0) (f64-mul (read t-local) poly))
+        kf (wat-form "f64.convert_i64_s" (read k-local))
         general (f64-add (f64-mul kf (f64-const ln2)) log-m)
         nan? (wat-form "f64.ne" x x)
         negative? (wat-form "f64.lt" x (f64-const 0.0))
         zero? (wat-form "f64.eq" x (f64-const 0.0))
         infinite? (wat-form "f64.eq" x (f64-const numbers/positive-infinity))]
-    (as-> general g
-      (wat-form "select" (f64-const numbers/not-a-number) g nan?)
-      (wat-form "select" (f64-const numbers/not-a-number) g negative?)
-      (wat-form "select" (f64-const numbers/negative-infinity) g zero?)
-      (wat-form "select" (f64-const numbers/positive-infinity) g infinite?))))
+    {:locals [["bits" "i64"] ["subnormal" "i32"] ["exponent" "i64"]
+              ["m" "f64"] ["t" "f64"] ["t2" "f64"] ["k" "i64"]]
+     :statements [(wat-form "local.set" subnormal-local subnormal?)
+                  (wat-form "local.set" bits-local bits)
+                  (wat-form "local.set" exponent-local exponent)
+                  (wat-form "local.set" m-local m)
+                  (wat-form "local.set" k-local k)
+                  (wat-form "local.set" t-local t)
+                  (wat-form "local.set" t2-local t2)]
+     :result (as-> general g
+               (wat-form "select" (f64-const numbers/not-a-number) g nan?)
+               (wat-form "select" (f64-const numbers/not-a-number) g negative?)
+               (wat-form "select" (f64-const numbers/negative-infinity) g zero?)
+               (wat-form "select" (f64-const numbers/positive-infinity) g
+                         infinite?))}))
 
 (defn- f64-atan-body
-  "Portable f64 atan as a function body with a scratch local.
+  "Portable f64 atan as a function body with scratch locals.
 
   `atan(a) = 2*atan(a/(1+sqrt(1+a^2)))` halves the argument four times (from
-  `|x|<=1`), where a short Taylor series is accurate; the result is scaled
-  back by 16 and reflected for `|x|>1`. Infinity and NaN fall out of the same
+  `|x|<=1`), where a short Taylor series is accurate; the result is scaled back
+  by 16 and reflected for `|x|>1`. Infinity and NaN fall out of the same
   arithmetic. A local holds the running argument so each halving does not
-  duplicate the previous expression."
+  duplicate the previous expression, and the series' own inputs are locals for
+  the same reason (`D130`): a WAT body is a tree, so `t` read once per term was
+  emitted once per term."
   [x]
-  (let [local (wat-symbol "$a")
+  (let [a-local (wat-symbol "$a")
+        t-local (wat-symbol "$t")
+        poly-local (wat-symbol "$poly")
+        reduced-local (wat-symbol "$reduced")
+        read (fn [value] (wat-form "local.get" value))
         a0 (f64-abs x)
         invert? (wat-form "f64.gt" a0 (f64-const 1.0))
         initial (wat-form "select" (f64-div (f64-const 1.0) a0) a0 invert?)
         halve (fn [a]
                 (f64-div a (f64-add (f64-const 1.0)
                                     (wat-form "f64.sqrt"
-                                              (f64-add (f64-const 1.0) (f64-mul a a))))))
-        a (wat-form "local.get" local)
+                                              (f64-add (f64-const 1.0)
+                                                       (f64-mul a a))))))
+        a (read a-local)
         t (f64-mul a a)
-        poly (f64-horner t [1.0 (/ -1.0 3.0) (/ 1.0 5.0) (/ -1.0 7.0) (/ 1.0 9.0)
-                            (/ -1.0 11.0) (/ 1.0 13.0) (/ -1.0 15.0)])
-        reduced (f64-mul (f64-const 16.0) (f64-mul a poly))
-        result (wat-form "select" (f64-sub (f64-const half-pi) reduced)
-                         reduced invert?)]
-    {:locals [["a" "f64"]]
-     :statements (into [(wat-form "local.set" local initial)]
-                       (map (fn [_] (wat-form "local.set" local (halve a)))
-                            (range 4)))
+        poly (f64-horner (read t-local)
+                         [1.0 (/ -1.0 3.0) (/ 1.0 5.0) (/ -1.0 7.0) (/ 1.0 9.0)
+                          (/ -1.0 11.0) (/ 1.0 13.0) (/ -1.0 15.0)])
+        reduced (f64-mul (f64-const 16.0) (f64-mul a (read poly-local)))
+        result (wat-form "select"
+                         (f64-sub (f64-const half-pi) (read reduced-local))
+                         (read reduced-local) invert?)]
+    {:locals [["a" "f64"] ["t" "f64"] ["poly" "f64"] ["reduced" "f64"]]
+     :statements (into [(wat-form "local.set" a-local initial)]
+                       (concat
+                        (map (fn [_] (wat-form "local.set" a-local (halve (read a-local))))
+                             (range 4))
+                        [(wat-form "local.set" t-local t)
+                         (wat-form "local.set" poly-local poly)
+                         (wat-form "local.set" reduced-local reduced)]))
      :result (f64-copysign result x)}))
 
 (defn- emulated-builtin-body
@@ -1018,11 +1158,13 @@
   (let [x (first args)]
     (case operator
       :exp (f64-exp x)
-      :sin (if (table-active?) (f32-table-lookup x 0.0) (:sin (f64-sin-cos x)))
+      ;; The shared body answers with both, and the emitter takes the one the
+      ;; operator asked for out of `:results`.
+      :sin (if (table-active?) (f32-table-lookup x 0.0) (f64-sin-cos x))
       :cos (if (table-active?)
              ;; A quarter period, in entries, applied after reduction.
              (f32-table-lookup x (* 0.25 table-entry-count))
-             (:cos (f64-sin-cos x)))
+             (f64-sin-cos x))
       :tan (f64-div (emulated-call :sin x) (emulated-call :cos x))
       :sinh (f64-div (f64-sub (emulated-call :exp x)
                               (emulated-call :exp (f64-neg x)))
@@ -1048,28 +1190,60 @@
                            x)
       :atan2 (let [[y x] args
                    quotient (emulated-call :atan (f64-div y x))
+                   ;; `x < 0` is false for the negative zero this term is about,
+                   ;; so the quadrant is taken from a sign read of `x` rather
+                   ;; than from a comparison with it.
+                   negative-x (f64-lt (f64-copysign (f64-const 1.0) x)
+                                      (f64-const 0.0))
                    quarter-turn (wat-form "select"
                                           (f64-copysign (f64-const numbers/pi) y)
                                           (f64-const 0.0)
-                                          (f64-lt x (f64-const 0.0)))
+                                          negative-x)
                    adjusted (f64-add quotient quarter-turn)
-                   on-axis (f64-copysign (f64-const half-pi) y)]
-               (wat-form "select" on-axis adjusted (f64-eq x (f64-const 0.0))))
+                   on-axis (f64-copysign (f64-const half-pi) y)
+                   ;; `atan2(+/-0, +/-0)` is `+/-0` or `+/-pi`, never `+/-pi/2`,
+                   ;; so the on-axis case asks about `y` first. The angle's sign
+                   ;; is `y`'s either way, and whether it is `pi` or zero is
+                   ;; `x`'s sign.
+                   zero-y (wat-form "select"
+                                    (f64-copysign (f64-const numbers/pi) y)
+                                    (f64-copysign (f64-const 0.0) y)
+                                    negative-x)
+                   axis (wat-form "select" zero-y on-axis
+                                  (f64-eq y (f64-const 0.0)))
+                   ;; A NaN in either argument is a NaN answer, and the finite
+                   ;; branches above would not say so: `x == 0` would take a NaN
+                   ;; `y` through `copysign` as though it had a sign.
+                   nan (i32-or (f64-nan? y) (f64-nan? x))]
+               (wat-form "select"
+                         (f64-const numbers/not-a-number)
+                         (wat-form "select" axis adjusted (f64-eq x (f64-const 0.0)))
+                         nan))
       :pow (let [[x y] args
                  magnitude (emulated-call :exp (f64-mul y (emulated-call :log (f64-abs x))))
                  half-y (f64-mul y (f64-const 0.5))
                  integral (i32-and (f64-eq y (f64-floor y))
                                    (f64-lt (f64-abs y) (f64-const 1.0e18)))
                  even (f64-eq (f64-sub half-y (f64-floor half-y)) (f64-const 0.0))
-                 odd (i32-and integral (i32-eqz even))
+                 negative (f64-lt x (f64-const 0.0))
+                 ;; The odd-exponent sign belongs to a base that is negative
+                 ;; *including* negative zero: `(-0)^-1` is `-inf`. A comparison
+                 ;; with zero cannot see that sign, and applying the parity
+                 ;; without one answered `0.5^1` with `-0.5`.
+                 negative-sign (f64-lt (f64-copysign (f64-const 1.0) x)
+                                       (f64-const 0.0))
+                 odd (i32-and (i32-and negative-sign integral) (i32-eqz even))
                  signed (wat-form "select" (f64-neg magnitude) magnitude odd)
-                 undefined (i32-and (f64-lt x (f64-const 0.0)) (i32-eqz integral))
+                 ;; The undefined case is a negative base *of non-zero
+                 ;; magnitude*: `(-0)^0.5` is `+0`, not a NaN.
+                 undefined (i32-and negative (i32-eqz integral))
                  base (wat-form "select" (f64-const numbers/not-a-number) signed undefined)]
-             (wat-form "select"
-                       (f64-const 1.0)
-                       (wat-form "select" (f64-const 1.0) base
-                                 (f64-eq y (f64-const 0.0)))
-                       (f64-eq x (f64-const 1.0))))
+             ;; `y == 0` is one: that is the host's answer for every base, NaN
+             ;; included. `x == 1` is *not* one for every exponent — Java's
+             ;; `Math.pow` answers `NaN` for a NaN exponent, and the C rule that
+             ;; says otherwise is not the rule the interpreter is the oracle for.
+             (wat-form "select" (f64-const 1.0) base
+                       (f64-eq y (f64-const 0.0))))
       nil)))
 
 (defn- emit-emulated-call
@@ -1363,9 +1537,13 @@
                  [(wat-form "local.get" name) (wat-form "local.get" y-name)]
                  [(wat-form "local.get" name)])
           body (emulated-builtin-body operator args)
-          {:keys [locals statements result]} (if (map? body)
-                                               body
-                                               {:locals [] :statements [] :result body})]
+          {:keys [locals statements result results]} (if (map? body)
+                                                       body
+                                                       {:locals [] :statements []
+                                                        :result body})
+          ;; `sin` and `cos` share one body and answer with both; a caller's
+          ;; result is the one it asked for.
+          result (or result (get results operator))]
       (apply list
              (concat [(wat-symbol "func") (emulated-function-name operator)
                       (wat-form "param" name (wat-symbol "f64"))]

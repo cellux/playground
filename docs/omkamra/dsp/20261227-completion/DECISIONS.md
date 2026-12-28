@@ -881,3 +881,241 @@ pool in a browser -- is channel lanes, shared controls, `:activity`-driven
 tail-aware freeing, per-slot reset, and the lifecycle messages a page can only send
 while rendering: an offline render's message loop stops with it, so those need
 `OfflineAudioContext.suspend` to be made deterministic.
+
+## D126 — the harness has one comparator, and a difference is a place with a kind (P16)
+
+Both worlds compared, and they compared *differently*. `conformance.clj` had the
+leaf rule, the tolerance, and the recursive walk; the testbed had its own copy of
+all three, and `conformance.clj` carried a comment admitting that the page's copy
+was the live one — so a change to what the Wasm tolerance forgives could apply to
+one side only, and neither side could say *where* two results differed.
+
+`omkamra.dsp.harness.compare` is now that code, as `.cljc`, and both sides read it:
+`conformance.clj` re-exports the four names it had (so the JVM suite's vocabulary
+is unchanged, and the one call site whose arguments were the other way round is
+fixed), and the testbed calls the functions directly. `harness.diff` — the exact
+comparison of two compiled results (P13, `D79`) — became a facade over the same
+namespace, so the emission and equivalence checks kept `first-difference` and
+`text-difference` and lost their own copy of the bit-pattern rule.
+
+Three things are settled by being written down once:
+
+- **The leaf rule.** Numbers by bit pattern (`doubleToRawLongBits` on the JVM,
+  `Object.is` in the page), which makes NaN equal to NaN, signed zero different
+  from unsigned zero, and an integral float equal to the integer that looks like
+  it. NaN is compared by *payload*, not canonicalized: two NaNs whose payloads
+  differ arrive as `:kind :nan`, so the report says which question was asked.
+- **The tolerance, and who may have it.** `:wasm` alone, bounded per precision, and
+  only between finite values — an emulation that overflowed to an infinity is a
+  difference, not a rounding.
+- **A difference is `{:path .. :kind .. :actual .. :expected ..}`** and a report is
+  `{:match? :count :differences :truncated? :first :max-abs-diff}`. The kinds are
+  `:value`, `:signed-zero`, `:nan`, `:non-finite`, `:type`, `:length`, `:key`,
+  `:set`, `:shape`, `:text`. A text difference puts its *line* in the path, so a
+  difference inside a WebAssembly module is still a place.
+
+The count and the maximum are taken over **every** difference while the kept list
+is the first eight: a truncated list is a convenience, and a number read off one
+would be a lie. Both halves are proven by R5 rather than asserted — withholding the
+signed-zero comparison turns the reported kind into `:value`, and reading the
+maximum off the kept list reports 1.0 where the answer is 100.0 — and the whole of
+both suites runs green with the page's copy deleted, which is the only evidence
+that the copy was equivalent that could have mattered.
+
+## D127 — the vectors are a sweep, and they are cases (P16)
+
+`catalog.cljc`'s cases reach 45 of the language's 47 operators once each, with
+operands someone chose because they made a feature legible. That is the right
+shape for a feature and the wrong shape for a language: `min` at `(1.0, 2.0)` says
+nothing about `(NaN, -0.0)`, and nothing at all about a subnormal.
+
+`omkamra.dsp.harness.vectors` is the other shape: one case per operator, swept
+through a fifteen-value pool (both zeros, both infinities, a NaN, both ends of the
+subnormal range, the smallest normal, the largest finite, `±0.5`, `±1`, `±2`), and
+for an integer operator through fifteen integers that are exact as f32 *and* f64 so
+the two precisions test the same integers. Three decisions are baked into the
+shape:
+
+- **A vector is a `:process` case, not a function case.** A Wasm module serves
+  `:process` entries only — the capability check says so in as many words — and a
+  vector that four targets cannot all run is not a vector, it is a target test.
+- **The operands travel as values.** `sample` is the sweep, and a binary
+  operator's right operand is a *lane*; both are in the conformance plan the page
+  receives, so the page runs the operands the JVM chose rather than re-deriving
+  them, and a vector is the same vector on every target by construction.
+- **Frame `f` pairs `pool[f mod n]` with `pool[(quot f n) mod n]`.** `n²` frames
+  therefore cover every ordered pair exactly once — 225 frames, inside one
+  `:lane-stride` slice — so a binary operator's whole cross product is one process
+  invocation, and the shorter blocks beside it are the partial and zero-length
+  blocks the plan asks for.
+
+The vectors are deliberately **not** in `catalog/all-cases`: the catalog's case
+count is quoted in this project's documentation as what the four-target parity
+table proves, and a systematic sweep is a different claim. They have their own
+table, their own JVM test namespace, their own browser check ("operator vectors"),
+and the same runners.
+
+Where an operator is *emulated* by the Wasm backend rather than executed, the pool
+is bounded to the emulation's domain (`emulated-pool`, `emulated-log-pool`),
+because a differential there would be asserting something `D101` and `D129` say
+the emulation never promised.
+
+## D128 — the oracle is two programs, and they disagreed
+
+The reference interpreter is the oracle for all five paths (`D2`/`D7`), and the
+browser runs the *same* `.cljc` interpreter the JVM does. That is what makes a
+differential between the JVM suite and the page check meaningful — and it is only
+true if the interpreter itself answers identically in both worlds.
+
+It did not. Its integer arithmetic was `unchecked-add-int`, `unchecked-subtract-int`
+and `unchecked-multiply-int`, which wrap on the JVM and in ClojureScript are
+`(+ x y)` and `(* x y)` with no wrapping at all. Two consequences, both invisible
+until a vector multiplied two integers that matter:
+
+- a product past 2^53 kept its high bits: `2147483647 * 2147483647` answered
+  `4.6e18` in the page where the JVM answered `1`;
+- `-1 * 0` was `-0.0` in the page where the JVM's int is `0`, which is how a
+  *sign of zero* difference appeared in an integer case.
+
+Fixed by wrapping in both worlds explicitly (`bit-or` on the ClojureScript side,
+`Math.imul` for the product, which is the exact int32 multiply) with the platform
+difference spelled out in the code. The JS *target* had the same bug in a different
+place — `((a * b) | 0)` rounds the double product before taking its low 32 bits —
+and now emits `Math.imul` too.
+
+The lesson is not "test more". It is that a shared oracle has to be *checked* to be
+shared, and only an input both worlds see can check it: the JVM suite could not see
+this, and neither could the page, because each was comparing a target against its
+own copy of the answer.
+
+## D129 — what the vectors found in the Wasm emulations (P16)
+
+The first honest run of the operator vectors failed 11 ways, every one of them a
+Wasm emulation, and four turned out to be bugs rather than limits:
+
+- **`i32.abs` does not exist.** Integer `abs` emitted `(i32.abs x)` — an
+  instruction no engine has (WebAssembly's integer `min`/`max`/`abs`/`neg` were
+  never in the MVP) — so the module failed to parse. It is now a `select` between
+  the wrapped negation and the value, which is also the one expansion that is
+  right at `INT_MIN`. Nothing had ever compiled integer `abs` for Wasm before.
+- **`atan2`'s axis cases.** `atan2(±0, ±0)` was answered `±π/2` rather than `±0` or
+  `±π`, and a NaN argument did not propagate, because the `x == 0` branch took a
+  NaN through `copysign` as though it had a sign. Both are IEEE cases the host
+  answers, so both are now the emulation's answers.
+- **`pow`'s sign.** The odd-exponent sign was applied without asking whether the
+  base was negative, so `0.5^1` was `-0.5`; the parity could not see a base of
+  negative zero (`(-0)^-1` is `-inf`); and `pow(1, y)` followed the C rule that
+  answers `1` for any `y`, where the oracle follows Java's `Math.pow` and answers
+  `NaN` for a NaN exponent.
+
+Two remain, and they are *limits* rather than bugs, so they are recorded rather
+than fixed: the sin/cos family's range reduction is bounded by `D101` (a finite
+argument past `1.0e19` is answered as a non-finite one, `NaN`), and `log`/`pow`
+recover an exponent by shifting a bit pattern, which is only an exponent for a
+normal number — `log(4.9e-324)` answers `-709.09` where the host answers `-744.44`.
+The vectors say so in data (`emulated-pool`), and `tests/vectors.clj` asserts that
+each substituted member is inside the bound it claims to be inside.
+
+**Amended (`D130`):** the third one is fixed. The split normalizes a subnormal
+before reading its exponent, the subnormals are back in the sweep, and the vectors
+pass on them; the fix cost 2.2-3.2x until the body's duplicated subexpressions were
+bound to locals, which is what `D130` is about.
+
+## D130 — an emulated function binds what it reads more than once
+
+`f64-log` was 1,414 WebAssembly instructions for about a hundred and fifty
+instructions of work. Not a mistake in the arithmetic: a WAT body is a *tree*, and
+the emitter writes each use of a value as its own copy of the expression. The
+series reads `t2` eleven times and `t` twenty-three, so the emitted body re-derived
+the bit split at every leaf — 141 `i64.reinterpret_f64`, 139
+`f64.reinterpret_i64`, 23 `f64.div` for one division of source.
+
+It was invisible until a change was added *inside* that split, and then it was
+violent. Teaching the split to normalize a subnormal (the accuracy hole `D129`
+recorded) is about five instructions of work; as emitted it added 1,622
+instructions, because the new subexpression feeds 141 readers. Measured in
+Chromium on one 128-frame f64 block, in a rig that assembles both arms with the
+same WABT and runs them in the same page (`D116`), with a plain-vs-plain control
+run to show the harness's own bias at 0.3%:
+
+| kernel | before | with the fix alone | with the fix and locals |
+|---|---|---|---|
+| `log` | 0.00664 ms/block | 0.02117 ms (3.18x **slower**) | 0.00278 ms (2.39x faster) |
+| `pow` | 0.02481 ms/block | 0.05350 ms (2.16x **slower**) | 0.01548 ms (1.60x faster) |
+
+So the rule the emulated functions now follow, `f64-log` being the first: **a value
+the body reads more than once is bound to a local**, which the function shape
+already supported (`{:locals :statements :result}`, as `f64-atan-body` has since it
+needed a running argument). `f64-log` is 181 instructions with both changes, its
+values are bit-identical to the ones the old body computed wherever the old body
+was right, and the browser's operator vectors — which sweep a subnormal through
+`log` and `pow` again, now that the answer means something — pass on the way.
+
+**The rest of the set followed.** Every emulated body was measured, and every one
+whose emitted size was not what its arithmetic said was given the same treatment —
+the shared sin/cos reduction (which answers with *both* results, so the emitter now
+takes the caller's key out of `:results`), `exp`, and `atan`:
+
+| function | expression form | with locals |
+|---|---|---|
+| `sin` / `cos` | 2,313 each | 186 each |
+| `exp` | 358 | 100 |
+| `log` | 1,414 | 181 |
+| `atan` | 163 | 114 |
+| a module using every emulated operator | 5,737 (78 KB of WAT) | 1,176 (17.5 KB) |
+
+Measured in the same rig, one 128-frame f64 block, against a plain-vs-plain control
+whose own bias was at most 1%:
+
+| kernel | expression form | with locals | |
+|---|---|---|---|
+| `sin` | 0.01633 ms | 0.00305 ms | **5.4x faster** |
+| `exp` | 0.00383 ms | 0.00178 ms | **2.2x faster** |
+| `pow` | 0.02479 ms | 0.01202 ms | **2.1x faster** |
+
+Bit-identical audio in every arm, and the browser's operator vectors — which sweep
+`sin`, `cos`, `exp`, `log` and `pow` — pass on both. `sin` is per sample in every
+sine oscillator, and `pow` is per sample in every voice that converts pitch to
+frequency, so this is the audio path, not a microbenchmark curiosity.
+
+## D131 — a refusal is a vector too, and the taxonomy is what makes it complete (P16)
+
+The vectors sweep operators with values they must survive. The other half is the
+inputs they must *not* survive, and they are the same kind of thing: a table in
+`vectors.cljc`, read by both worlds, where each entry says how a stage is reached
+(`:stage`), what it is handed (`:input`, as data — no Var, no function, so a page
+can be handed the same definitions), what `:dsp/error` must come back, and the
+keys of the error data that must have exactly these values.
+
+Three decisions are in the shape:
+
+- **The taxonomy closes the claim.** `error/kinds` is a closed set, so a table
+  whose kinds are exactly that set is a *completeness* claim: every kind a caller
+  can see is refused by something in it, and `tests/refusals.clj` fails naming the
+  kind that is missing. It caught three: `:invalid-synth`, `:invalid-event` and
+  `:invalid-matrix` were raised and tested only by message, never by kind.
+- **A stage a world cannot reach is excluded by name, not by being
+  unrepresentable.** `:backend-error` needs a backend replaced with a broken one;
+  `:memory`'s refusal is the artifact's own bounds check. They carry
+  `:worlds #{:jvm}`, and the page's check *reports* how many it did not run
+  ("18 refusals … 2 are JVM-only") rather than passing quietly without them.
+- **A refusal that is real and not on the envelope is pinned as such.** The two
+  memory refusals refuse with real context — `{:buffer-id :input :index -1
+  :length 3 :frame 0}`, and the layout invariants that throw a bare `ex-info` —
+  and carry no `:dsp/error`, because the closed taxonomy has no member for "the
+  caller asked for an access that does not exist". They are marked
+  `:unclassified? true` and asserted *as they are*, so classifying one later is a
+  visible edit to the table rather than a silent improvement. Whether the taxonomy
+  should grow a kind for a runtime memory refusal is a decision this table now
+  makes visible but does not take.
+
+The table paid for itself on its first page run. `:refuse-link-duplicate-entry`
+compares a supplied definition with the entry of the same name, and in the page it
+failed *earlier* — with a type error — because the duplicate's body was `[1.0]`,
+and in ClojureScript `1.0` and `1` are the same number: the definition meant two
+things, and only the JVM's reader could tell them apart. This is D78's rule
+arriving somewhere new: not a *source* string (`#dsp/float` was introduced for
+those) and not a *value* in a plan (those travel from the JVM), but a definition
+written in a shared `.cljc` table and compiled by both worlds. The table's
+definitions now carry the tag, `vectors.cljc` requires `omkamra.dsp.readers` for
+it, and `DSP-T4` records the trap.

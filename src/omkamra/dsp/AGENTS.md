@@ -72,9 +72,24 @@ Checks, fixtures, and measurement:
   selection (`run!`), time the browser hosts (`bench!`), and read a result
   (`check-names`, `coverage`, `parity`, `failures`, `assert-passed!`).
 - `omkamra.dsp.harness.conformance` — the case plans and payloads the browser page
-  and the JVM suite share, so one case is one case on both sides.
+  and the JVM suite share, so one case is one case on both sides, and
+  `omkamra.dsp.harness.compare` the one comparator both worlds read: the exact leaf
+  rule, the single tolerance and the target allowed it, and a difference reported
+  as a path and a kind rather than a boolean.
 - `omkamra.dsp.harness.catalog` and `omkamra.dsp.harness.fixtures` — the catalog of
   cases and the voices and descriptions the two suites and the testbed share.
+- `omkamra.dsp.harness.vectors` — the systematic sweep: one `:process` case per
+  operator, each swept through a pool of floats (or of integers that are exact at
+  both precisions), run by `omkamra.dsp.tests.vectors` on the JVM and by the
+  "operator vectors" check in the page. Its `structural-forms` is the *complement*
+  of the operator table, and the JVM test asserts the two partition the linker's
+  language symbols; its `emulated-pool` bounds a Wasm-emulated operator's sweep to
+  the domain the emulation is answerable in; and `refusals` is the negative half —
+  one entry per `:dsp/error` kind, run by `omkamra.dsp.tests.refusals` on the JVM
+  (which asserts the kinds are exactly `error/kinds`) and by the "refusals" check
+  in the page. Add an operator or a kind, and a test fails until it has an entry.
+  A *definition* in the refusals table is compiled by both worlds, so its float
+  literals carry `#dsp/float` (`DSP-T4`).
 - `omkamra.dsp.harness.emission` — what the JavaScript and Wasm targets emit for
   one definition, per precision, and `omkamra.dsp.harness.worklet` the standalone
   source generated for a per-voice worklet adapter.

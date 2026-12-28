@@ -18,10 +18,12 @@
             [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.harness.catalog :as catalog]
+            [omkamra.dsp.harness.compare :as compare]
             [omkamra.dsp.harness.source-cases :as source-cases]
             [omkamra.dsp.ir :as ir]
             [omkamra.dsp.library-registry :as library]
             [omkamra.dsp.linker :as linker]
+            [omkamra.dsp.re-export :as re-export]
             [omkamra.dsp.source :as source]))
 
 (def process-blocks
@@ -202,67 +204,10 @@
 ;; Comparison: exact for finite values, signed-zero aware, NaN-equal-as-NaN
 ;; ---------------------------------------------------------------------------
 
-(defn matches?
-  "Exact scalar comparison: NaN-equal-as-NaN and signed-zero aware (D9)."
-  [actual expected]
-  (if (and (number? actual) (number? expected))
-    (let [a (double actual)
-          e (double expected)]
-      (cond
-        (and (Double/isNaN a) (Double/isNaN e)) true
-        (or (Double/isNaN a) (Double/isNaN e)) false
-        (and (zero? a) (zero? e))
-        (= (Double/doubleToRawLongBits a) (Double/doubleToRawLongBits e))
-        :else (= a e)))
-    (= actual expected)))
-
-(defn within-tolerance?
-  "Documented transcendental tolerance for a target whose op is an emulation."
-  [precision actual expected]
-  (let [a (double actual)
-        e (double expected)
-        relative (if (= :f64 precision) 1.0e-9 1.0e-6)
-        absolute (if (= :f64 precision) 1.0e-12 1.0e-7)]
-    (and (Double/isFinite a)
-         (Double/isFinite e)
-         (<= (Math/abs (- a e)) (+ absolute (* relative (Math/abs e)))))))
-
-(defmulti scalar-match?
-  "Compare one target value against the interpreter's expected value.
-
-  The default is exact; `:wasm` additionally allows the documented tolerance
-  because its transcendental emulations cannot reproduce the host `Math`
-  bit-for-bit (`DECISIONS.md` D14). The interpreter stays the single oracle."
-  (fn [target _precision _actual _expected] target))
-
-(defmethod scalar-match? :default
-  [_target _precision actual expected]
-  (matches? actual expected))
-
-(defmethod scalar-match? :wasm
-  ;; No caller on this side passes `:wasm`: the JVM-side runner compares the
-  ;; interpreter with the JVM, and the browser half compares the Wasm *values* in
-  ;; `omkamra.dsp.harness.testbed`, with its own copy of this rule. The method stays
-  ;; because `results-match?` is target-generic, but the live copy is the page's —
-  ;; so a change to what the Wasm tolerance forgives belongs there, and changing
-  ;; only this one would change nothing at all.
-  [_target precision actual expected]
-  (or (matches? actual expected)
-      (and (number? actual)
-           (number? expected)
-           (within-tolerance? precision actual expected))))
-
-(defn results-match?
-  "Recursively compare a target's outputs against the interpreter's expected."
-  [target precision expected actual]
-  (and (= (count expected) (count actual))
-       (every? true?
-               (map (fn [e a]
-                      (cond
-                        (and (sequential? e) (sequential? a))
-                        (results-match? target precision e a)
-                        :else (scalar-match? target precision a e)))
-                    expected actual))))
+(re-export/defalias matches? compare/matches?)
+(re-export/defalias within-tolerance? compare/within-tolerance?)
+(re-export/defalias scalar-match? compare/scalar-match?)
+(re-export/defalias results-match? compare/results-match?)
 
 ;; ---------------------------------------------------------------------------
 ;; Case rows: what each target did with each case, as data
@@ -332,7 +277,7 @@
                :let [plan (plan case precision)
                      expected (run-plan (target-artifact case precision :interpreter) plan)
                      actual (run-plan (target-artifact case precision :jvm) plan)
-                     matched (results-match? :jvm precision expected actual)]]
+                     matched (results-match? :jvm precision actual expected)]]
            {:case (:id case)
             :precision precision
             :targets [:interpreter :jvm]

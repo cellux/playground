@@ -2,12 +2,15 @@
 
 A human-readable guide to what `omkamra.dsp` does, how its pieces fit
 together, and the workflows for writing, compiling, running, and testing DSP
-code as of **2026-12-27** (baseline `b0e79fc`, after P13d and D96).
+code as of **2026-12-28** — the plan's slices C1–C6 are done, and what
+[`PLAN.md`](PLAN.md) §7 (P16) will still add is named where it touches what is
+described here.
 
-For the full defect/gap audit and upcoming work, see
-[`CURRENT_STATUS.md`](CURRENT_STATUS.md) and [`PLAN.md`](PLAN.md). For durable
-design rationale (`D1`–`D96`), see
-[`../20261023-mvp/DECISIONS.md`](../20261023-mvp/DECISIONS.md).
+For the defect/gap audit this work started from, see
+[`CURRENT_STATUS.md`](CURRENT_STATUS.md); for the roadmap and the state of each
+slice, [`PLAN.md`](PLAN.md) and [`PHASES.md`](PHASES.md). For durable design
+rationale, see [`DECISIONS.md`](DECISIONS.md) (`D97`–`D125`) and
+[`../20261023-mvp/DECISIONS.md`](../20261023-mvp/DECISIONS.md) (`D1`–`D96`).
 
 ---
 
@@ -40,15 +43,18 @@ Since `D96`, the codebase separates three distinct axes:
 
 1. **World** (where compilation/hosting happens): **JVM** vs **browser**.
    - JVM world: `omkamra.dsp` (`dsp.clj`), `omkamra.dsp.hosts.jvm`.
-   - Browser world: `omkamra.dsp` (`dsp.cljs`), currently with ad-hoc assembly
-     inside `harness/testbed.cljs` (a dedicated `hosts/browser.cljs` is planned
-     in `PLAN.md`).
+   - Browser world: `omkamra.dsp` (`dsp.cljs`) over `hosts/browser.cljs`, which
+     assembles whatever it is asked for from an artifact — a WABT capability
+     probe and `assemble-wasm!`, `host-kernel!`/`bus-kernel!`,
+     `compile-synth!`/`synth-pool!`, and `install-worklet!` with the per-artifact
+     registration shim. The testbed reconstructs nothing any more.
 2. **Target** (what code is emitted): `:interpreter`, `:jvm`, `:js`, `:wasm`
    under `src/omkamra/dsp/targets/`.
 3. **Kernel** (how a target's compiled artifact is wrapped to drive a voice
    pool or post-mix bus): `src/omkamra/dsp/kernels/{interpreter,jvm,js,wasm}`,
-   sharing planar mixing/containment (`kernels/mixing.cljc`) and flat parameter
-   region helpers (`kernels/regions.cljc`).
+   sharing planar mixing/containment (`kernels/mixing.cljc`), flat parameter
+   region helpers (`kernels/regions.cljc`), and the one pool description all four
+   voice and all four bus kernels share (`kernels/pool_support.cljc`).
 
 ---
 
@@ -80,7 +86,7 @@ Since `D96`, the codebase separates three distinct axes:
 `delay`, and `math`. All compile identically on JVM and browser.
 
 ### Instrument, pool, fusion & modulation layer
-- **Process instances** (`instance.clj`, `instance/jvm.clj`): independent
+- **Process instances** (`instance.cljc`, `instance/jvm.clj`): independent
   mutable state handles over one immutable compiled artifact.
 - **Events, scheduling & sequencer** (`event.cljc`, `schedule.cljc`,
   `sequencer.cljc`, `worker.cljc`): validated timestamped events, lock-free
@@ -98,13 +104,25 @@ Since `D96`, the codebase separates three distinct axes:
 - **Instrument & modulation** (`instrument.cljc`, `instrument/program.cljc`,
   `modulation.cljc`): named instrument parameters, post-mix effect chain with
   its own lane and shared regions (`D67`), and a modulation matrix lowered
-  either to the host (`instrument-reducer`/`publisher`) or directly into the
+  either to the host (`instrument-step`, a zero-allocation in-place pass, with
+  `instrument-reducer` kept as the oracle it is held against) or directly into the
   DSP kernel (`kernel-reducer` with `:delay n` shift registers).
+
+- **Safety, diagnostics & optimization** (`error.cljc`, `debug.cljc`,
+  `ir/optimize.cljc`): one `:dsp/error` envelope with a closed kind taxonomy and a
+  boundary per pipeline stage; `:strict-safety?` turning an unbounded loop or a
+  dynamic index into a refusal before target dispatch; entry and callee
+  diagnostics; a debug-dump API (`dsp/dump`); and a conservative `:optimize true`
+  whose rewrites are bit-exact against `:optimize false` on all four targets.
 - **Reference synth** (`examples/reference_synth.cljc`): portable voice and
   instrument definition used across JVM, JS, and Wasm acceptance checks.
-- **AudioWorklet adapters** (`worklet_adapters/{js,wasm}.cljs`): squint-idiom
-  `AudioWorkletProcessor` classes (currently single-kernel/fused renderers,
-  assembled by `harness/testbed.clj` — being replaced by P14 and H1).
+- **AudioWorklet adapters** (`worklet_adapters/{js,wasm,pool_worklet}.cljs`):
+  squint-idiom `AudioWorkletProcessor` classes for a single kernel (mono or fused)
+  and, for the pool runtime, a Shadow `:esm` module (H1) — installed from the
+  canonical `:regions`-based artifact ABI metadata through `hosts/browser.cljs`,
+  with no `squint_core` import and no dynamic `import()`. The per-voice adapters'
+  `process()` allocates nothing in steady state; the pool runtime renders a split
+  block into processor-owned planes per channel.
 
 ---
 
@@ -115,7 +133,7 @@ flowchart LR
     A["DSP Source<br/>(dsp/defn, dsp/fn, or string)"] --> B["Capture<br/>(capture.cljc / sci.cljc)"]
     B --> C["Descriptor<br/>(descriptor.cljc + literals.cljc)"]
     C --> D["Linker<br/>(linker.cljc / registry.cljc)"]
-    D --> E["Portable IR<br/>(ir.cljc + builtins.cljc)"]
+    D --> E["Portable IR<br/>(ir/* behind the ir.cljc facade, + builtins.cljc)"]
     E --> F["compiler.cljc<br/>(capability check + ABI)"]
     F --> T1["targets/interpreter.cljc<br/>(oracle)"]
     F --> T2["targets/jvm.clj<br/>(insn bytecode)"]
@@ -135,19 +153,21 @@ flowchart LR
 | `src/omkamra/dsp.clj` | JVM facade: macros, `link`, `compile`, `:jvm` target registration, `:native` evaluator, re-exported instance lifecycle |
 | `src/omkamra/dsp.cljs` | Browser facade: `compile` seeded with library registry |
 | `src/omkamra/dsp/capture.cljc`, `source.cljc`, `source_reader.cljc`, `sci.cljc`, `registry.cljc`, `library_registry.cljc` | Source-text reading, literal recovery, SCI evaluation, portable definition lookup |
-| `src/omkamra/dsp/descriptor.cljc`, `literals.cljc`, `numbers.cljc`, `names.cljc`, `readers.cljc`, `builtins.cljc`, `linker.cljc`, `ir.cljc`, `compiler.cljc` | Portable front end, IR, linking, ABI calculation, compilation dispatch |
-| `src/omkamra/dsp/targets/{capability,interpreter,js,wasm}.cljc`, `jvm.clj` | Target capabilities and the four backends |
-| `src/omkamra/dsp/kernels/{mixing,regions,interpreter}.cljc`, `jvm.clj`, `{js,wasm}.cljs` | Voice and bus kernels wrapping compiled artifacts for pools and instruments |
+| `src/omkamra/dsp/descriptor.cljc`, `literals.cljc`, `numbers.cljc`, `names.cljc`, `readers.cljc`, `builtins.cljc`, `linker.cljc`, `compiler.cljc`, `capabilities.cljc`, `forms.cljc`, `error.cljc`, `debug.cljc` | Portable front end, linking, ABI calculation, compilation dispatch, the one target list, shared form predicates, the `:dsp/error` envelope, and the debug dumps |
+| `src/omkamra/dsp/ir.cljc` over `ir/{lowering,inline,canonical,policy,optimize}.cljc` | The IR: a facade over lowering, inlining, canonical text, host policy, and the conservative optimizer |
+| `src/omkamra/dsp/targets/{capability,common,interpreter,js,wasm}.cljc`, `jvm.clj` | Target capabilities, the shared identifier/ABI-flag rules, and the four backends |
+| `src/omkamra/dsp/kernels/{mixing,regions,pool_support,interpreter}.cljc`, `jvm.clj`, `{js,wasm}.cljs` | Voice and bus kernels wrapping compiled artifacts for pools and instruments, and the pool description they share |
 | `src/omkamra/dsp/hosts/jvm.clj` | JVM world assembler (`host-kernel`, `bus-kernel`, `compile-synth`, `synth-pool`) |
-| `src/omkamra/dsp/instance.clj`, `instance/jvm.clj` | Process instance lifecycle and raw JVM primitive ABIs |
+| `src/omkamra/dsp/hosts/browser.cljs` | Browser world assembler: WABT probe and `assemble-wasm!`, kernels, synths, instruments, and `install-worklet!` |
+| `src/omkamra/dsp/instance.cljc`, `instance/jvm.clj` | Process instance lifecycle (portable, with the JVM's raw primitive ABIs beside it) |
 | `src/omkamra/dsp/synth.cljc`, `synth/{bundle,pool}.cljc` | Synth description normalization, world-independent bundle, polyphonic voice pool |
 | `src/omkamra/dsp/instrument.cljc`, `instrument/program.cljc` | Instrument abstraction and post-mix chain lowering / live host |
 | `src/omkamra/dsp/combinators.cljc`, `fusion.cljc`, `graph.cljc`, `modulation.cljc` | Definition transformers, fusion mapping, modulation matrix |
 | `src/omkamra/dsp/event.cljc`, `schedule.cljc`, `sequencer.cljc`, `worker.cljc` | Events, sample-accurate scheduling, Web Worker entry |
-| `src/omkamra/dsp/worklet_adapters/{js,wasm}.cljs` | Squint-compiled `AudioWorkletProcessor` adapters |
+| `src/omkamra/dsp/worklet_adapters/{js,wasm,pool_worklet}.cljs` | Squint-compiled per-voice `AudioWorkletProcessor` adapters, and the pool runtime's Shadow `:esm` module |
 | `src/omkamra/dsp/library/*.cljc`, `library/doc.clj` | Standard library and reference generator |
 | `src/omkamra/dsp/examples/{demo_synth.clj,reference_synth.cljc}` | Example synths and reference acceptance fixture |
-| `src/omkamra/dsp/harness/*`, `tests/*` | Conformance catalog, diff/emission checks, browser runner, testbed, benchmarks, and 23 JVM test namespaces |
+| `src/omkamra/dsp/harness/*`, `tests/*` | The catalog, the systematic operator vectors and the refusal table, the shared conformance plans, one comparator for both worlds, exact diff/emission/number-formatting checks, the browser runner and testbed, the worklet source generator, the benchmarks, and 28 JVM test namespaces |
 | `src/omkamra/dsp/wabt-fs-stub.js` | Empty CommonJS stub for `"fs"`/`"process"` required by WABT's Emscripten bundle in Shadow |
 
 ---
@@ -208,11 +228,20 @@ subprocess JVMs, see `RULES.md` `R1`/`R2`):
 - **JVM test suite:** `(omkamra.dsp.tests.suite/run-jvm)` via nREPL.
 - **Browser test suite:** driven from nREPL through
   `omkamra.dsp.harness.browser` (headless Chromium via spel against the
-  on-demand Ring + Shadow testbed server; two Shadow builds exist in
-  `shadow-cljs.edn`: `:omkamra.dsp.harness.testbed` and `:omkamra.dsp.worker`).
+  on-demand Ring + Shadow testbed server). Three Shadow builds in
+  `shadow-cljs.edn` are this project's: `:omkamra.dsp.harness.testbed` (the page),
+  `:omkamra.dsp.worker` (the off-thread event producer), and
+  `:omkamra.dsp.pool-worklet` (an `:esm` module served as assets, which a check
+  sees only after it recompiles).
+- **The gate:** `(omkamra.dsp.tests.suite/run-everything)` is the JVM suite plus
+  the browser suite; `parity` is the four-target matrix (217 cases, 0 gaps).
 - **Two-world equivalence:** compares JVM vs browser-compiled JS/WAT/IR across
-  the catalog (`60/60`) and source cases (`source-equivalence`), guaranteeing
-  the JVM and browser compilers agree.
+  the catalog and the source cases, guaranteeing the JVM and browser compilers
+  agree.
+
+`PLAN.md` §7 (P16) will replace the two-suite description above with three
+nREPL-runnable target suites over shared comparison and vector modules, add EDN
+budgets, and add the worklet-isolate zero-allocation check.
 
 Detailed test commands and troubleshooting live in
 [`../20261023-mvp/TESTING.md`](../20261023-mvp/TESTING.md).

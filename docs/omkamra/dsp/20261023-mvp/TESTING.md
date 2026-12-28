@@ -4,6 +4,16 @@ How to run the `omkamra.dsp` tests on the JVM/interpreter and in the browser
 (JavaScript and WebAssembly). For design and roadmap context see `PLAN.md`,
 `PHASES.md`, and `DECISIONS.md`.
 
+> **This guide describes the MVP-era harness** (2026-10-23): the check names, the
+> testbed endpoints, and the counts below are that baseline's, and the endpoint
+> catalogue has since been rebuilt around `hosts/browser.cljs` (P14) and extended
+> with the pool worklet (H1, steps 5a–5c). The entrypoints that matter today are
+> `omkamra.dsp.tests.suite/{run-jvm,run-browser,run-everything,parity}`, with the
+> browser suite behind `omkamra.dsp.harness.browser/run!`. Reconciling this file is
+> part of `PLAN.md` §7 (P16); until then, treat
+> [`../20261227-completion/PHASES.md`](../20261227-completion/PHASES.md) as the live
+> record of what runs.
+
 **Run everything through the project's running nREPL** — the `clojure_eval`
 tool, a CIDER REPL, or any connected nREPL client. Do not start a fresh
 `clojure -M ...` JVM per test run; that pays full classpath and compilation
@@ -138,9 +148,9 @@ server). `RULES.md` `R3` states the contract:
 Notable groups:
 
 - `interpreter-oracle-conformance` — runs every
-  `acceptance/function-cases` entry against interpreter **and** JVM.
+  `catalog/function-cases` entry against interpreter **and** JVM.
 - `interpreter-oracle-conformance` — runs every
-  `acceptance/cases` process case against interpreter and JVM.
+  `catalog/cases` process case against interpreter and JVM.
 - `bitwise-operators-are-emitted-by-js-and-wasm` — checks emitted operator text.
 - `jvm-unchecked-process-adapter-does-not-allocate-after-warmup` — allocation
   regression guard for the real-time process path.
@@ -227,7 +237,7 @@ checks**.
 ## Browser tests (JavaScript and WebAssembly)
 
 The browser suite is served by the `:on-demand-http` system as the
-`omkamra.dsp.testbed` Shadow page. The page installs a JS hook,
+`omkamra.dsp.harness.testbed` Shadow page. The page installs a JS hook,
 `window.omkamraDspTestbed.runConformance`, which runs the complete suite and
 resolves a structured result.
 
@@ -438,11 +448,11 @@ automatic run.
 
 ### What the browser checks cover
 
-1. the shared **process** matrix — every `acceptance/cases` entry, f32 and f64,
+1. the shared **process** matrix — every `catalog/cases` entry, f32 and f64,
    on JavaScript and Wasm, mono and multi-channel alike (`:stereo-region-buffers`
    is the multi-channel one: a region holds one sample per channel per frame, so
    the channel is part of the index the target computes);
-2. the shared **function-case** matrix — every `acceptance/function-cases`
+2. the shared **function-case** matrix — every `catalog/function-cases`
    entry, f32 and f64, on JavaScript;
 3. a WAT bounded-loop trap check;
 4. a WAT check of the f32 sine **lookup-table** strategy (`:wasm-math :table`);

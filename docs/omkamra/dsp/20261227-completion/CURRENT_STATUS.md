@@ -4,35 +4,48 @@ A complete snapshot of `omkamra.dsp` as of baseline commit **`b0e79fc`** (last
 code commit **`1f99826`**, *P13e dropped*; `b0e79fc` only reorganized docs).
 Read this before starting implementation under [`PLAN.md`](PLAN.md).
 
-> **Since this snapshot.** Section 1's audit bugs and Section 2's option are
-> fixed, P14 and P15 are done, and `ir.cljc` has been split into
-> `omkamra.dsp.ir.*` (`D120`/`D121`) — so every `ir.cljc:NNNN` reference below
-> names `b0e79fc`'s file rather than today's, and the line-numbered inventory no
-> longer describes the tree. [`DIARY.md`](DIARY.md) is the record of what has
-> changed since; the snapshot itself is left as it was.
+> **Since this snapshot.** Section 1's audit bugs are fixed and Section 2's option
+> is in, P14 and P15 are done, H1's steps 5a–5c are done, and `ir.cljc` has been
+> split into `omkamra.dsp.ir.*` (`D120`/`D121`) — so every `ir.cljc:NNNN`
+> reference below names `b0e79fc`'s file rather than today's, and the line-numbered
+> inventory no longer describes the tree. Two bugs are fixed in the code and have
+> no browser check asserting the behaviour yet: bug 2 (the Wasm bus kernel's
+> initial `reset`) and bug 3 (the per-voice adapter's `status` and its latched
+> event set). [`PHASES.md`](PHASES.md) is the live per-slice record,
+> [`DIARY.md`](DIARY.md) the narrative and the handoff, and the snapshot itself is
+> left as it was.
 
 ---
 
 ## 1. Executive Summary
 
-- **Completion estimate:** ~75–80% of the compiler and runtime.
+- **Completion estimate:** the compiler, its four backends, and the runtime are
+  complete; what is left is the release-gate work of `PLAN.md` §7 (P16).
+- **Where the work stands:** [`PHASES.md`](PHASES.md) is the live per-slice record
+  and the last entry of [`DIARY.md`](DIARY.md) is the handoff. C1 (bug fixes), C2,
+  C3, C4, C5 and C6's steps 5a–5c are done; C7 (P16) is open.
 - **Completed MVP workstreams** (see [`../20261023-mvp/PHASES.md`](../20261023-mvp/PHASES.md)):
   - **P0–P13:** P13a–P13d complete; P13e dropped (`D93`, error boundary moved to P15).
   - **M (M1–M5):** Instrument parameters, modulation matrix, lanes, shared controls.
   - **F (F0–F5):** Voice fusion deployed through pool, instrument, lanes, and worklets.
   - **H2–H5:** Post-mix bus lanes/shared (`D67`), per-channel lane (`D68`), stateless fused slot identity (`D70`), array fields in arrays of records (`D71`).
   - **Standard library:** 9 `.cljc` modules (`src/omkamra/dsp/library/*.cljc`, 809 lines) complete with no stubs.
-- **Last recorded test run** (2026-10-25, `20261023-mvp/DIARY.md`):
-  - JVM: **284 tests / 2,620 assertions / 0 failures**
-  - Browser: **54/54**
-  - Parity: **211 cases, no gaps**
-  - Compiler equivalence: **60/60 definitions, 0 skipped** (older docs still mention 8 skipped library defs)
+- **Last recorded test run** (2026-12-28):
+  - JVM: **352 tests / 3,246 assertions / 0 failures / 0 errors**, over 28 test
+    namespaces
+  - Browser: **69/69 checks**
+  - Parity: **217 cases, 0 gaps** (the parity table counts the *catalog*'s cases;
+    the vectors' 61 swept cases and 20 refusals are separate tables with their own
+    checks, so adding one cannot quietly change what the quoted 217 means)
+  - `clj-kondo` and `cljfmt` clean across the sources
+- **What has closed since:** the note above the table, and [`PHASES.md`](PHASES.md)
+  per slice. What H1's acceptance list still has unchecked is in the handoff at
+  the end of [`DIARY.md`](DIARY.md).
 - **Not yet done:**
-  - **P14** — Artifact-driven worklet installation & symmetric JS/Wasm adapter protocols.
-  - **H1** — AudioWorklet runtime owning a voice pool (lanes, shared, `:activity`, per-slot reset, allocator, sample-accurate mono & stereo notes).
-  - **P15** — Unified `:dsp/error` boundary, static safety checks, debug dumps, `:optimize` passes, `comb/guard` for `:void` processes, zero-alloc host modulation.
-  - **P16** — Three-target nREPL suites (JVM, JS, Wasm) over shared comparison/vectors, precision-aware `NaN`/`-0.0` diff reports, EDN perf/alloc budgets.
-  - **Bugs & architectural irregularities** detailed below.
+  - **P16** — three-target nREPL suites (JVM, JS, Wasm) over shared
+    comparison/vectors, precision-aware `NaN`/`-0.0` diff reports, EDN perf/alloc
+    budgets, the worklet-isolate CDP zero-allocation check, and the reconciliation
+    of these documents.
 
 ---
 
@@ -46,14 +59,23 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
 | WABT assembly (`D73`) | Browser-side | Pinned to `"wabt": "1.0.39"` in `package.json`; `:bytes nil` from `dsp/compile`; currently only invoked inside `harness/testbed.cljs` |
 | Standard library (`P7`) | Done | `library/doc.clj` writes to stale nonexistent path; minor stale docstrings |
 | Voice pool, fusion, bus, modulation | Done | `fused-jvm-kernel` missing `:reset!` NPE; `wasm-bus-kernel` skips initial `reset`; host modulation & sequencer allocate |
-| P14 — Worklet installation | **Open** | `testbed.clj` runs `squint/compile-string` + `str/replace` per request; `testbed.cljs` hardcodes `processorOptions`; JS/Wasm adapters asymmetric |
-| H1 — Worklet pool runtime | **Open** | Not started; no lanes, shared, `:activity`, per-slot reset, allocator, or note splitting in worklets |
-| P15 — Safety, diagnostics, optimization | **Partial** | Only P15a capability table exists; no static safety checks, no unified `:dsp/error`, no debug dumps, `:optimize` never read |
-| P16 — Conformance & release gates | **Partial** | Automated JVM + browser suites exist, but fragmented/duplicated; no NaN/`-0.0` diff reports; no shared malformed/conversion vectors; no EDN budgets (CI dropped per 2026-12-27 plan) |
+| P14 — Worklet installation | **Done** | `testbed.clj` runs `squint/compile-string` + `str/replace` per request; `testbed.cljs` hardcodes `processorOptions`; JS/Wasm adapters asymmetric |
+| H1 — Worklet pool runtime | **5a–5c done** | In the scope now: the pool's own port API, lanes, AudioWorklet parameters, and sample-accurate mono and planar note dispatch (`D123`–`D125`). Implemented but not yet differentially checked: channel lanes, shared controls, `:activity` freeing, per-slot reset, and post-render lifecycle messages |
+| P15 — Safety, diagnostics, optimization | **Done** | Only P15a capability table exists; no static safety checks, no unified `:dsp/error`, no debug dumps, `:optimize` never read |
+| P16 — Conformance & release gates | **Open** | Automated JVM + browser suites exist, but fragmented/duplicated; no NaN/`-0.0` diff reports; no shared malformed/conversion vectors; no EDN budgets (CI dropped per 2026-12-27 plan) |
+
+Every defect named in the Notes column of this table has since been fixed, and the
+row's Status says which workstream owned it.
 
 ---
 
 ## 3. Concrete Bugs & Semantic Discrepancies Found
+
+*The audit as written on 2026-12-27, kept as the input the work was planned from —
+its line numbers are that baseline's, as the note above says. Every bug below has
+since been fixed, and [`PHASES.md`](PHASES.md) C1 names each one's regression
+test; the two that have no browser check asserting their behaviour yet are named
+in that same note.*
 
 *No `TODO`, `FIXME`, `HACK`, `XXX`, `not yet`, or `unimplemented` markers exist under `src/omkamra/dsp*`.* The following are real code defects discovered by audit:
 
