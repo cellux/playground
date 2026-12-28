@@ -233,15 +233,26 @@ subprocess JVMs, see `RULES.md` `R1`/`R2`):
   `:omkamra.dsp.worker` (the off-thread event producer), and
   `:omkamra.dsp.pool-worklet` (an `:esm` module served as assets, which a check
   sees only after it recompiles).
-- **The gate:** `(omkamra.dsp.tests.suite/run-everything)` is the JVM suite plus
-  the browser suite; `parity` is the four-target matrix (217 cases, 0 gaps).
+- **The gate:** `(omkamra.dsp.tests.suite/run-all!)` — the JVM suite and the page
+  run once each, reported as three target verdicts
+  (`omkamra.dsp.harness.suites.{jvm,js,wasm}`), each with its own rows, its own
+  coverage reading and its own budgets, plus the parity table (341 cases, 0 gaps)
+  and the reading of which checks each target owns. `run-jvm` and `run-browser` are
+  the halves alone; `parity` is the four-target table. The JVM suite is its own half; the two browser verdicts are
+  **partitions of one full page run**, not runs of their own, because the shared
+  checks are most of both (31 of 48 and of 51 rows) — one page run, three verdicts,
+  ~80s rather than 146s. Every suite carries a budget arm
+  (`omkamra.dsp.harness.bench/check-budgets!`) which reports "no budgets
+  configured" until `budgets.edn` has entries; a configured budget with no sensor
+  fails rather than passes.
 - **Two-world equivalence:** compares JVM vs browser-compiled JS/WAT/IR across
   the catalog and the source cases, guaranteeing the JVM and browser compilers
   agree.
 
-`PLAN.md` §7 (P16) will replace the two-suite description above with three
-nREPL-runnable target suites over shared comparison and vector modules, add EDN
-budgets, and add the worklet-isolate zero-allocation check.
+`PLAN.md` §7 (P16) has replaced the two-suite description above with those three
+nREPL-runnable target suites over the shared comparison and vector modules. What
+is still open there: real EDN budgets (the arm exists, the sensors do not), and
+the worklet-isolate zero-allocation check.
 
 Detailed test commands and troubleshooting live in
 [`../20261023-mvp/TESTING.md`](../20261023-mvp/TESTING.md).

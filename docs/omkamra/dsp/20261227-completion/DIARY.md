@@ -1322,6 +1322,142 @@ CDP check, and the document reconciliation.
 
 ---
 
+## 2026-12-30T02:05Z — the three target suites, and three verdicts out of one page
+
+JVM **372 / 3,330 / 0 / 0** (29 namespaces); browser **69/69**; `run-all!` green in
+**80.2s**; lint and format clean.
+
+The release read is in. `omkamra.dsp.harness.suites` holds each target's membership
+as data — `js-checks`, `wasm-checks`, the shared group, and the one group no target
+owns — the JVM suite's 29 namespaces, and each arm's budget targets;
+`harness.suites.{jvm,js,wasm}/run!` are the entrypoints; `tests.suite/run-all!`
+runs them and reports a verdict per target.
+
+**The membership is read, not asserted.** `suites/coverage` takes a run's own check
+names and reports a check no group claims, a check two groups claim, and a needle
+that names nothing. `run-everything` reads it over its full run and `run-all!` over
+the page's, and both fail on the first two — so a check renamed in the page, or a
+needle left behind, is a red gate rather than a suite that quietly got narrower.
+There is a static half too: `tests/suites.clj` records the page's 69 check names and
+reads the partition against them, which catches an inventory edit with no browser at
+all. The live half found a real bug on its first run (below).
+
+**The two browser verdicts are partitions of one page run.** I had first built each
+suite as its own narrowed run — the plan's literal reading — and the coverage
+reading from the first live `run-all!` said what was wrong with that: `:checks 100`
+for a 69-check page. The shared group is 31 of a browser suite's 48 or 51 rows, so
+each arm re-ran more than half of what the other had just run. Now `run-all!` runs
+the JVM suite in a future and the page **once**, and reads each arm's share out with
+`suites/arm-result`; `suites.browser/verdict` makes the same verdict from that share
+that `run!` makes from a run of the arm alone, which is what keeps the narrowed
+entrypoints (`suite-entrypoints`) honest. Measured: **80.2s** against **146.4s**,
+the JVM arm's 72s hidden under the page's 75s. A verdict is three arms — the rows,
+the coverage reading, the budgets — and a *run-level* failure (the page's own
+`"selection"`/`"browser suite"` row) is in no arm's rows: `run-all!` reports it as
+`[:page …]` instead of letting three verdicts make the same claim.
+
+**Budgets are a named arm, deliberately empty.** `budgets.edn` exists in the plan's
+schema with the metric vocabulary closed (`:allocation-bytes`, `:latency-ms`,
+`:throughput-per-second`, and the worst-case counters), and
+`bench/check-budgets!` reports pass/warn/fail per target, separately from the
+semantic tests. A configured budget whose sensor is missing **fails** rather than
+passes — a budget nothing measures must not look like one that held — so every
+suite says "no budgets configured" until sensors exist, and `tests/suites.clj`
+proves that failure mode with `with-redefs` (no sensor, unknown metric, malformed
+entry, warn-vs-fail, a breaching measurement, a sensor with no value).
+
+Two traps came out of the first live runs, which is the honest way to get them.
+
+**`DSP-T5`.** My inventory's first needles were taken from a full run's *output*
+(`"instance independence (js)"`, `"Squint AudioWorklet"`). The page selects a check
+by a *different* name (`"instance independence"`, `"AudioWorklet"`), so those
+needles built nothing: `selection: no check or case matched: [...]`. The page has
+two vocabularies — 49 selection names, 69 produced rows, the difference being target
+suffixes — and a needle must be written from the first. The three checks that
+produce both targets' rows moved to the shared group, and one group now needs an
+exclusion (`"Wasm "` matches the shared adapter check's Wasm *rows*).
+
+**`DSP-T6`.** The next `run-all!` aborted after 29 rows with
+`[:page "browser suite" "the js mono pool worklet reported: the timeline was never
+queued: timeout …"]`, and each arm's reading named five or six stale needles. The
+page's check chain is one promise chain, so a check that throws truncates the run
+and the counts cannot show an absence — "28/29" is a pass rate over what survived.
+The stale needles are the only place the missing checks appear. The trigger was
+environmental (stale `chrome-headless-shell` processes, the known pool-worklet
+timeout); after `pkill -f "[c]hrome-headless"` the same run was 69/69 in 80s.
+
+Docs: `CURRENT_STATUS.md` (372/3,330 over 29 namespaces, the verdict line),
+`CURRENT_ARCHITECTURE.md` (the release read, and what §7 has left), `TESTING.md`
+(the two gate shapes, the entrypoints, the coverage reading), `PHASES.md` C7,
+`PLAN.md` §7, `AGENTS.md`, `DECISIONS.md` `D132`, and the two traps. Still open in
+P16: the budget sensors, and the worklet-isolate CDP zero-allocation check.
+
+---
+
+## 2026-12-30T02:40Z — one gate: run-everything folded into run-all!
+
+`D133`. `run-everything` is gone, and the reason is worth recording because it
+reverses `D132` — written an hour earlier, in this same session — on the strength
+of a number that had already changed.
+
+`D132` kept both calls on cost: `run-everything` was the cheap gate (78s) and
+`run-all!` the release read (146s), because each browser suite ran its own page.
+The same decision then made the browser verdicts partitions of *one* page run,
+which took `run-all!` to 80s — the same as the gate it was being told apart from.
+Two calls of equal cost, differing only in the shape of their report, is a choice
+nobody should have to make.
+
+So `run-all!` is the gate and gained what only `run-everything` had: `:browser`,
+the whole page result the arms are shares of (a later reading wants the result, not
+three shares of it), and `:run-timeout`, passed through to the page run. The halves
+stay — `run-jvm`, `run-browser`, `parity`, `test-namespaces`, `suite-entrypoints` —
+and `:only` narrowing stays with `run-browser`, which is where it belongs, since a
+narrowed page run has no whole partition to read.
+
+This revises `PLAN.md` §7, which listed `run-everything` among the wrappers to
+keep: the plan was written before the partition made the two calls equal in cost,
+and keeping a name to honour a sentence would have been keeping a duplicate.
+
+---
+
+## 2026-12-30T03:20Z — the flaky worklet check: what it is, what it is not
+
+A gate that fails one run in six is a gate people learn to ignore, so the flake got
+an investigation rather than a shrug. Two failures in ~13 full runs, both on the
+*first* pool-worklet check of a run, both cleared by `pkill -f "[c]hrome-headless"`.
+
+**The mechanism, from the check's side.** The check creates an `AudioWorkletNode`,
+posts its events, and polls the node's port for a `status` every 10ms for 5s. The
+failure says the scope answered **no request at all** — not "answered late" — so the
+`AudioWorkletGlobalScope` never ran. That is now what the message says: it counts
+the unanswered polls (`the scope never answered any of the N status polls`, a
+numeral the failure now supplies), which
+is the measurement every previous report of this failure lacked. Proved by forcing
+the deadline to 2ms and reading it back.
+
+**What it is not, with numbers.** `/dev/shm` peaked at **0MB of 64MB** over two full
+runs (Chromium uses memfd), 8 chrome processes, minimum free memory 3.9GB — the
+small container tmpfs and memory pressure are both refuted. **It is not the
+deadline either**: a live scope answers in tens of ms even in a freshly launched
+browser (a 50ms deadline was tried on purpose and *passed*), while the failures had
+zero replies in 5s. And it is not the context state: I added `state` to the message,
+then measured that an `OfflineAudioContext` is `suspended` until `startRendering` —
+which the page calls *after* the barrier — so the field was always `suspended` and
+diagnosed nothing. Added, measured, removed — an added diagnostic is a
+claim, and it has to survive being measured like any other. The deadline stayed at 5s: raising a budget whose variable has been
+measured not to be the problem is cargo-culting with a stopwatch.
+
+**What is left.** The remaining suspicion is the audio service — a separate Chromium
+utility process — in a container with no sound device. The one untried lever is a
+full Chromium (`--headless=new`) instead of the legacy `chrome-headless-shell`,
+which is the only browser installed here (spel's cache has no full build), so it
+needs a download to test. No retry was added, deliberately: a gate that re-runs its
+own failures cannot be trusted to fail. What the gate *can* do is what it now does —
+fail loudly, name the check, count the unanswered polls, and truncate visibly, with
+`DSP-T6` and the coverage reading saying which checks never ran.
+
+---
+
 ## HANDOFF
 
 **Done:** every workstream of `PLAN.md` sections 1–6.

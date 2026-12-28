@@ -8,7 +8,7 @@ How to run the `omkamra.dsp` tests on the JVM/interpreter and in the browser
 > testbed endpoints, and the counts below are that baseline's, and the endpoint
 > catalogue has since been rebuilt around `hosts/browser.cljs` (P14) and extended
 > with the pool worklet (H1, steps 5a–5c). The entrypoints that matter today are
-> `omkamra.dsp.tests.suite/{run-jvm,run-browser,run-everything,parity}`, with the
+> `omkamra.dsp.tests.suite/{run-all!,run-jvm,run-browser,parity}`, with the
 > browser suite behind `omkamra.dsp.harness.browser/run!`. Reconciling this file is
 > part of `PLAN.md` §7 (P16); until then, treat
 > [`../20261227-completion/PHASES.md`](../20261227-completion/PHASES.md) as the live
@@ -31,7 +31,10 @@ below evaluates in it.
 | `src/omkamra/dsp/harness/testbed.clj` | On-demand HTTP endpoints: `source`, `wasm-source`, `wasm-metadata`, and `plan`. |
 | `src/omkamra/dsp/harness/browser.clj` | Clojure-side browser driver (spel + `:on-demand-http`). |
 | `src/omkamra/dsp/harness/fixtures.clj` | Shared `dsp/defn` fixtures and measuring helpers the tests use. |
-| `src/omkamra/dsp/tests/suite.clj` | Requires every test namespace; `run-jvm` runs the language suite, `run-browser` the browser suite, `run-everything` both at once. |
+| `src/omkamra/dsp/tests/suite.clj` | Requires every test namespace; `run-all!` is the gate (the JVM suite and the page, reported as three target verdicts), and `run-jvm` / `run-browser` are the halves alone. |
+| `src/omkamra/dsp/harness/suites.clj` | Which checks and namespaces each target owns, as data, and the reading that says no check went missing (`coverage`). |
+| `src/omkamra/dsp/harness/suites/{jvm,js,wasm}.clj` | The three target suites' nREPL entrypoints: `run!` in each. |
+| `src/omkamra/dsp/harness/budgets.edn` | The performance/allocation budgets, separate from the semantic tests (`bench/check-budgets!`). |
 | `src/omkamra/dsp/synth.cljc` | The synth description and the pure-data runtime configuration (P10). |
 | `src/omkamra/dsp/synth/pool.cljc` | Preallocated voices, allocation/stealing, the note lifecycle, block rendering. |
 | `src/omkamra/dsp/synth/bundle.cljc` | The world-independent bundle: a description → artifact + runtime configuration (D95). |
@@ -65,43 +68,54 @@ with the `:executable-path` option if needed.
 
 ---
 
-## Everything at once
+## The gate
 
-The JVM suite and the browser suite are independent — one needs no browser, the
-other no test image — so `run-everything` starts each in its own future and reports
-once both are done:
+`run-all!` is the gate. The JVM suite and the browser suite are independent — one
+needs no browser, the other no test image — so the JVM suite runs in a future while
+the page runs in this thread, and the two are reported as three target verdicts:
 
 ```clojure
 (require '[omkamra.dsp.tests.suite :as suite])
-(suite/run-everything)
-;; prints the JVM suite's own report under a header, then:
-;;   === browser: 52/52 checks passed (75.9s total) ===
-;;   === all green ===
-;; => {:jvm {:test 275, :pass 2532, :fail 0, :error 0, :type :summary, :passed? true}
-;;     :browser {:passed 52, :total 52, :results [...], :failures [], :passed? true}
-;;     :passed? true, :seconds 75.9, :failures []}
+(suite/run-all!)
+;;   === jvm suite: 372 tests, 3330 assertions, 0 failures, 0 errors, no budgets configured (72.1s total) ===
+;;   === page: 69/69 checks passed (75.5s) ===
+;;   === js verdict: 48/48 rows passed, no budgets configured ===
+;;   === wasm verdict: 51/51 rows passed, no budgets configured ===
+;;   === shared: 1/1 rows passed, no budgets configured ===
+;;   === parity: 341 cases, 0 gaps (complete) ===
+;;   === suite coverage: 69 checks, js 17, wasm 20, shared 31, umbrella 1, 0 unowned ===
+;;   === all three targets green (80.2s) ===
+;; => {:suites {:jvm {...} :js {...} :wasm {...}} :shared {...} :browser {...}
+;;     :parity {...} :coverage {...} :passed? true :seconds 80.2 :failures []}
 ```
 
-The two halves are reported as their runners returned them — `run-jvm`'s
-`clojure.test` summary and `run-browser`'s (that is `browser/run!`'s) result, each
-carrying `:passed?` — so a half can be run and read on its own with the same
-keys it has inside the whole. The top level adds what is about the two together:
-`:passed?`, `:seconds`, and `:failures` as `[half name detail]` for every failure
-either half reported. A half that never finished appears as
-`{:timeout true :passed? false}`.
+The two browser verdicts are partitions of **one** page run, not two runs:
+`omkamra.dsp.harness.suites` says which checks each target owns, the shared checks
+belong to both, and running each arm's own selection would run 100 rows to cover 69
+checks in three browsers — for verdicts the one result already contains. Each
+verdict is three arms: the rows it owns (`suites/arm-result`), a coverage reading
+(a check no target owns, a check claimed twice, or a needle that names nothing
+fails it), and the target's budgets, which report `no budgets configured` until
+`budgets.edn` has entries. A *run-level* page failure appears as `[:page …]`,
+because it belongs to no arm's rows. `:browser` is the whole page result, for a
+later reading (`parity`, `case-rows`, `check-names`).
 
-Use it before a commit, or after a change that touches both a target and the
-harness. The two halves overlap, so `:seconds` is the slower half's wall clock rather
-than the sum; the JVM half's output is captured and printed after both finish, so the
-two reports never interleave. `:timeout` (ms, default 30 minutes) bounds the wait for
-*each* half — a half that never finishes appears as `{:timeout true}` rather than
-hanging the call.
+`run-all!`'s `:timeout` bounds the JVM half's wait and `:run-timeout` the page run
+(the bound that matters when a check hangs rather than fails). A half that never
+finishes is reported as a failure, not hung on.
 
-`:only` is passed to the browser half, so a single case can be checked there while
-the whole JVM suite still runs:
+The halves are still there, and worth reaching for on their own:
 
 ```clojure
-(suite/run-everything {:only ["call-int-led"]})
+(suite/run-jvm)                 ; => {:test 372, :pass 3330, :fail 0, :error 0, :passed? true}
+(suite/run-browser)             ; the page alone
+(suite/run-browser {:only ["call-int-led"]})   ; narrowing lives here, not in the gate:
+                                ; a narrowed page run has no whole partition to read
+
+;; One target on its own, narrowed to its own checks — what to run while iterating
+;; on that target:
+((get suite/suite-entrypoints :js))
+;;   === js suite: 48/48 checks passed, no budgets configured (64.4s total) ===
 ```
 
 The tooling suite (`omkamra.dev.tools-test`) is deliberately *not* part of this: it

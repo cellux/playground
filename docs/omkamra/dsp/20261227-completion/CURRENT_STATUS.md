@@ -30,10 +30,17 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
   - **F (F0–F5):** Voice fusion deployed through pool, instrument, lanes, and worklets.
   - **H2–H5:** Post-mix bus lanes/shared (`D67`), per-channel lane (`D68`), stateless fused slot identity (`D70`), array fields in arrays of records (`D71`).
   - **Standard library:** 9 `.cljc` modules (`src/omkamra/dsp/library/*.cljc`, 809 lines) complete with no stubs.
-- **Last recorded test run** (2026-12-28):
-  - JVM: **352 tests / 3,246 assertions / 0 failures / 0 errors**, over 28 test
+- **Last recorded test run** (2026-12-30):
+  - JVM: **372 tests / 3,330 assertions / 0 failures / 0 errors**, over 29 test
     namespaces
   - Browser: **69/69 checks**
+  - Target verdicts (`run-all!`, the gate since `D133`): **JVM 372 tests,
+    JavaScript 48/48 rows, Wasm 51/51 rows, shared 1/1**, 341 parity cases with 0
+    gaps, and the partition reading total (69 checks: js 17, wasm 20, shared 31,
+    umbrella 1, none unowned) — 80s, against 146s for the same verdicts run as
+    three page runs. `run-everything` was folded into it: with the browser verdicts
+    read out of one page run the two calls cost the same, and one gate is one
+    answer.
   - Parity: **217 cases, 0 gaps** (the parity table counts the *catalog*'s cases;
     the vectors' 61 swept cases and 20 refusals are separate tables with their own
     checks, so adding one cannot quietly change what the quoted 217 means)
@@ -42,10 +49,20 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
   per slice. What H1's acceptance list still has unchecked is in the handoff at
   the end of [`DIARY.md`](DIARY.md).
 - **Not yet done:**
-  - **P16** — three-target nREPL suites (JVM, JS, Wasm) over shared
-    comparison/vectors, precision-aware `NaN`/`-0.0` diff reports, EDN perf/alloc
-    budgets, the worklet-isolate CDP zero-allocation check, and the reconciliation
-    of these documents.
+  - **P16** — in, except three items:
+    - the shared `.cljc` modules (**done**): one comparator, the systematic
+      operator vectors and the refusal table;
+    - the three nREPL target suites (**done**, `run-all!` as the gate) and the
+      document reconciliation (**done**);
+    - the budget **sensors** (**open**): `budgets.edn` and `check-budgets!` are in
+      place and every suite carries the arm, but no sensor measures anything, so
+      every run reports "no budgets configured";
+    - the **worklet-isolate CDP** zero-allocation check and its `R5` negative
+      control (**open**);
+    - the **testbed dedup** (**open**): 25 `createObjectURL` sites in
+      `testbed.cljs` plus 4 in `hosts/browser.cljs`, and 5
+      `WebAssembly.instantiate` sites, against `PLAN.md` §7's "~12 duplicated
+      blob-URL and compile-and-instantiate wrappers".
 
 ---
 

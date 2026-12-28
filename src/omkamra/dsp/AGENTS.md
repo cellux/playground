@@ -66,8 +66,14 @@ Hosting a voice or a synth:
 
 Checks, fixtures, and measurement:
 
-- `omkamra.dsp.tests.suite` — the entrypoints: `test-namespaces`, `run-jvm`,
-  `run-browser`, and the combined gate `run-everything`, plus `parity`.
+- `omkamra.dsp.tests.suite` — the entrypoints. The gate is `run-all!`: the JVM
+  suite and the page run once each, read as three target verdicts
+  (`omkamra.dsp.harness.suites.{jvm,js,wasm}`) plus `parity` and the coverage
+  reading. `run-jvm` and `run-browser` are the halves on their own, `parity` the
+  four-target table, and `suite-entrypoints` the per-target narrowed runs, by id.
+- `omkamra.dsp.harness.suites` — which checks and namespaces each target owns,
+  the reading over a run (`coverage`, `arm-result`, `suite-coverage`), and each
+  arm's budget targets. A target's membership is data here and nowhere else.
 - `omkamra.dsp.harness.browser` — open the testbed and run checks, all of them or a
   selection (`run!`), time the browser hosts (`bench!`), and read a result
   (`check-names`, `coverage`, `parity`, `failures`, `assert-passed!`).
@@ -97,9 +103,12 @@ Checks, fixtures, and measurement:
 
 ## Running things here
 
-- `omkamra.dsp.tests.suite/run-everything` is the gate, and it is the JVM suite
-  plus the browser suite; the repository-wide [`RULES.md`](../../../RULES.md) is what a
-  change owes them.
+- `omkamra.dsp.tests.suite/run-all!` is the gate: the JVM suite plus the browser
+  suite, reported as three target verdicts (JVM, JavaScript, Wasm) with their
+  budgets and the parity table — around 80s, because the two browser verdicts are
+  partitions of one page run rather than runs of their own. The repository-wide
+  [`RULES.md`](../../../RULES.md) is what a change owes it. Narrowing a browser run
+  (`:only`) is `run-browser`'s: a narrowed page run has no whole partition to read.
 - The browser suite needs the testbed page build (`:omkamra.dsp.harness.testbed` in
   `shadow-cljs.edn`) and, for the pool checks, the `:omkamra.dsp.pool-worklet` ES
   module. That one is an `:esm` build served as assets, so changing

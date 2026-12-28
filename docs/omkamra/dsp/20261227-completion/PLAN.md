@@ -774,6 +774,20 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
     8-skipped-library-def comments/marks in `tests/equivalence.clj`,
     `TESTING.md`, and `PLAN.md`.
 - **Three target suites, all runnable via nREPL:**
+  **In** (`D132`): `omkamra.dsp.harness.suites` is the membership as data (each
+  target's checks as needles, the JVM suite's namespaces, the shared group, and the
+  one group no target owns), `omkamra.dsp.harness.suites.{jvm,js,wasm}/run!` are
+  the entrypoints, and `omkamra.dsp.tests.suite/run-all!` runs them. Two things
+  the plan did not say: the partition is *read* rather than asserted
+  (`suites/coverage` reports a check no target owns, a check claimed twice, and a
+  needle left naming nothing; the gate fails on either), and
+  the browser suites are *partitions of one page run* — the shared checks are 31 of
+  a browser suite's 48 or 51 rows, so running each arm's own selection runs 100
+  rows to cover 69 checks and needs three browsers, for verdicts the one result
+  already contains. `run-all!` is 80s where three page runs were 146s. Budgets are
+  wired as an arm per suite (`bench/check-budgets!`), with `budgets.edn` empty and
+  every suite reporting "no budgets configured"; a configured budget whose sensor
+  is missing fails.
   - **Shadow build wiring:** `suites/js` and `suites/wasm` **reuse the existing
     `:omkamra.dsp.harness.testbed` Shadow build** via a suite-selector hook
     (no new Shadow builds for P16; only H1 adds the `:audio-worklet` build,
@@ -793,12 +807,23 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
      lifecycle, H1 Wasm pool worklet (mono + stereo), Wasm static +
      worklet-isolate CDP zero-alloc check.
   - **Umbrella & parity ownership:** keep
-    `omkamra.dsp.tests.suite/{run-jvm,run-browser,run-everything,parity}` as
-    compatibility wrappers (plus `run-all!` calling all 3 target suites).
+    `omkamra.dsp.tests.suite/{run-jvm,run-browser,parity}` as compatibility
+    wrappers, with `run-all!` as the gate. **Revised** (`D133`): the plan also
+    listed `run-everything` as a wrapper, and it is gone — once the browser
+    verdicts became partitions of one page run, the two calls cost the same (78s
+    and 80s) and `run-all!` read strictly more from the same two halves, so a
+    second gate that differed only in the shape of its report was a choice nobody
+    needed to make.
     The 4-target **parity matrix** (`211` cases) and **number formatting**
     checks live in a shared cross-target runner invoked by `parity` /
     `run-all!`.
 - **Performance & allocation budgets (EDN, separate from semantic tests):**
+  **Partly in** (`D132`): `budgets.edn` exists in the documented schema, the
+  metric vocabulary is closed (an unknown metric fails), and `check-budgets!`
+  reports pass/warn/fail separately from the semantic tests, per target, with a
+  malformed entry, an unknown metric, a missing sensor and a sensor with no value
+  all reported as failures under `:fail`. Every suite carries the arm. No sensor
+  is written yet, so no budget is measured.
   - Store baseline thresholds in `src/omkamra/dsp/harness/budgets.edn` with
     schema `{:metric {:target {:limit <number> :mode <:fail | :warn>}}}`
     covering allocation bytes, latency, throughput, and explicit

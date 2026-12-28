@@ -39,6 +39,22 @@
 (defonce app-state (atom nil))
 (defonce ^:private last-results (atom nil))
 
+(def ^:private scope-reply-deadline
+  "How long a page waits for a reply from a worker or an AudioWorklet scope.
+
+  Neither runs in the page: a worker is its own thread and the AudioWorkletGlobalScope
+  lives in the audio service, a separate Chromium utility process. So a wait is
+  needed, and one place to keep it is better than five.
+
+  **5s is not the variable.** Measured: a live scope answers a `status` in tens of
+  milliseconds even in a freshly launched browser (a 50ms deadline was tried on
+  purpose and passed), while the one failure this suite has shown -- twice in ~13
+  full runs, both times the first worklet check of a run -- had no reply at all
+  within 5s, a hundred times the observed reply time. Raising this would buy
+  nothing; what the failure needs is to say how silent the scope was, which is why
+  the barrier counts the polls it sent and reports them."
+  5000)
+
 ;; Bound around a run to request a non-default Wasm math strategy.
 (def ^:dynamic *wasm-math* nil)
 
@@ -642,7 +658,7 @@
    (fn [resolve reject]
      (let [timeout (js/setTimeout
                     #(reject (js/Error. "worklet kernel did not become ready"))
-                    5000)]
+                    scope-reply-deadline)]
        (set! (.-onmessage (.-port node))
              (fn [event]
                (let [message (.-data event)]
@@ -660,7 +676,7 @@
    (fn [resolve reject]
      (let [timeout (js/setTimeout
                     #(reject (js/Error. "worklet reset was not acknowledged"))
-                    5000)]
+                    scope-reply-deadline)]
        (set! (.-onmessage (.-port node))
              (fn [event]
                (let [message (.-data event)]
@@ -708,7 +724,7 @@
                                  (clojure.core/fn [resolve reject]
                                    (let [timeout (js/setTimeout
                                                   #(reject (js/Error. "events did not reach the worklet"))
-                                                  5000)]
+                                                  scope-reply-deadline)]
                                      (set! (.-onmessage (.-port node))
                                            (clojure.core/fn [event]
                                              (when (= "events-ready" (.-type (.-data event)))
@@ -773,7 +789,7 @@
                                  (clojure.core/fn [resolve reject]
                                    (let [timeout (js/setTimeout
                                                   #(reject (js/Error. "events did not reach the worklet"))
-                                                  5000)]
+                                                  scope-reply-deadline)]
                                      (set! (.-onmessage (.-port node))
                                            (clojure.core/fn [event]
                                              (when (= "events-ready" (.-type (.-data event)))
@@ -2515,10 +2531,15 @@
                    (vreset! handle watch))))
         barrier (js/Promise.
                  (clojure.core/fn [resolve]
-                   (let [poll (js/setInterval
-                               (clojure.core/fn []
-                                 (.postMessage (.-port node) #js {:type "status"}))
-                               10)
+                   (let [polls (atom 0)
+                         ;; Asked once before the interval, so a failure can
+                         ;; always say how many requests went unanswered -- and so
+                         ;; the scope is asked as soon as the node exists rather
+                         ;; than a tick later.
+                         ask (clojure.core/fn []
+                               (swap! polls inc)
+                               (.postMessage (.-port node) #js {:type "status"}))
+                         poll (do (ask) (js/setInterval ask 10))
                          timer (js/setTimeout
                                 (clojure.core/fn []
                                   (js/clearInterval poll)
@@ -2527,8 +2548,17 @@
                                                               (.-type @last-message))
                                                 :lastQueued (when @last-message
                                                               (.-queuedEvents
-                                                               @last-message))}))
-                                5000)]
+                                                               @last-message))
+                                                ;; How many requests went
+                                                ;; unanswered is the measurement a
+                                                ;; failure here never had: the
+                                                ;; context's own state says nothing,
+                                                ;; because an offline context is
+                                                ;; `suspended` until
+                                                ;; `startRendering` -- and the scope
+                                                ;; is supposed to answer before that.
+                                                :polls @polls}))
+                                scope-reply-deadline)]
                      (set! (.-onmessage (.-port node))
                            (clojure.core/fn [event]
                              (let [message (.-data event)]
@@ -2598,11 +2628,14 @@
              {:failures (conj @failures
                               (str "the timeline was never queued: "
                                    (.-type answer)
-                                   " (the scope last answered "
-                                   (.-lastStatus answer)
-                                   " with " (.-lastQueued answer)
-                                   " events queued; "
-                                   (count messages) " were sent)"))}))))))
+                                   " ("
+                                   (if (.-lastStatus answer)
+                                     (str "the scope last answered "
+                                          (.-lastStatus answer) " with "
+                                          (.-lastQueued answer) " events queued")
+                                     (str "the scope never answered any of the "
+                                          (.-polls answer) " status polls"))
+                                   "; " (count messages) " events were sent)"))}))))))
 
 (defn- pool-worklet-arm
   "Render the scripted pool inside an AudioWorklet for `target`.

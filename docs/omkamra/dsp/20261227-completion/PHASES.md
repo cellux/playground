@@ -254,6 +254,20 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   a target lacks, unsafe paths, the three domain kinds, and the memory refusals —
   is data in the same module, its kinds are exactly `error/kinds` (checked, so a
   kind no refusal exercises fails the suite), and the page runs the 18 of 20 it can
-  reach while reporting the 2 it cannot. What remains is the rest of `PLAN.md` §7:
-  the three nREPL target suites over the testbed build, the EDN budgets, the
-  worklet-isolate CDP check, and this section's document reconciliation.
+  reach while reporting the 2 it cannot. The **three nREPL target suites are in
+  too**: `omkamra.dsp.harness.suites` holds each target's membership as data,
+  `omkamra.dsp.harness.suites.{jvm,js,wasm}` are the entrypoints, and
+  `tests.suite/run-all!` reads three verdicts out of one JVM suite and *one* full
+  page run — the browser verdicts are partitions of it, which is 80s instead of
+  146s. A verdict is the rows, a reading that none of them went missing
+  (`suites/coverage`), and the target's budgets; the budget arm is wired and
+  reports "no budgets configured" until `budgets.edn` has entries, and a
+  configured budget with no sensor fails rather than passes. What remains is the
+  rest of `PLAN.md` §7, three items: the budget **sensors** (the framework measures
+  nothing yet); the **worklet-isolate CDP** zero-allocation check and its `R5`
+  negative control; and the **testbed dedup**, which is the largest one — 25
+  `createObjectURL` sites in `testbed.cljs` (4 more in `hosts/browser.cljs`) and 5
+  `WebAssembly.instantiate` sites, against §7's "~12 duplicated wrappers". The two
+  *definitions* that bullet also named are already single-homed: `bounded-loop-definition`
+  lives in `testbed.clj` and the page fetches it over HTTP, and `lane-in-callee`
+  lives in the shared `harness/call_fixture.cljc`.

@@ -1,13 +1,30 @@
 (ns omkamra.dsp.tests.suite
-  "Every DSP test namespace, so one call still runs the whole language suite.
+  "Every DSP test, and the three target suites a release is decided on.
 
-  The suite is split by subject so a change can be checked against the part it
-  concerns. It is also one call when that is what you want, which is what this
-  namespace is for: require this, not the individual namespaces. `run-everything`
-  is the whole of it: these tests and the browser conformance suite, at once."
-  (:require [clojure.test :as test]
-            [omkamra.dsp.harness.browser :as browser]
+  Two shapes live here, and they answer different questions.
+
+  **The gate.** `run-all!` runs the JVM suite and the page *once each* and reports
+  three target verdicts: the JVM suite's, and the JavaScript and Wasm ones read as
+  partitions of that one page run. It is the call a change owes — a failure
+  anywhere is a failure, and each target's is named as its own. There is one gate,
+  deliberately: two calls that cost the same and differ only in the shape of their
+  report is a choice nobody should have to make (`D133`).
+
+  **The halves.** `run-jvm` is the JVM suite as a `clojure.test` summary and
+  `run-browser` is the browser conformance suite. They are what to reach for on
+  their own, and `run-browser` is where narrowing belongs (`:only` a case or a
+  check): a narrowed page run has no whole partition to read, so it is a half's
+  business rather than the gate's. `parity` is the four-target table.
+
+  `omkamra.dsp.harness.suites` is where each target's membership lives, and
+  `harness.suites.{jvm,js,wasm}/run!` run one target's own checks narrowed."
+  (:require [omkamra.dsp.harness.browser :as browser]
             [omkamra.dsp.harness.conformance :as conformance]
+            [omkamra.dsp.harness.suites :as suites]
+            [omkamra.dsp.harness.suites.browser :as suites.browser]
+            [omkamra.dsp.harness.suites.jvm :as suites.jvm]
+            [omkamra.dsp.harness.suites.js :as suites.js]
+            [omkamra.dsp.harness.suites.wasm :as suites.wasm]
             [omkamra.dsp.tests.automation]
             [omkamra.dsp.tests.combinators]
             [omkamra.dsp.tests.compare]
@@ -34,54 +51,44 @@
             [omkamra.dsp.tests.refusals]
             [omkamra.dsp.tests.sequencer]
             [omkamra.dsp.tests.source-reader]
+            [omkamra.dsp.tests.suites]
             [omkamra.dsp.tests.synth]
             [omkamra.dsp.tests.vectors]
             [omkamra.dsp.tests.wasm]))
 
 (def test-namespaces
-  "The namespaces `run-jvm` runs, in the order a failure is worth reading."
-  '[omkamra.dsp.tests.descriptor
-    omkamra.dsp.tests.debug
-    omkamra.dsp.tests.error
-    omkamra.dsp.tests.equivalence
-    omkamra.dsp.tests.linker
-    omkamra.dsp.tests.ir
-    omkamra.dsp.tests.interpreter
-    omkamra.dsp.tests.jvm
-    omkamra.dsp.tests.js
-    omkamra.dsp.tests.wasm
-    omkamra.dsp.tests.process
-    omkamra.dsp.tests.memory
-    omkamra.dsp.tests.composition
-    omkamra.dsp.tests.combinators
-    omkamra.dsp.tests.library
-    omkamra.dsp.tests.literals
-    omkamra.dsp.tests.numbers
-    omkamra.dsp.tests.optimize
-    omkamra.dsp.tests.conformance
-    omkamra.dsp.tests.compare
-    omkamra.dsp.tests.automation
-    omkamra.dsp.tests.modulation
-    omkamra.dsp.tests.synth
-    omkamra.dsp.tests.reference
-    omkamra.dsp.tests.refusals
-    omkamra.dsp.tests.sequencer
-    omkamra.dsp.tests.source-reader
-    omkamra.dsp.tests.vectors
-    omkamra.dsp.tests.harness])
+  "The namespaces the JVM suite runs, in the order a failure is worth reading.
+
+  The list itself is `omkamra.dsp.harness.suites/jvm-namespaces`: the membership
+  belongs with the other targets' memberships, not with the runner. This name
+  stays because it is what callers and documentation already use."
+  suites/jvm-namespaces)
+
+(def suite-entrypoints
+  "Each target's own `run!`, by suite id.
+
+  `run-all!` reads its verdicts out of one page run and never calls these. They are
+  here because a target's narrowed run is what to reach for when iterating on that
+  target, and because requiring this namespace should put them in reach — a suite
+  you cannot find is a suite nobody runs."
+  {:jvm suites.jvm/run!
+   :js suites.js/run!
+   :wasm suites.wasm/run!})
 
 (defn run-jvm
   "Run every DSP test namespace and return the result.
 
   `clojure.test`'s summary in its own vocabulary — `:test`, `:pass`, `:fail`,
   `:error` — plus `:passed?`: a half answers in the same shape whichever half it
-  is, so `run-everything` reports each as it came instead of reshaping it.
+  is, so a caller reports each as it came instead of reshaping it.
 
   This is the half that needs neither a browser nor a dev server. The other half
-  is `run-browser`, and `run-everything` runs both."
+  is `run-browser`, and the gate that runs both is `run-all!`. It is
+  `omkamra.dsp.harness.suites.jvm` with its verdict peeled off, so the JVM suite's
+  budget arm runs here too: a suite that checked its budgets and a half that did
+  not would be two answers to one question."
   []
-  (let [{:keys [fail error] :as summary} (apply test/run-tests test-namespaces)]
-    (assoc summary :passed? (and (zero? (or fail 0)) (zero? (or error 0))))))
+  (:result (suites.jvm/run!)))
 
 (defn run-browser
   "Run the browser conformance suite and return `browser/run!`'s result.
@@ -129,71 +136,133 @@
   [half]
   (if (= ::timeout half) {:timeout true :passed? false} half))
 
-(defn run-everything
-  "Run everything that can run here, and report it once.
+(defn coverage-failures
+  "A coverage reading as `[[half name detail] ...]`, empty when it adds up.
 
-  The JVM suite and the browser conformance suite are independent — one needs a
-  browser and a dev server, the other neither — so they run in two futures and the
-  report waits for both. The tooling suite (`omkamra.dev.tools-test`) is deliberately
-  *not* here: it reloads namespaces, which would race the tests it ran beside.
+  `run-all!`'s whole-run reading is where the partition is checked, and this is
+  what it reports when it does not add up: a check no target owns, a check claimed
+  twice, or a needle that names nothing is a failure with the reading in its
+  detail, not a statistic. The per-arm verdicts read their own subset the same way
+  (`omkamra.dsp.harness.suites.browser/verdict`)."
+  [half coverage]
+  (when-not (:total? coverage)
+    [[half "suite coverage"
+      (str "unowned " (pr-str (:unowned coverage))
+           ", doubled " (pr-str (:doubled coverage))
+           ", stale " (pr-str (:stale coverage)))]]))
+
+(defn run-all!
+  "Run the three target suites, each with its own verdict, plus what none owns.
+
+  This is the gate: the JVM suite and the page run *once each*, and read as three
+  target verdicts — each with its own rows, its own coverage reading and its own
+  budgets, reported whether or not the others passed. That is the question a
+  release is decided on, and `omkamra.dsp.harness.suites` is where each target's
+  share of the page is defined.
 
   Options:
 
-  - `:timeout` milliseconds to wait for each half (default 30 minutes). A half that
-    never finishes is reported, not hung on;
-  - `:only`    passed to the browser half, so a single catalog case can be checked
-    there while the whole JVM suite still runs (see
-    `omkamra.dsp.harness.browser/run!`).
+  - `:timeout`     milliseconds to wait for the JVM suite (default 30 minutes); the
+    page run's readiness timeout is spent inside its own 60s default;
+  - `:run-timeout` milliseconds the page run itself may take (default 120000), the
+    bound that matters when a check hangs rather than fails.
 
-  The report is two halves and a verdict:
+  **One page run, three verdicts.** The two browser arms are *partitions* of one
+  full run, not two runs of it, because the checks they hold in common are most of
+  them: the shared group is 31 of a browser suite's 48 or 51 rows, and a full run
+  is 69. Running each arm's own selection would run 100 rows to cover 69 checks,
+  take 100 rows' worth of wall clock, and need three browsers — for verdicts that
+  the one result already contains. `suites/arm-result` reads each arm's share out,
+  and `suites.browser/verdict` makes the same verdict from it that `run!` makes
+  from a run of that arm alone.
 
-  - `:jvm`     `run-jvm`'s result, as it came;
-  - `:browser` `run-browser`'s result, as it came. Both halves answer `:passed?`,
-    so neither has to be interpreted here to be placed;
-  - `:passed?`, `:seconds` and `:failures`   the two together: whether everything
-    passed, how long the whole thing took, and every failure either half reported
-    as `[half name detail]` so one call answers what went wrong where.
+  The JVM suite still runs in a future: it needs no browser, so it costs nothing
+  to overlap, and its 75 seconds disappear into the page run's 80.
 
-  A half carries `:timeout true` — and `:passed? false` — when it did not finish."
-  ([] (run-everything {}))
-  ([{:keys [timeout only] :or {timeout 1800000}}]
+  The report:
+
+  - `:suites`    `{:jvm … :js … :wasm …}`, each suite's own verdict;
+  - `:shared`    the umbrella arm's verdict — the checks no target owns, read out
+    of the same page run;
+  - `:parity`    the four-target table over that run, which is where the shared
+    matrices are, so reading it needs no run of its own;
+  - `:browser`   the whole page run, as `browser/run!` returned it — the arms are
+    shares of it, so the result itself is what to feed a later reading
+    (`parity`, `case-rows`, `check-names`);
+  - `:coverage`  the partition read over the whole run: every check in exactly one
+    group and no needle stale. This is where the totality claim is checked;
+  - `:passed?`, `:seconds`, `:failures`   the summary: the page's own outcome, every
+    suite's verdict, and every failure as `[suite name detail]` from whichever arm
+    it came from. A run-level page failure is reported as `[:page …]`: it belongs to
+    no arm's rows, and three verdicts making the same claim about it would be three
+    reports of one thing."
+  ([] (run-all! {}))
+  ([{:keys [timeout run-timeout] :or {timeout 1800000}}]
    (let [started (System/nanoTime)
-         ;; `run-tests` reports through `*test-out*`, which it may bind to `*out*`
-         ;; of its own accord, so capture both: the suite must not interleave its
-         ;; output with the browser half's.
-         jvm-output (java.io.StringWriter.)
-         jvm (future (binding [test/*test-out* jvm-output
-                               *out* jvm-output]
-                       (run-jvm)))
-         browser (future (browser/run! (cond-> {} only (assoc :only only))))
+         jvm (future (suites.jvm/run!))
+         page-started (System/nanoTime)
+         page (browser/run! (cond-> {} run-timeout (assoc :run-timeout run-timeout)))
+         page-seconds (/ (double (- (System/nanoTime) page-started)) 1.0e9)
          jvm (reported-half (deref jvm timeout ::timeout))
-         browser (reported-half (deref browser timeout ::timeout))]
-     (println "=== DSP JVM suite ===")
-     (print (str jvm-output))
+         arm (fn [suite-id]
+               (suites.browser/verdict suite-id page (suites.browser/budgets suite-id)))
+         suite-verdicts {:jvm jvm :js (arm :js) :wasm (arm :wasm)}
+         shared (arm :umbrella)
+         coverage (suites/coverage (browser/check-names page))
+         parity (parity page)
+         page-failures (filterv (fn [row] (suites/non-check-row? (:name row)))
+                                (:results page))
+         ;; A timed-out half has no failures to report, so it is named as itself.
+         failures (into (vec (mapcat (fn [[suite-id verdict]]
+                                       (if (:failures verdict)
+                                         (:failures verdict)
+                                         [[suite-id "(timed out)" nil]]))
+                                     suite-verdicts))
+                        (concat
+                         (:failures shared)
+                         (mapv (fn [row] [:page (:name row) (:detail row)]) page-failures)
+                         (coverage-failures :suites coverage)
+                         (when-not (:passed? parity)
+                           ;; Parity has two ways to fail: a gap, or the run it read
+                           ;; not passing. Naming the wrong one sends a reader
+                           ;; looking for a target that is not behind.
+                           [[:parity (if (seq (:gaps parity))
+                                       "(a case did not reach a target)"
+                                       "(the run parity read did not pass)")
+                             (pr-str (:gaps parity))]])))
+         report {:suites suite-verdicts
+                 :shared shared
+                 :browser page
+                 :parity parity
+                 :coverage coverage
+                 :passed? (and (true? (:passed? page))
+                               (true? (:passed? shared))
+                               (true? (:total? coverage))
+                               (true? (:passed? parity))
+                               (every? true? (map :passed? (vals suite-verdicts))))
+                 :seconds (/ (double (- (System/nanoTime) started)) 1.0e9)
+                 :failures failures}]
+     (println (format "=== page: %s/%s checks passed (%.1fs) ==="
+                      (:passed page) (:total page) page-seconds))
+     (doseq [[suite-id verdict] (sort-by (comp name key) (dissoc suite-verdicts :jvm))]
+       (println (format "=== %s verdict: %s/%s rows passed, %s ==="
+                        (name suite-id) (get-in verdict [:result :passed])
+                        (get-in verdict [:result :total]) (:detail (:budgets verdict)))))
+     (println (format "=== shared: %s/%s rows passed, %s ==="
+                      (get-in shared [:result :passed]) (get-in shared [:result :total])
+                      (:detail (:budgets shared))))
+     (println (format "=== parity: %s cases, %s gaps (%s) ==="
+                      (:cases parity) (count (:gaps parity))
+                      (if (:passed? parity) "complete" "INCOMPLETE")))
+     (println (format "=== suite coverage: %s checks, js %s, wasm %s, shared %s, umbrella %s, %s unowned ==="
+                      (:checks coverage)
+                      (get-in coverage [:groups :js]) (get-in coverage [:groups :wasm])
+                      (get-in coverage [:groups :shared]) (get-in coverage [:groups :umbrella])
+                      (count (:unowned coverage))))
+     (doseq [[suite-id name detail] failures]
+       (println (str "  " suite-id ": " name (when detail (str ": " detail)))))
+     (println (format "=== %s (%.1fs) ==="
+                      (if (:passed? report) "all three targets green" "FAILED")
+                      (:seconds report)))
      (flush)
-     (let [failures (into (if (:timeout browser)
-                            [[:browser "(timed out)" nil]]
-                            (mapv (fn [failure] [:browser (:name failure) (:detail failure)])
-                                  (:failures browser)))
-                          ;; clojure.test reports a failure by printing it, and
-                          ;; that output is directly above; naming the half is the
-                          ;; honest summary rather than a detail to go looking for.
-                          (when-not (:passed? jvm)
-                            [[:jvm "(the suite failed)" "see the suite output above"]]))
-           report {:jvm jvm
-                   :browser browser
-                   :passed? (and (true? (:passed? jvm)) (true? (:passed? browser)))
-                   :seconds (/ (double (- (System/nanoTime) started)) 1.0e9)
-                   :failures failures}]
-       (when-not (:passed? jvm)
-         (println "=== jvm: failed (see the suite output above) ==="))
-       (println (if (:timeout browser)
-                  "=== browser: timed out ==="
-                  (format "=== browser: %s/%s checks passed (%.1fs total) ==="
-                          (:passed browser) (:total browser)
-                          (:seconds report))))
-       (doseq [[half name detail] failures]
-         (println (str "  " half ": " name (when detail (str ": " detail)))))
-       (println (format "=== %s ===" (if (:passed? report) "all green" "FAILED")))
-       (flush)
-       report))))
+     report)))

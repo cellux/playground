@@ -1,0 +1,22 @@
+;; Performance and allocation budgets, deliberately separate from the semantic
+;; tests: a suite says whether the DSP is *right*, this file says whether it is
+;; cheap enough, and a number that fails here is not a wrong answer.
+;;
+;; The shape is metric -> target -> spec:
+;;
+;;   {:metric {:target {:limit <number> :mode :fail | :warn}}}
+;;
+;; `:mode` defaults to `:fail`; `:warn` records a breach without failing a run.
+;; `omkamra.dsp.harness.bench/check-budgets!` reads it, asks each target's sensor
+;; for the metric, and reports pass/warn/fail. The metrics a target can be held
+;; to are the ones in `bench/budget-metrics`: allocation bytes, latency,
+;; throughput, and the worst-case-work counters a well-behaved host has to stay
+;; under (`:max-frames`, `:max-voices-active`, `:max-events-per-block`,
+;; `:max-loop-iterations`, `:steal-count`, `:drop-count`,
+;; `:containment-resets`).
+;;
+;; No budget is configured yet. That is a visible state rather than an absent
+;; one: `check-budgets!` says so, the target suites each carry the arm, and any
+;; entry added below fails until a sensor exists to measure it — a budget with
+;; nothing behind it must not pass.
+{}

@@ -97,3 +97,68 @@ the namespace that uses it, because a data reader's Var is resolved but not load
 by the reader. The tag is not needed for a *source string* that both worlds compile
 — SCI and the JVM reader each read the text the same way — only for a definition
 that is a value in a shared table.
+
+## DSP-T5 — a suite's needle must be the page's *selection* name, not the name of the row it produces
+
+**Symptom:** a suite reports `selection: no check or case matched: ["instance
+independence (js)"]` — for a needle that looks exactly like a check in a full run's
+output — and the coverage reading calls that needle stale. The checks it names look
+present in `browser/check-names` of any full run.
+
+**Cause:** the page has two vocabularies. A check is *selected* by the string in
+its `(selected? selection "…")` — 49 of them — and it *produces* result rows whose
+names carry a target suffix ("instance independence (js)", "Squint AudioWorklet
+adapter"). `selected?` matches a needle against the selection names and the
+coverage reading matches it against the produced names, so a needle taken from the
+output of a full run matches the reading and *not* the selection: the page builds
+no check and reports an unmatched needle.
+
+**Remedy:** write the needle from the page's own `selected?` string — the check's
+name, not its rows' — and put a check that produces both targets' rows in the
+shared group, because one selection name then means one check. `suites/coverage`
+reports both directions on every run, which is how this was caught and is why a
+needle change is never just a string edit.
+
+## DSP-T6 — a check that throws aborts the page run, and a silent worklet scope is what it looks like
+
+**Symptom:** `run-all!` prints `=== page: 28/29 checks passed ===` and fails with
+`[:page "browser suite" "the js mono pool worklet reported: [\"the timeline was never
+queued: timeout (the scope never answered any of the N status polls; 5 events were
+sent)\"]"]`, and each arm's coverage reading names five or six needles as stale.
+Nothing says "40 checks did not run".
+
+**Cause, in two parts.**
+
+1. The page's check chain is one promise chain; a check that rejects takes the
+   chain's `catch`, which reports the failure *and* returns the rows collected so
+   far. A truncated run therefore hides in its counts: `28/29` is a pass rate over
+   what ran, and the missing checks are not failures — they are absent.
+2. The worklet check's own failure is *silence*, not slowness: it creates an
+   `AudioWorkletNode`, posts its events, and polls the node's port for a `status`
+   every 10ms for 5s waiting for the scope to confirm. The message counts the
+   requests that went unanswered, so `the scope never answered any of the N status
+   polls` means the `AudioWorkletGlobalScope` never ran — as opposed to answering
+   late, which the same message reports as `the scope last answered <type> with N
+   events queued`.
+
+**What it is not** (measured, so nobody has to re-derive it): `/dev/shm` peaked at
+**0MB of 64MB** across two full runs (Chromium uses memfd, not the tmpfs), peak
+chrome processes 8, minimum free memory 3.9GB — so neither the small `/dev/shm` nor
+memory pressure is the cause. And it is **not the deadline**: a live scope answers in
+tens of milliseconds even in a freshly launched browser (a 50ms deadline was tried
+deliberately and passed), while the failures had no reply at all within 5s — a
+hundred times the observed reply time. The context's own `state` is not evidence
+either: an `OfflineAudioContext` is `suspended` until `startRendering`, which the
+page calls *after* the barrier, so the state is always `suspended` at that point.
+
+**Remedy:** read the coverage reading, not the row count — `:stale` names the
+needles whose checks never ran, which is the only place the run says so; the counts
+("28/29", "0 unowned") are computed over the rows that survived and cannot show an
+absence by themselves. For the worklet silence itself there is no fix from inside
+the harness: the remaining suspicion is the audio service — a separate Chromium
+utility process — in a container with no sound device, and the one untried lever is
+a full Chromium (`--headless=new`) instead of the legacy `chrome-headless-shell`,
+which is not installed here. Operationally: `pkill -f "[c]hrome-headless"` between
+runs (observed to clear it twice), and treat the failure as *loud but not a
+regression* — it names the check, counts the unanswered polls, and appears on the
+first worklet check of a run.

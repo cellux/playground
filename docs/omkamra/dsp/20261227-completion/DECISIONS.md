@@ -1119,3 +1119,82 @@ those) and not a *value* in a plan (those travel from the JVM), but a definition
 written in a shared `.cljc` table and compiled by both worlds. The table's
 definitions now carry the tag, `vectors.cljc` requires `omkamra.dsp.readers` for
 it, and `DSP-T4` records the trap.
+
+## D132 — a suite is a partition of one page run, not a run of its own (P16)
+
+`run-all!` is the release read: three target suites, each with its own verdict.
+What a suite *is* turned out to have two parts, and the second one was not obvious.
+
+**The membership is data, and the partition is read rather than asserted.** No
+target owned a check before this: the page ran one flat list and the JVM suite ran
+one flat list of namespaces. `omkamra.dsp.harness.suites` now holds each target's
+checks as *needles*, the JVM suite's namespaces, the shared group, and the one
+group no target owns — and `suites/coverage` reads a run against it, reporting a
+check no group claims, a check two groups claim, and a needle that names nothing.
+`run-all!` fails on either. That is the
+`structural-forms` pattern from `D127` again: a partition that nothing checks is a
+claim, and this one is checked against the page's real vocabulary both statically
+(a recorded list in `tests/suites.clj`) and live (every gate run).
+
+**The browser verdicts are partitions of one page run.** The plan says each suite
+is its own nREPL entrypoint and that they share the comparison and vector modules;
+it does not say they must each *run* the page. They should not: the shared checks
+are 31 of a browser suite's 48 or 51 rows, so running each arm's own selection runs
+100 rows to cover 69 checks and needs three browsers, for verdicts the one result
+already contains. `run-all!` runs the JVM suite in a future and the page **once**,
+then reads each arm's share out with `suites/arm-result` and makes the same verdict
+`suites.browser/verdict` makes from a run of that arm alone. Measured: **80.2s**
+against **146.4s** for the same three verdicts, with the JVM arm's 72s hidden under
+the page's 75s. The narrowed entrypoints stay — `suite-entrypoints` — because
+iterating on one target should not pay for the other's rows.
+
+**A verdict has three arms, and the page's own failure belongs to none of them.**
+The rows, the coverage reading, the budgets. A *run-level* failure — the page
+reports its own trouble as a row named `"selection"` or `"browser suite"` — is in no
+arm's rows, which is deliberate: three verdicts each claiming the same page failure
+would be three reports of one thing, so `run-all!` reports it as `[:page …]` and
+requires the page's own `:passed?`. A verdict is also not dragged down by a row
+another arm owns: `:js` is the JavaScript target's answer, and an arm that failed
+on Wasm rows would answer "is this target releasable?" with somebody else's answer.
+
+**Budgets are wired as an arm, deliberately empty.** `budgets.edn` exists in the
+plan's schema, the metric vocabulary is closed, and `check-budgets!` reads
+pass/warn/fail per target separately from the semantic tests. No sensor is written
+yet, and a configured budget whose sensor is missing **fails** rather than passes:
+a budget nothing measures must not look like a budget that held. So every suite
+reports "no budgets configured" today, which is a state that says itself rather
+than an arm that quietly does nothing.
+
+Two things the first live runs taught, both now traps. The needles have to be the
+page's *selection* names, and the page's selection names are not the names its
+checks *produce* — `"instance independence"` selects a check whose rows are
+`"instance independence (js)"` and `"(wasm)"`; a needle written from the result
+names is a needle that selects nothing, and the page said so (`DSP-T5`). And a
+check that throws **aborts the whole page run**: the first `run-all!` produced 29
+rows with a `[:page …]` failure, and what surfaced the missing 27 was the per-arm
+stale-needle reading, not the row count (`DSP-T6`).
+
+## D133 — one gate, and the halves (P16)
+
+`run-everything` is gone, one turn after `D132` argued for keeping it. That
+argument was about cost: `run-everything` was the cheap gate (78s) and `run-all!`
+the expensive release read (146s), because each browser suite ran its own page.
+`D132`'s partition removed the difference — one page run, three verdicts, 80s — and
+with it the argument. Two calls that cost the same and differ only in the shape of
+their report is a choice nobody should have to make, so there is one gate:
+
+- **`run-all!` is the gate.** The JVM suite in a future, the page once, three target
+  verdicts, `parity`, and the coverage reading. It gained what only
+  `run-everything` had and a reader would miss: `:browser` is the whole page result
+  (the arms are shares of it, so the result itself is what a later reading wants),
+  and `:run-timeout` passes through to the page run.
+- **The halves stay.** `run-jvm` and `run-browser` are how a half is run and read on
+  its own, and `run-browser` is where `:only` narrowing belongs. That is the honest
+  division: a narrowed page run has no whole partition to read, so narrowing is a
+  half's business and never the gate's. `parity`, `test-namespaces` and
+  `suite-entrypoints` are unchanged.
+
+This revises `PLAN.md` §7, which listed `run-everything` among the compatibility
+wrappers to keep. The plan was written before the partition made the two calls
+equal in cost; keeping the name for the plan's sake would have been keeping a
+duplicate to honour a sentence.

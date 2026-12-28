@@ -45,7 +45,9 @@
   the browser testbed owns those and has the same three arms. See `DECISIONS.md` D45
   and D47."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
             [criterium.core :as criterium]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.combinators :as comb]
@@ -577,3 +579,160 @@
                        plain-bytes optimized-bytes same-block?))
              rows))))
 
+;;; ---------------------------------------------------------------------------
+;;; Budgets
+;;; ---------------------------------------------------------------------------
+
+(def budget-metrics
+  "The metrics a target can be held to, worst-case-work counters included.
+
+  Named here so a budget for something nobody measures is a *failure* rather than
+  a typo that passes: `check-budgets!` reports a metric outside this set as
+  `:unknown`, and a mode of `:fail` then fails the run."
+  #{:allocation-bytes
+    :latency-ms
+    :throughput-per-second
+    :max-frames
+    :max-voices-active
+    :max-events-per-block
+    :max-loop-iterations
+    :steal-count
+    :drop-count
+    :containment-resets})
+
+(def budget-file
+  "Where the budgets live, on the classpath."
+  "omkamra/dsp/harness/budgets.edn")
+
+(def sensors
+  "How to measure each metric on each target, as `{metric {target (fn [target])}}`.
+
+  Empty, and that is the state `check-budgets!` is written for: a configured
+  budget whose sensor is missing is reported as unsupported and, under `:fail`,
+  fails. Adding a sensor is what makes a budget real, and `P16` adds them with
+  the measurements they need — allocation against `D117`-`D119`'s host paths,
+  latency and throughput from `criterium`, the counters from a host run that
+  reports them.
+
+  A sensor returns the metric's value for the target, or `nil` when this run
+  cannot tell (no browser for a JS metric, say) — `nil` is unsupported, not zero."
+  {})
+
+(defn read-budgets
+  "The configured budgets, or `{}` when the file is missing.
+
+  Missing is not an error: the file is part of the source tree, and a checkout
+  without it has no budgets rather than a broken gate."
+  []
+  (if-let [resource (io/resource budget-file)]
+    (edn/read-string (slurp resource))
+    {}))
+
+(defn budget-entries
+  "The configured budgets as `[[metric target spec] ...]`, for `targets` when
+  given.
+
+  A spec is a map with `:limit` and an optional `:limit`-relevant `:mode`; the
+  shape is checked by `check-budgets!` rather than here, because a malformed
+  entry is something to report and not something to throw out of a reader."
+  ([budgets] (budget-entries budgets nil))
+  ([budgets targets]
+   (vec (for [[metric by-target] budgets
+              [target spec] by-target
+              :when (or (nil? targets) (some #{target} targets))]
+          [metric target spec]))))
+
+(defn- spec-mode
+  "An entry's mode, defaulting to `:fail`: a budget that says nothing about how
+  serious it is is a budget that fails."
+  [spec]
+  (or (:mode spec) :fail))
+
+(defn check-budgets!
+  "Measure the configured budgets and report pass/warn/fail, separately from the
+  semantic tests.
+
+  Options: none. An optional collection of `targets` (`[:js]`) restricts the check
+  to those targets, which is how a target suite checks its own budgets and only
+  its own.
+
+  The result is a map:
+
+  - `:passed?`    whether no entry failed — a warning does not fail a run;
+  - `:checked`    `[[metric target value limit] ...]`, what a sensor measured and
+    the limit it met;
+  - `:warned`     `[[metric target value limit] ...]`, entries that met a `:warn`
+    breach;
+  - `:unsupported` `[[metric target reason] ...]` where `reason` is `:unknown-metric`,
+    `:no-sensor`, `:no-value`, or `:malformed` — every one of them a failure under
+    `:fail`, because a budget nothing measures is not a budget that passed;
+  - `:failed`     the unsupported entries whose mode is `:fail`, plus the measured
+    breaches;
+  - `:detail`     one line for a human.
+
+  With no budgets configured this answers `:passed? true` and says so, which is
+  what makes an empty `budgets.edn` a legitimate state rather than a silent one."
+  ([] (check-budgets! nil))
+  ([targets]
+   (let [budgets (read-budgets)
+         entries (budget-entries budgets targets)
+         measured
+         (mapv (fn [[metric target spec]]
+                 (let [mode (spec-mode spec)
+                       sensor (get-in sensors [metric target])]
+                   (cond
+                     (not (budget-metrics metric))
+                     {:metric metric :target target :mode mode :reason :unknown-metric}
+
+                     (not (map? spec))
+                     {:metric metric :target target :mode mode :reason :malformed}
+
+                     (nil? sensor)
+                     {:metric metric :target target :mode mode :reason :no-sensor}
+
+                     :else
+                     (let [value (sensor target)]
+                       (if (nil? value)
+                         {:metric metric :target target :mode mode :reason :no-value}
+                         {:metric metric :target target :mode mode
+                          :value value :limit (:limit spec)})))))
+               entries)
+         unsupported (filterv :reason measured)
+         read-entries (filterv :value measured)
+         breached (filterv (fn [{:keys [value limit]}]
+                             (and limit (> value limit)))
+                           read-entries)
+         met (remove (set breached) read-entries)
+         warned (filterv #(= :warn (:mode %)) breached)
+         failed (into (filterv #(= :fail (:mode %)) breached)
+                      (filterv #(= :fail (:mode %)) unsupported))
+         ;; A failure names what happened, in the vocabulary of what it was: a
+         ;; measurement that breached says the two numbers, and an entry nothing
+         ;; could measure says why.
+         failure-row (fn [entry]
+                       (if-let [reason (:reason entry)]
+                         [(:metric entry) (:target entry) (name reason)]
+                         [(:metric entry) (:target entry)
+                          (str (:value entry) " > " (:limit entry))]))
+         summary {:passed? (empty? failed)
+                  :checked (mapv (juxt :metric :target :value :limit) met)
+                  :warned (mapv (juxt :metric :target :value :limit) warned)
+                  :unsupported (mapv (juxt :metric :target :reason) unsupported)
+                  :failed (mapv failure-row failed)}]
+     (assoc summary
+            :detail
+            (cond
+              (empty? entries)
+              (if (seq (read-budgets))
+                (str "no budgets for " (or (seq targets) "any target"))
+                "no budgets configured")
+
+              (empty? failed)
+              (str (count met) " budgets met"
+                   (when (seq warned) (str ", " (count warned) " warned")))
+
+              :else
+              (str (count failed) " of " (count entries) " budgets failed: "
+                   (str/join ", " (map (fn [[metric target reason]]
+                                         (str (name metric) "/" (name target) " " reason))
+                                       (:failed summary)))))))))
