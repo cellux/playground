@@ -20,10 +20,14 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
 ## 1. Executive Summary
 
 - **Completion estimate:** the compiler, its four backends, and the runtime are
-  complete; what is left is the release-gate work of `PLAN.md` §7 (P16).
+  complete, and the release-gate work of `PLAN.md` §7 (P16) is done; what is left is
+  the tail of H1's acceptance list (C6) and two browser checks (bugs 2 and 3).
 - **Where the work stands:** [`PHASES.md`](PHASES.md) is the live per-slice record
   and the last entry of [`DIARY.md`](DIARY.md) is the handoff. C1 (bug fixes), C2,
-  C3, C4, C5 and C6's steps 5a–5c are done; C7 (P16) is open.
+  C3, C4, C5, C6's steps 5a–5c and **C7 (P16) are done**; what is left in the plan
+  is C6's remaining acceptance items (channel lanes, shared controls, `:activity`
+  freeing, per-slot reset, post-render lifecycle messages) and the browser halves of
+  bugs 2 and 3, both recorded in the handoff at the end of `DIARY.md`.
 - **Completed MVP workstreams** (see [`../20261023-mvp/PHASES.md`](../20261023-mvp/PHASES.md)):
   - **P0–P13:** P13a–P13d complete; P13e dropped (`D93`, error boundary moved to P15).
   - **M (M1–M5):** Instrument parameters, modulation matrix, lanes, shared controls.
@@ -31,19 +35,20 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
   - **H2–H5:** Post-mix bus lanes/shared (`D67`), per-channel lane (`D68`), stateless fused slot identity (`D70`), array fields in arrays of records (`D71`).
   - **Standard library:** 9 `.cljc` modules (`src/omkamra/dsp/library/*.cljc`, 809 lines) complete with no stubs.
 - **Last recorded test run** (2026-12-30):
-  - JVM: **372 tests / 3,330 assertions / 0 failures / 0 errors**, over 29 test
+  - JVM: **382 tests / 3,377 assertions / 0 failures / 0 errors**, over 29 test
     namespaces
   - Browser: **69/69 checks**
-  - Target verdicts (`run-all!`, the gate since `D133`): **JVM 372 tests,
+  - Target verdicts (`run-all!`, the gate since `D133`): **JVM 382 tests,
     JavaScript 48/48 rows, Wasm 51/51 rows, shared 1/1**, 341 parity cases with 0
     gaps, and the partition reading total (69 checks: js 17, wasm 20, shared 31,
-    umbrella 1, none unowned) — 80s, against 146s for the same verdicts run as
-    three page runs. `run-everything` was folded into it: with the browser verdicts
-    read out of one page run the two calls cost the same, and one gate is one
-    answer.
-  - Parity: **217 cases, 0 gaps** (the parity table counts the *catalog*'s cases;
-    the vectors' 61 swept cases and 20 refusals are separate tables with their own
-    checks, so adding one cannot quietly change what the quoted 217 means)
+    umbrella 1, none unowned) — 86s, against 146s for the same verdicts run as
+    three page runs. Six JVM budgets met and three on each browser target, and the
+    runtime zero-allocation arm green on four adapter render paths. `run-everything` was folded into it: with the
+    browser verdicts read out of one page run the two calls cost the same, and one
+    gate is one answer.
+  - Parity: **341 cases, 0 gaps** (the parity table counts the *catalog*'s cases;
+    the vectors' swept cases and 20 refusals are separate tables with their own
+    checks, so adding one cannot quietly change what the quoted 341 means)
   - `clj-kondo` and `cljfmt` clean across the sources
 - **What has closed since:** the note above the table, and [`PHASES.md`](PHASES.md)
   per slice. What H1's acceptance list still has unchecked is in the handoff at
@@ -54,15 +59,30 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
       operator vectors and the refusal table;
     - the three nREPL target suites (**done**, `run-all!` as the gate) and the
       document reconciliation (**done**);
-    - the budget **sensors** (**open**): `budgets.edn` and `check-budgets!` are in
-      place and every suite carries the arm, but no sensor measures anything, so
-      every run reports "no budgets configured";
-    - the **worklet-isolate CDP** zero-allocation check and its `R5` negative
-      control (**open**);
-    - the **testbed dedup** (**open**): 25 `createObjectURL` sites in
-      `testbed.cljs` plus 4 in `hosts/browser.cljs`, and 5
-      `WebAssembly.instantiate` sites, against `PLAN.md` §7's "~12 duplicated
-      blob-URL and compile-and-instantiate wrappers".
+    - the budget **sensors** (**done**, `D134`/`D135`): six JVM budgets with
+      measured limits — allocation over a no-op process, latency, throughput (a
+      floor, `:compare :at-least`), and the pool's worst-case counters — and three
+      on each browser target, measured in the page for the timings and through CDP
+      for the allocation a page cannot see, with the instrument's own floor taken
+      out in the same run;
+    - the **static** zero-allocation arm (**done**, `D134`): the emitted worklet
+      modules scan for a view, a fresh literal, a spread or a bound function in
+      their `process()` path, with §7's closure and `apply` patterns dropped as
+      false positives on emitted code;
+    - the **worklet-isolate CDP** runtime arm (**done**, `D135`): the attach
+      attempt is made and reported every run, and the adapter's `process()` is
+      measured on the page's main thread — §7's documented fallback — for both
+      targets and both precisions, with a retained-allocation control, a
+      rendered-sample guard, and a bound expressed as a fraction of that control;
+    - the **testbed dedup** (**done**, `D136`, the last P16 item): the page's 29
+      `createObjectURL` sites and the host's 2 are one creation site behind four
+      loaders (`module-url`, `import-module!`, `import-modules!`,
+      `add-module-text!`) in `hosts/browser.cljs`; the page's private
+      `dynamic-import`, `compile-wasm` and `wat->bytes!` are gone, WABT is loaded
+      once per page instead of twice, and the page went 5,341 → 5,204 lines. The
+      standard `WebAssembly.instantiate`/`Module` calls that remain are
+      site-specific glue, not a wrapper. `tests/harness.clj` holds it (with its
+      `R5`).
 
 ---
 

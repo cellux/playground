@@ -604,19 +604,190 @@
   "Where the budgets live, on the classpath."
   "omkamra/dsp/harness/budgets.edn")
 
+;;; ---------------------------------------------------------------------------
+;;; Sensors: what a budget can actually be held to
+;;; ---------------------------------------------------------------------------
+
+(def sensor-case
+  "The catalog case the JVM sensors render.
+
+  The gain fixture: one multiply per sample, which is the path `D117`-`D119`
+  measured the host side of. A heavier case would blur what a budget is about —
+  whether the *path* allocates, not how much arithmetic is in it."
+  :gain)
+
+(def sensor-frames
+  "The block length a sensor renders."
+  128)
+
+(def sensor-blocks
+  "How many blocks a sensor renders, after `sensor-warmup` of them.
+
+  Large on purpose. The allocation meter carries a fixed slack of about a dozen
+  kilobytes per measured region — the measured no-op loop reports it — so a
+  *per-block* figure needs enough blocks to amortize it: at 400 blocks the same
+  run reports 38 bytes per block and at 4000 it reports 3, which is the meter's
+  overhead divided by the count rather than anything the kernel did. The first
+  version of this budget failed on its own sensor for exactly that reason, which
+  is a reason to keep the number large rather than to relax the limit."
+  4000)
+
+(def ^:private sensor-warmup
+  "Blocks rendered before anything is measured.
+
+  Allocation and speed both depend on the JIT tier the loop settles at (`D119`),
+  so a sensor reports what a long run sees rather than what the first block does."
+  20000)
+
+(def sensor-rounds
+  "How many times a sensor measures, keeping the smallest figure it saw.
+
+  `D119`'s rule, and it is needed for a reason that has nothing to do with speed:
+  the allocation meter reports in jumps of the thread's TLAB, and a TLAB's size is
+  a property of the JVM's *ergonomics* — it scales with the machine's CPU count —
+  rather than of this program. A single measurement can therefore carry a jump that
+  no kernel caused, and a bigger machine can report a *bigger* number for the same
+  code. A minimum over repeats is the least-contaminated estimate, which is the
+  same argument the host allocation tests make."
+  3)
+
+(def sensor-pool-capacity
+  "The pool a sensor fills: every slot sounding, no stealing needed.
+
+  The shape the counters are about: eight voices asked for eight slots, so a steal
+  or a containment reset is work the schedule did not need, and `:max-voices-active`
+  above eight would mean the pool lost track of its own capacity."
+  8)
+
+(defn- sensor-jvm-artifact
+  [precision]
+  (dsp/compile (dsp/link (:definition (catalog/case-by-id sensor-case)))
+               {:target :jvm :entry :process :precision precision}))
+
+(defn jvm-process-measurement
+  "Allocation and timing for the JVM kernel path, per rendered block.
+
+  **Allocation is measured against a no-op process in the same run.** The meter
+  reports in TLAB-sized jumps, so its own slack per measured region is a property
+  of the JVM rather than of the kernel; subtracting a loop that calls a process
+  which does nothing (`fixtures/raw-process-noop`, the shape `tests/jvm.clj`
+  already uses) leaves what the kernel's *path* costs. A negative figure is
+  possible and means the kernel allocated no more than the same loop's own
+  overhead, within the counter's granularity.
+
+  Both figures are the smallest of `sensor-rounds` measurements (`D119`): the
+  smallest allocation is the one least likely to carry somebody else's TLAB jump,
+  and the fastest block is the one least likely to have been descheduled. A budget
+  built on a single sample would be a statement about the machine."
+  []
+  (let [artifact (sensor-jvm-artifact :f32)
+        input (float-array sensor-frames)
+        output (float-array sensor-frames)
+        _ (dotimes [i sensor-frames] (aset-float input i (float (- (mod i 16) 8))))
+        float-controls (float-array [1.0])
+        int-controls (int-array 0)
+        meter (fixtures/thread-allocation-meter)
+        run (fn [blocks]
+              (dotimes [_ blocks]
+                (dsp/process-unchecked! artifact input output sensor-frames 48000.0
+                                        float-controls int-controls)))
+        noop (fn [blocks]
+               (dotimes [_ blocks]
+                 (fixtures/raw-process-noop artifact input output sensor-frames 48000.0
+                                            float-controls int-controls)))
+        round (fn []
+                (let [allocated (fixtures/allocated-bytes meter #(run sensor-blocks))
+                      baseline (fixtures/allocated-bytes meter #(noop sensor-blocks))
+                      started (System/nanoTime)
+                      _ (run sensor-blocks)
+                      nanos (double (- (System/nanoTime) started))]
+                  {:allocation-bytes (/ (double (- allocated baseline)) sensor-blocks)
+                   :latency-ms (/ nanos 1.0e6 sensor-blocks)
+                   :throughput-per-second (/ (* 1.0e9 sensor-blocks) nanos)}))]
+    (run sensor-warmup)
+    (noop sensor-warmup)
+    (let [rounds (mapv (fn [_] (round)) (range sensor-rounds))]
+      {:allocation-bytes (apply min (map :allocation-bytes rounds))
+       :latency-ms (apply min (map :latency-ms rounds))
+       :throughput-per-second (apply max (map :throughput-per-second rounds))})))
+
+(defn jvm-pool-stats
+  "The pool's own counters after `sensor-blocks` blocks at `sensor-pool-capacity`.
+
+  The host-shaped path: one note-on per slot, then one `render!` per block, with
+  containment off as `D45`/`D47` measure it. These are the counters a budget can
+  be held to without timing anything — `:high-water` is the most voices that were
+  ever sounding, `:steals` and `:containment` are work the shape should not need."
+  []
+  (let [{:keys [pool block]} (pool-arm sensor-pool-capacity :jvm :f32 sensor-pool-capacity)]
+    (dotimes [_ sensor-blocks] (pool/render! pool block sensor-frames 48000.0))
+    (pool/pool-stats pool)))
+
+(def ^:private jvm-sensors
+  "The JVM's sensors, by metric, or `nil` where the JVM cannot report one.
+
+  A metric measured twice per run (allocation and a pool counter) would run its
+  measurement twice; each is a fifth of a second, and one measurement per metric
+  is what keeps each sensor a function of the target and nothing else."
+  {:allocation-bytes (fn [_] (:allocation-bytes (jvm-process-measurement)))
+   :latency-ms (fn [_] (:latency-ms (jvm-process-measurement)))
+   :throughput-per-second (fn [_] (:throughput-per-second (jvm-process-measurement)))
+   :max-voices-active (fn [_] (:high-water (jvm-pool-stats)))
+   :steal-count (fn [_] (:steals (jvm-pool-stats)))
+   :containment-resets (fn [_] (:containment (jvm-pool-stats)))})
+
+(defn- browser-sensor
+  "A browser target's sensor: the number a browser run measured for it.
+
+  This measures nothing itself, and that is not a gap: the JVM cannot reach a JS
+  or Wasm kernel at all, and `D116` requires Wasm timing to be taken in a browser
+  and never through a Node process. So a browser run (`harness.browser`) measures
+  its targets' numbers — in the page for the timings and through `harness.cdp` for
+  the allocation a page cannot see — and hands them here as `source`, keyed by
+  target. `nil` when the run did not measure that metric, which is *unsupported*
+  and not zero."
+  [metric]
+  (fn [target source]
+    (get-in source [target metric])))
+
+(def browser-sensor-metrics
+  "The metrics a browser run measures for its targets.
+
+  Three of the ten: whether the kernel path allocates, and how fast it is. The
+  worst-case-work counters are not here, because they are properties of
+  `omkamra.dsp.synth.pool`, which is one `.cljc` file running everywhere — the
+  instrument that differs between targets is the kernel, and the kernel is what
+  these three are about."
+  [:allocation-bytes :latency-ms :throughput-per-second])
+
 (def sensors
-  "How to measure each metric on each target, as `{metric {target (fn [target])}}`.
+  "How to measure each metric on each target, as `{metric {target (fn [target
+  source])}}`.
 
-  Empty, and that is the state `check-budgets!` is written for: a configured
-  budget whose sensor is missing is reported as unsupported and, under `:fail`,
-  fails. Adding a sensor is what makes a budget real, and `P16` adds them with
-  the measurements they need — allocation against `D117`-`D119`'s host paths,
-  latency and throughput from `criterium`, the counters from a host run that
-  reports them.
+  A sensor is a function of the target and the run's measurements returning the
+  metric's value, or `nil` when this run cannot tell (no browser for a JS metric,
+  say) — `nil` is unsupported, not zero, and a configured budget with no sensor
+  *fails* under `:fail`.
 
-  A sensor returns the metric's value for the target, or `nil` when this run
-  cannot tell (no browser for a JS metric, say) — `nil` is unsupported, not zero."
-  {})
+  What is measured: the JVM, for the two things a budget is worth having for —
+  whether a host path allocates (`D117`-`D119`), and the worst-case work a pool
+  shape does rather than how fast it was; the browser targets, through a browser
+  run's own measurements (`D134`). Four metrics have no sensor anywhere:
+  `:drop-count`, `:max-frames`, `:max-events-per-block` and `:max-loop-iterations`
+  are declared vocabulary that no run reports yet, so configuring a budget for one
+  is a deliberate failure rather than a silent pass."
+  (merge-with merge
+              (into {}
+                    (map (fn [[metric sensor]]
+                           [metric {:jvm (fn [target _] (sensor target))}]))
+                    jvm-sensors)
+              (into {}
+                    (map (fn [metric]
+                           [metric (into {}
+                                         (map (fn [target]
+                                                [target (browser-sensor metric)]))
+                                         [:js :wasm])]))
+                    browser-sensor-metrics)))
 
 (defn read-budgets
   "The configured budgets, or `{}` when the file is missing.
@@ -632,9 +803,11 @@
   "The configured budgets as `[[metric target spec] ...]`, for `targets` when
   given.
 
-  A spec is a map with `:limit` and an optional `:limit`-relevant `:mode`; the
-  shape is checked by `check-budgets!` rather than here, because a malformed
-  entry is something to report and not something to throw out of a reader."
+  A spec is a map with `:limit`, an optional `:mode` (`:fail` or `:warn`) and an
+  optional `:compare` (`:at-most`, the default, or `:at-least` for a metric that
+  is a floor); the shape is checked by `check-budgets!` rather than here, because
+  a malformed entry is something to report and not something to throw out of a
+  reader."
   ([budgets] (budget-entries budgets nil))
   ([budgets targets]
    (vec (for [[metric by-target] budgets
@@ -648,13 +821,44 @@
   [spec]
   (or (:mode spec) :fail))
 
+(def spec-directions
+  "How a limit can compare against a measurement.
+
+  `:at-most` is the default and the common case — allocation, latency, and every
+  worst-case-work counter are ceilings, and a number above one is a regression.
+  `:at-least` exists for the one metric that is a floor: throughput, where the
+  bound is what the target has to keep *up*, not stay under. Without it a
+  throughput budget encoded as a ceiling reads as breached on every run that
+  passes, which is worse than having no budget at all: it teaches the reader that
+  the warning light is always on."
+  #{:at-most :at-least})
+
+(defn- spec-direction
+  "An entry's comparison direction, defaulting to `:at-most`, or `nil` when the
+  entry asks for neither — which is malformed, like a missing `:limit`."
+  [spec]
+  (let [direction (or (:compare spec) :at-most)]
+    (when (spec-directions direction) direction)))
+
+(defn- breach?
+  "Whether `value` breaches `limit` under `direction`."
+  [direction value limit]
+  (if (= :at-least direction)
+    (< value limit)
+    (> value limit)))
+
 (defn check-budgets!
   "Measure the configured budgets and report pass/warn/fail, separately from the
   semantic tests.
 
-  Options: none. An optional collection of `targets` (`[:js]`) restricts the check
-  to those targets, which is how a target suite checks its own budgets and only
-  its own.
+  Arguments: an optional collection of `targets` (`[:js]`) restricts the check to
+  those targets, which is how a target suite checks its own budgets and only its
+  own; and an optional `source`, the measurements a run took for targets this
+  process cannot reach itself. A browser target's numbers come from a browser run
+  (`harness.browser/measure-budgets!`) and a `check-budgets!` called without them
+  reports that target's budgets as `:no-value` — unsupported, not zero, and a
+  failure under `:fail`, because a budget nothing measured is not a budget that
+  held.
 
   The result is a map:
 
@@ -672,8 +876,9 @@
 
   With no budgets configured this answers `:passed? true` and says so, which is
   what makes an empty `budgets.edn` a legitimate state rather than a silent one."
-  ([] (check-budgets! nil))
-  ([targets]
+  ([] (check-budgets! nil nil))
+  ([targets] (check-budgets! targets nil))
+  ([targets source]
    (let [budgets (read-budgets)
          entries (budget-entries budgets targets)
          measured
@@ -684,23 +889,24 @@
                      (not (budget-metrics metric))
                      {:metric metric :target target :mode mode :reason :unknown-metric}
 
-                     (not (map? spec))
+                     (or (not (map? spec)) (nil? (spec-direction spec)))
                      {:metric metric :target target :mode mode :reason :malformed}
 
                      (nil? sensor)
                      {:metric metric :target target :mode mode :reason :no-sensor}
 
                      :else
-                     (let [value (sensor target)]
+                     (let [value (sensor target source)]
                        (if (nil? value)
                          {:metric metric :target target :mode mode :reason :no-value}
                          {:metric metric :target target :mode mode
-                          :value value :limit (:limit spec)})))))
+                          :value value :limit (:limit spec)
+                          :direction (spec-direction spec)})))))
                entries)
          unsupported (filterv :reason measured)
          read-entries (filterv :value measured)
-         breached (filterv (fn [{:keys [value limit]}]
-                             (and limit (> value limit)))
+         breached (filterv (fn [{:keys [value limit direction]}]
+                             (and limit (breach? direction value limit)))
                            read-entries)
          met (remove (set breached) read-entries)
          warned (filterv #(= :warn (:mode %)) breached)
@@ -713,7 +919,9 @@
                        (if-let [reason (:reason entry)]
                          [(:metric entry) (:target entry) (name reason)]
                          [(:metric entry) (:target entry)
-                          (str (:value entry) " > " (:limit entry))]))
+                          (str (:value entry)
+                               (if (= :at-least (:direction entry)) " < " " > ")
+                               (:limit entry))]))
          summary {:passed? (empty? failed)
                   :checked (mapv (juxt :metric :target :value :limit) met)
                   :warned (mapv (juxt :metric :target :value :limit) warned)

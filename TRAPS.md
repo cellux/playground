@@ -376,3 +376,119 @@ arm — `abs` as `select (0 - x) x (x < 0)`, which is also the only expansion th
 is right at `INT_MIN` — and evaluate the operand once into a scratch local, since
 `select` reads it twice. Keep a code path that emits one of these covered by
 something that actually assembles it.
+
+## T25 — reloading a protocol's namespace by hand breaks every implementer you did not reload
+
+**Symptom:** `No implementation of method: :create-voice of protocol:
+#'omkamra.dsp.synth.pool/Kernel for class:
+omkamra.dsp.kernels.jvm$kernel$reify__12345` — from code whose source has not
+changed, in a namespace that worked a minute ago. Here it arrives as a run of
+errors in the pool/synth tests (`core_deftype.clj:585`) after a session of
+`(require … :reload)` on the namespace that *defines* a protocol.
+
+**Cause:** a protocol is a value. Reloading the namespace that defines it creates a
+*new* protocol, so every `reify`, `defrecord` and `deftype` compiled against the old
+one still implements the old one. `tools/reload` schedules dependents (`T9`, `T11`);
+a hand `(require 'the.ns :reload)` does not.
+
+**Remedy:** reload the implementers too, in dependency order — definer first, then
+every namespace that reifies or extends it — or reload through
+`omkamra.dev.tools/reload`. When the implementers are a kernel per target, restarting
+the dev JVM is cheaper than getting the order right, and that the errors vanish with
+it is what says the code was never wrong.
+
+## T26 — a reload does not un-define a var whose form is gone
+
+**Symptom:** a `deftest` deleted from a file still runs, and fails, after
+`(require 'the.ns :reload)` — reporting a line number that no longer contains it. A
+removed or renamed function likewise stays resolvable.
+
+**Cause:** reload evaluates the forms the file has *now*. A var whose form was
+deleted is simply not touched, so its previous value stays interned.
+
+**Remedy:** `(ns-unmap 'the.ns 'the-var)` for each removed var, or restart the JVM.
+The line number is the tell: a test failing at a line that does not contain it is a
+stale var, not a failing test.
+
+## T27 — a failed Shadow build keeps serving the previous bundle
+
+**Symptom:** a page in the browser behaves like the code from *before* your edit —
+then, partway through a run, an exported function stops existing (`TypeError:
+window.… is not a function`), or a check fails with an error only the old code could
+have thrown.
+
+**Cause:** Shadow compiles on save and, when a build fails, keeps serving the last
+bundle that compiled. The watcher's failure is in its log, not in anything the page
+or the driver sees, so a browser run against a broken edit is a run against old
+code. The commonest way to break the build is `js*`: Squint wants a *literal* string
+with `~{}` holes, so `(js* (str "…" x "…"))` is rejected outright, which is what
+happened here.
+
+**Remedy:** after editing a `.cljs` page, compile it and read the result before
+running anything in a browser:
+
+```clojure
+(require '[shadow.cljs.devtools.api :as shadow])
+(shadow/compile :omkamra.dsp.harness.testbed)   ; throws on a failed build
+```
+
+`Build completed. … 0 compiled` means the watcher already had it; a `Build failure:`
+line names the file and line. Sleeping is not a substitute — the failure never
+resolves itself.
+
+## T28 — a failed page call arrives as an anomaly, not an exception
+
+**Symptom:** a measurement that should have thrown instead reports a *negative*
+number: a loop whose every call failed reads as a heap that shrank.
+
+**Cause:** `spel`'s `page/evaluate` returns an anomaly map on failure rather than
+throwing (`com.blockether.anomaly.core/category :fault`), and the anomalies this
+mattered for were `TypeError`s *inside* a promise: the returned anomaly is a plain
+map, so a caller that does not inspect it sees a successful call.
+
+**Remedy:** make the measured call *return* something whose value says the work
+happened — the render loop here returns its first output sample — and check it. A
+hidden failure then reads as a missing sample rather than as a clean zero.
+
+## T29 — V8 does not allocate what nothing can observe
+
+**Symptom:** a deliberately allocating negative control measures *nothing*: the
+first version of the worklet zero-allocation control allocated one typed array per
+iteration and read 0.0096 bytes per block against a floor of 12 KB.
+
+**Cause:** escape analysis. The scratch array's only use was a store whose result
+nothing read, so V8 removed the allocation — and, in the same shape, a loop whose
+output nothing ever reads can be removed entirely, which is why a zero-allocation
+check that cannot show its loop ran reports a comfortable zero either way.
+
+**Remedy:** retain what the control allocates in something live (a global array),
+and make the measured loop's result observable. Both belong in the control, not in a
+comment: a measurement whose subject can be optimised out of existence needs to
+prove, every run, that it is measuring something.
+
+## T30 — Shadow's per-file analysis cache is not what the page is served
+
+**Symptom:** after editing a `.cljs` page, the per-file analysis cache
+(`.shadow-cljs/builds/<build>/dev/ana/<ns>.cljs.cache.transit.json`) still holds
+code you deleted — here 53 `createObjectURL` occurrences in a file that now has none
+— and `shadow/compile` answers `Build completed. (262 files, 0 compiled)`.
+
+**Cause:** `0 compiled` means *the build is up to date*, not that your change was
+ignored: the on-demand frontend compiles on save, so by the time you call
+`shadow/compile` there is nothing left to do. The `ana` file is one namespace's
+cached analysis, written by whichever compile last *analyzed* the file, and it is
+neither the served output nor proof of what is running. Reading it as staleness
+sends you looking for a build problem that is not there — the opposite of `T27`,
+which is a build that really did fail.
+
+**Remedy:** ask the thing that is actually served. The page and its module come off
+the on-demand HTTP server, so fetch them and look:
+
+```bash
+curl -s http://127.0.0.1:8080/omkamra/dsp/harness/testbed        # the HTML
+curl -s http://127.0.0.1:8080/omkamra/dsp/harness/testbed/main.js > /tmp/served.js
+grep -c "import_module" /tmp/served.js      # the new helper, with its emitted name
+```
+
+If a symbol you deleted is absent and one you added is present, the served bundle is
+current, whatever the `ana` file says.

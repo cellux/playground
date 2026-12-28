@@ -1458,6 +1458,177 @@ fail loudly, name the check, count the unanswered polls, and truncate visibly, w
 
 ---
 
+## 2026-12-30T04:10Z — budgets with sensors, and the static zero-allocation arm
+
+JVM **376 / 3,349 / 0 / 0** (29 namespaces), and the JVM budgets are now real.
+
+**Six budgets, measured before their limits were written.** JVM kernel path: 3.2
+bytes allocated per rendered block, 0.0028 ms per block, 353,000 blocks a second.
+Host pool shape: 8 voices sounding, 0 steals, 0 containment resets. Allocation and
+the counters are `:fail`; timing is `:warn`, because a latency budget on a shared
+machine measures the machine and a gate that goes red when the box is busy is a gate
+people learn to ignore.
+
+**The allocation budget failed on its own sensor first**, which is the useful part:
+38 bytes per block against a limit of 32, with nothing wrong. The allocation meter
+carries a fixed slack of about a dozen kilobytes per measured region, so a *per-block*
+figure is that slack divided by the block count — 38 bytes at 400 blocks, 3 at 4000.
+More blocks was the fix, not a looser limit: a budget whose number is dominated by
+its instrument is measuring the instrument. The reason is written next to the count
+so the next person to think 400 is enough reads why it is not.
+
+**The static worklet arm is in, and §7's pattern list was wrong.** `PLAN.md` §7 asks
+the scan for `.subarray`, closures, object/array literals and dynamic calls. Against
+the real adapters the closure and `apply` arms fire immediately and falsely: Squint
+compiles a `let` or an `if` into an immediately-invoked arrow function, so the render
+path is full of `(() => { … })()`, and the adapters call
+`process_args.apply(kernel, process_args)` with an array they reuse (`D103`) rather
+than building one. A regex cannot tell either from an allocation, and a check that
+always fires is not a check. What is left — a view, a fresh literal, a spread, a
+bound function — has no false positive in emitted code, and both adapters scan clean.
+The plan's other two claims (closures, dynamic calls) belong to the runtime arm,
+which measures the isolate instead of reading its text.
+
+**Two reload traps, both hit and both now written down.** A hand
+`(require … :reload)` of a protocol's namespace breaks every implementer that was
+not reloaded — 67 errors reading `No implementation of method: :create-voice … for
+class: kernels.jvm$kernel$reify…` from code nobody had touched, cleared by
+restarting the JVM (`T25`). And a reload does not un-define a var whose form was
+deleted, so a removed `deftest` kept running and failing at a line that no longer
+contained it (`T26`).
+
+**What is left of P16:** the *runtime* zero-allocation arm — a CDP session into the
+AudioWorkletGlobalScope's isolate, or the documented main-thread fallback, with an
+`R5` negative control — and the browser targets' sensors, which need the same CDP
+machinery. That is one piece of engineering, not two, and spel does expose
+`new-cdp-session`/`cdp-send`, so it is not discovery. The testbed dedup is untouched:
+25 `createObjectURL` sites in `testbed.cljs`, 4 in `hosts/browser.cljs`, 5
+`WebAssembly.instantiate` sites. Both need a session of their own rather than the
+tail of one that has already done four things.
+
+---
+
+## 2026-12-28T18:40Z — the browser sensors, and the runtime zero-allocation arm
+
+JVM **380 / 3,367 / 0 / 0**; page 69/69; js 48/48, wasm 51/51, shared 1/1; parity
+341/0 gaps; **six** JVM budgets met and **three** on each browser target; the
+runtime zero-allocation arm green on four adapter paths. 90s.
+
+**CDP, measured before it was trusted.** A page cannot read what it allocated, so
+allocation is measured from outside: force a collection, read the heap, run the
+work, read it again (`harness.cdp`). Three measurements shaped the design. An empty
+page call allocates ~130 KB by itself, so every browser figure subtracts the *same
+loop with zero blocks*, measured in the same run. One round is worth nothing — a
+single round reads hundreds of KB above the floor with the page idle, and the
+smallest of three still wandered by tens of bytes per block — so the budget sensors
+take three rounds and the adapter check five. And what the instrument can resolve is
+tens of bytes per block, not bytes.
+
+**The worklet isolate: announced, not addressable.** Chromium *does* expose the
+AudioWorklet global scope to CDP — `Target.setAutoAttach` with `:flatten true` makes
+each installed adapter announce itself as a `"worklet"` target with a child session
+id, and `Target.getTargets` never lists it. Playwright's `CDPSession` cannot send to
+that child (it takes no `sessionId`), and the legacy `Target.sendMessageToTarget`
+bridge is accepted and never answers. So the runtime arm takes §7's documented
+fallback: the adapter's `process()` on the page's main thread, from the same served
+module, the same generated shim and the same processor options a worklet gets, with
+the four scope globals (`AudioWorkletProcessor`-with-a-port, `sampleRate`,
+`currentFrame`, `registerProcessor`) defined for the duration and put back after.
+Every run re-measures the caveat and says so: *"1 AudioWorklet target(s) were
+announced and not addressable"*.
+
+**Three ways to fail, and two of them were bugs first.** The R5 control allocated
+one typed array per block and measured 0.0096 bytes per block: V8 had deleted an
+allocation nothing read. Retaining it fixed the control — and the same analysis can
+delete the *whole measured loop*, whose output nothing read either, which is how a
+zero-allocation check reports a comfortable zero for a loop that never ran. So the
+arm reports the adapter's figure, the control's figure, and the first output sample
+after the run, and any of the three can fail it. A page call that fails arrives as a
+CDP anomaly rather than an exception, which is exactly how the missing sample would
+otherwise have stayed silent.
+
+**The bound is a fraction of the control**, because the adapter's own figure (0 to
+9.5 bytes per block) is the instrument's residual, not a signal: an absolute limit in
+that range fails on drift. A tenth of the control is 14-17 bytes — a boxed number —
+against a worst clean ratio of 0.062. The R5 tightens the fraction to 0.001 at
+runtime and all four paths fail, naming figure, ratio and bound.
+
+**A budget schema bug worth having found:** `:throughput-per-second` was written as a
+ceiling, so every passing JVM run reported a warning (`353,000 > 20,000`). A spec now
+carries `:compare :at-most | :at-least`; the JVM arm went from "5 met, 1 warned" to
+"6 met".
+
+**Three traps from doing this.** A failed Shadow build keeps serving the previous
+bundle, so a page run against a broken edit is a run against old code — compile and
+read the result instead of sleeping (`T27`; the way it broke here was `js*` with a
+computed string, which Squint rejects). A failed page call arrives as an anomaly, not
+an exception (`T28`). And V8 does not allocate what nothing can observe (`T29`),
+which is the control's whole lesson. Project-side, the driver hands the page strings
+where its maps are keyword-keyed, which made the Wasm adapter run the JavaScript path
+with a blank base name (`DSP-T7`).
+
+---
+
+## 2026-12-28T21:05Z — P16's testbed dedup: one owner for a blob URL, one for WABT
+
+The last open item under `PLAN.md` §7. Measured first: 29 `createObjectURL` sites in
+`harness/testbed.cljs`, 2 in `hosts/browser.cljs`, 27 blob constructions — and a
+page-local `compile-wasm` that was a copy of the host's `assemble-wasm!`, next to a
+second WABT runtime the page loaded for itself.
+
+**What moved.** `hosts/browser.cljs` — the namespace that already assembles the
+world's kernels — now owns the loaders: `module-url` (the one creation site),
+`import-module!`, `import-modules!`, and the `add-module-text!` it already had for
+worklets. The page's 29 sites call them; its private `dynamic-import`, `compile-wasm`
+and `wat->bytes!` are gone, its WABT require with them, and the page loads one WABT
+instead of two. Page: 5,341 → 5,204 lines. Blob-URL machinery in it: 29 → 0.
+
+**Why two importers and not one.** A module is evaluated at import and revoking its
+URL afterwards does not unload it, so `import-module!` revokes once its own import
+settles. That is wrong for a *set*: a fused module is evaluated over its base — it
+subclasses what the base published on `globalThis` — so `import-modules!` revokes
+only after *all* the imports settle; `(map import-module! …)` would take the base's
+URL away from the module still being built on it. And `adapter-load!` cannot use
+either: the shim's `class extends __omkamraBase` runs at module-evaluation time, so
+the base must be evaluated *first* — two `import-module!` calls in sequence, with the
+comment saying why rather than a batch that happens to work.
+
+**The Wasm half divides, and only one half was duplication.** The assembler was
+duplicated and is now single-homed. The remaining 6 `WebAssembly.instantiate` calls
+and 20 `WebAssembly.Module` constructions are the standard API with site-specific
+glue around it (each takes exports, or `result.instance`, and does something
+different); wrapping a one-argument constructor in a helper named after itself
+removes nothing. §7 counted both because both looked duplicated in a `grep`.
+
+**A dedup nothing checks comes undone**, so `tests/harness.clj` gained
+`the-browser-world-owns-its-blob-urls` — it counts creations, revocations, blobs and
+`import()` calls in both files, requiring zero of each in the page and exactly one
+creation in the host — with `a-blob-url-site-is-counted-wherever-it-appears` as its
+`R5`, which runs the counter over the four-step shape the page used to repeat and
+reads 1/1/1/1. A check that can only be green by finding nothing has to prove it
+would find something.
+
+**Verified three ways.** The scan (new tests), the gate — **JVM 382 tests / 3,377
+assertions / 0 / 0** with 6 budgets, page 69/69, js 48/48, wasm 51/51, shared 1/1,
+parity 341 with no gaps, coverage 69 checks and 0 unowned, zero-alloc `:passed?
+true`, 85.8s — and the *served* bundle, because a green page cannot tell a dedup
+from a no-op: `curl` the page's module and our code contains exactly one
+`createObjectURL` (`omkamra$dsp$hosts$browser$module_url`); the two others are
+Closure's `goog.fs.url`. That check exists because the `ana` cache file still showed
+the pre-dedup text while the served bundle was already current — `T30`.
+
+**And one process lesson, from nearly losing the change.** The migration was a text
+rewrite of a 5,000-line file, and the script for the four largest sites kept each
+site's head and skipped straight to its `.finally` — deleting the four to thirty
+lines in between. The bracket count only has to balance for that to *look* fine; what
+caught it was `clj-kondo` reporting nine unused bindings and the rewritten bodies
+being visibly wrong, and the file was then restored from the index (`git checkout --
+<file>`) rather than patched forward, with every later batch written to append the
+body it skips. The rule worth keeping: for a mechanical rewrite of a Lisp file, let
+the linter's reader check stand between the script and the file.
+
+---
+
 ## HANDOFF
 
 **Done:** every workstream of `PLAN.md` sections 1–6.
@@ -1488,10 +1659,21 @@ fail loudly, name the check, count the unanswered polls, and truncate visibly, w
   node's port, AudioWorklet parameters through a per-artifact shim, diagnostics,
   and sample-accurate mono dispatch; **5c** (`D125`) the planar split, one
   preallocated scratch plane per channel, and the lane rule a split needs.
+- **P16** (`D126`–`D136`), which closes `PLAN.md` §7: one comparator for both
+  worlds; one swept operator vector per operator, and the four Wasm/JS bugs it
+  found; the refusal table as data; the three target suites as partitions of *one*
+  page run behind one gate (`run-all!`); the budgets, measured on all three targets
+  — the browser allocation through CDP, with the instrument's own floor taken out in
+  the same run; the worklet-isolate runtime arm, with Chromium's target announced and
+  unaddressable confirmed every run; and the testbed dedup, one owner for a blob URL
+  and one for WABT.
 
-The JVM suite is **330 / 2,955 / 0 / 0** and the browser suite **67/67 checks**;
-`parity` is **217 cases, 0 gaps**; lint and format are clean. The gate for both
-suites at once is `omkamra.dsp.tests.suite/run-everything`, which is green.
+The JVM suite is **382 tests / 3,377 assertions / 0 / 0** with **6 budgets met**;
+the page is **69/69 checks**, with the js verdict at 48/48 rows, wasm at 51/51, and
+shared at 1/1, three budgets met on each browser target and six on shared; `parity`
+is **341 cases, 0 gaps**; the runtime zero-allocation arm passes; lint and format are
+clean. The gate for both suites at once is `omkamra.dsp.tests.suite/run-all!` (one
+JVM suite and one page run, reported as three target verdicts), which is green.
 **Next (larger pieces, in order):**
 
 1. **H1's remaining acceptance items (C6).** Steps 5a-5c are done (`D123`,
@@ -1503,26 +1685,10 @@ suites at once is `omkamra.dsp.tests.suite/run-everything`, which is green.
    render, so a page cannot ask for anything afterwards --
    `OfflineAudioContext.suspend(frame)` is what makes sending a message at an exact
    frame deterministic, and a check built on it can cover the rest of the API.
-2. **P16**, started (`D126`). Done: `omkamra.dsp.harness.compare` (one comparator,
-   structured mismatch reports) and `omkamra.dsp.harness.vectors` (one swept case
-   per operator, run by `omkamra.dsp.tests.vectors` and by the "operator vectors"
-   browser check — `D127`–`D129`). Remaining, in the order the plan lists them: the
-   *negative* vectors (malformed source, missing dependencies, cycles,
-   memory/export validation — the half of `PLAN.md` §7's `vectors.cljc` bullet that
-   is still prose), the three nREPL target suites over the existing testbed build
-   with `tests.suite` kept as wrappers, the EDN budgets (`budgets.edn` +
-   `bench/check-budgets!`, allocation as the acceptance gate since allocation
-   survives every tier), and the CDP worklet-isolate zero-alloc check — which now
-   has a home: the pool worklet's audio path is where the allocation question lives,
-   and the scope's own clock is too coarse to answer it (`T19`), so it has to come
-   from CDP on the worklet isolate.
-3. **The two decisions the plan still owes (see `PHASES.md` C5).** Completion
-   criterion 8 demands "0 bytes/step" and "0 bytes/block" where the measured
-   floors are 48 bytes per host step and 325 per eventless render block (341 per
-   segment), and `D117`–`D119` argue the residual is not the audio path; and
-   criterion 10's document reconciliation, which is what `CURRENT_STATUS.md`,
-   `CURRENT_ARCHITECTURE.md`, and the MVP-era `TESTING.md` are waiting on. Both
-   are `PLAN.md` edits, and both are recorded where they apply.
+2. **The browser halves of bugs 2 and 3.** Both are fixed in the code and have a
+   JVM test; neither has a browser check asserting the behaviour yet — bug 2, the
+   Wasm bus kernel's initial `reset`, and bug 3, the per-voice adapter's `status`
+   and its latched event set.
 
 Section 3 is otherwise closed: its leftovers were worked item by item, one removed
 and one deduped, four verified stale or deliberate. There is nothing else

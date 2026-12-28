@@ -35,10 +35,12 @@ below evaluates in it.
 | `src/omkamra/dsp/harness/suites.clj` | Which checks and namespaces each target owns, as data, and the reading that says no check went missing (`coverage`). |
 | `src/omkamra/dsp/harness/suites/{jvm,js,wasm}.clj` | The three target suites' nREPL entrypoints: `run!` in each. |
 | `src/omkamra/dsp/harness/budgets.edn` | The performance/allocation budgets, separate from the semantic tests (`bench/check-budgets!`). |
+| `src/omkamra/dsp/harness/cdp.clj` | Heap measurement through the DevTools Protocol: what the browser targets' allocation is measured with, and what Chromium does and does not expose about an `AudioWorkletGlobalScope`. |
 | `src/omkamra/dsp/synth.cljc` | The synth description and the pure-data runtime configuration (P10). |
 | `src/omkamra/dsp/synth/pool.cljc` | Preallocated voices, allocation/stealing, the note lifecycle, block rendering. |
 | `src/omkamra/dsp/synth/bundle.cljc` | The world-independent bundle: a description → artifact + runtime configuration (D95). |
 | `src/omkamra/dsp/hosts/jvm.clj` | The JVM world's assembler: the bundle plus the kernel a pool runs on. |
+| `src/omkamra/dsp/hosts/browser.cljs` | The browser world's assembler — and the only place that makes a blob URL or runs WABT: `module-url`, `import-module!`, `import-modules!`, `add-module-text!`. The page loads modules through these, and `tests/harness.clj` holds that (D136). |
 | `src/omkamra/dsp/kernels/*.{clj,cljc,cljs}` | One `Kernel` per target (`jvm`, `interpreter`, `js`, `wasm`) and the plumbing they share (`mixing`). |
 | `src/omkamra/dsp/tests/synth.clj` | The synth runtime suite: description, pool, modes, lifecycle, allocation. |
 | `src/omkamra/dsp/instrument.cljc` | The Clojure-level instrument graph: voice, polyphony, post-mix chain (D42). |
@@ -77,14 +79,14 @@ the page runs in this thread, and the two are reported as three target verdicts:
 ```clojure
 (require '[omkamra.dsp.tests.suite :as suite])
 (suite/run-all!)
-;;   === jvm suite: 372 tests, 3330 assertions, 0 failures, 0 errors, no budgets configured (72.1s total) ===
-;;   === page: 69/69 checks passed (75.5s) ===
-;;   === js verdict: 48/48 rows passed, no budgets configured ===
-;;   === wasm verdict: 51/51 rows passed, no budgets configured ===
-;;   === shared: 1/1 rows passed, no budgets configured ===
+;;   === jvm suite: 382 tests, 3377 assertions, 0 failures, 0 errors, 6 budgets met (81.1s total) ===
+;;   === page: 69/69 checks passed (85.5s) ===
+;;   === js verdict: 48/48 rows passed, 3 budgets met ===
+;;   === wasm verdict: 51/51 rows passed, 3 budgets met ===
+;;   === shared: 1/1 rows passed, 6 budgets met ===
 ;;   === parity: 341 cases, 0 gaps (complete) ===
 ;;   === suite coverage: 69 checks, js 17, wasm 20, shared 31, umbrella 1, 0 unowned ===
-;;   === all three targets green (80.2s) ===
+;;   === all three targets green (85.8s) ===
 ;; => {:suites {:jvm {...} :js {...} :wasm {...}} :shared {...} :browser {...}
 ;;     :parity {...} :coverage {...} :passed? true :seconds 80.2 :failures []}
 ```
@@ -93,11 +95,14 @@ The two browser verdicts are partitions of **one** page run, not two runs:
 `omkamra.dsp.harness.suites` says which checks each target owns, the shared checks
 belong to both, and running each arm's own selection would run 100 rows to cover 69
 checks in three browsers — for verdicts the one result already contains. Each
-verdict is three arms: the rows it owns (`suites/arm-result`), a coverage reading
+verdict is four things: the rows it owns (`suites/arm-result`), a coverage reading
 (a check no target owns, a check claimed twice, or a needle that names nothing
-fails it), and the target's budgets, which report `no budgets configured` until
-`budgets.edn` has entries. A *run-level* page failure appears as `[:page …]`,
-because it belongs to no arm's rows. `:browser` is the whole page result, for a
+fails it), the target's budgets (`budgets.edn`, measured by `bench/check-budgets!`
+— the browser targets' numbers come from the run itself, which is why a
+`check-budgets!` called without one reports them as unsupported rather than
+passing), and the **runtime zero-allocation arm** (`:zero-alloc`), narrowed to the
+arm's own targets like everything else. A *run-level* page failure appears as
+`[:page …]`, because it belongs to no arm's rows. `:browser` is the whole page result, for a
 later reading (`parity`, `case-rows`, `check-names`).
 
 `run-all!`'s `:timeout` bounds the JVM half's wait and `:run-timeout` the page run
@@ -107,7 +112,7 @@ finishes is reported as a failure, not hung on.
 The halves are still there, and worth reaching for on their own:
 
 ```clojure
-(suite/run-jvm)                 ; => {:test 372, :pass 3330, :fail 0, :error 0, :passed? true}
+(suite/run-jvm)                 ; => {:test 382, :pass 3377, :fail 0, :error 0, :passed? true}
 (suite/run-browser)             ; the page alone
 (suite/run-browser {:only ["call-int-led"]})   ; narrowing lives here, not in the gate:
                                 ; a narrowed page run has no whole partition to read
@@ -115,7 +120,7 @@ The halves are still there, and worth reaching for on their own:
 ;; One target on its own, narrowed to its own checks — what to run while iterating
 ;; on that target:
 ((get suite/suite-entrypoints :js))
-;;   === js suite: 48/48 checks passed, no budgets configured (64.4s total) ===
+;;   === js suite: 48/48 checks passed, 3 budgets met (64.4s total) ===
 ```
 
 The tooling suite (`omkamra.dev.tools-test`) is deliberately *not* part of this: it

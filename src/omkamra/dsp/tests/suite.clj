@@ -205,7 +205,9 @@
          page-seconds (/ (double (- (System/nanoTime) page-started)) 1.0e9)
          jvm (reported-half (deref jvm timeout ::timeout))
          arm (fn [suite-id]
-               (suites.browser/verdict suite-id page (suites.browser/budgets suite-id)))
+               (suites.browser/verdict suite-id page
+                                       (suites.browser/budgets suite-id page)
+                                       (suites.browser/zero-alloc page)))
          suite-verdicts {:jvm jvm :js (arm :js) :wasm (arm :wasm)}
          shared (arm :umbrella)
          coverage (suites/coverage (browser/check-names page))

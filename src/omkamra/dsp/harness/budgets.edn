@@ -4,19 +4,99 @@
 ;;
 ;; The shape is metric -> target -> spec:
 ;;
-;;   {:metric {:target {:limit <number> :mode :fail | :warn}}}
+;;   {:metric {:target {:limit <number> :mode :fail | :warn
+;;                      :compare :at-most | :at-least}}}
 ;;
 ;; `:mode` defaults to `:fail`; `:warn` records a breach without failing a run.
+;; `:compare` defaults to `:at-most` -- the limit is a ceiling -- and `:at-least`
+;; is for the one metric that is a floor, throughput, where the bound is what a
+;; target has to keep up rather than stay under.
 ;; `omkamra.dsp.harness.bench/check-budgets!` reads it, asks each target's sensor
-;; for the metric, and reports pass/warn/fail. The metrics a target can be held
-;; to are the ones in `bench/budget-metrics`: allocation bytes, latency,
-;; throughput, and the worst-case-work counters a well-behaved host has to stay
-;; under (`:max-frames`, `:max-voices-active`, `:max-events-per-block`,
-;; `:max-loop-iterations`, `:steal-count`, `:drop-count`,
-;; `:containment-resets`).
+;; for the metric, and reports pass/warn/fail separately from the semantic tests.
+;; The metrics a target can be held to are the ones in `bench/budget-metrics`: the
+;; worst-case-work counters are the ones worth failing on, because they are facts
+;; about the schedule rather than about the machine.
 ;;
-;; No budget is configured yet. That is a visible state rather than an absent
-;; one: `check-budgets!` says so, the target suites each carry the arm, and any
-;; entry added below fails until a sensor exists to measure it — a budget with
-;; nothing behind it must not pass.
-{}
+;; **A `:fail` budget must be a statement about the code, not about the machine or
+;; the instrument.** If a figure moves when the hardware changes, it is either a
+;; `:warn` -- where a breach is recorded and a run is not failed -- or it needs a
+;; baseline measured in the same run so the instrument cancels. That is the rule the
+;; entries below are written to:
+;;
+;;   - the counters and `:allocation-bytes` are `:fail`, because they are facts
+;;     about the schedule and about the path: eight slots asked for eight voices,
+;;     a schedule of free slots did not steal one, a kernel that allocates nothing
+;;     allocates nothing on any machine;
+;;   - `:allocation-bytes` is measured against a *no-op process in the same run*
+;;     (`bench/jvm-process-measurement`), because the meter reports in TLAB-sized
+;;     jumps whose size is JVM ergonomics -- it scales with CPU count -- so a raw
+;;     per-block figure would be a statement about the machine. The browser entries
+;;     keep the same rule the other way around: a browser run measures the *floor*
+;;     of the CDP instrument (a page call that renders zero blocks) in the same run
+;;     and subtracts it, so what is reported is the kernel's allocation and not the
+;;     protocol's (measured at about 130 KB per round trip);
+;;   - timing is `:warn`, because a latency budget on a box somebody else is using
+;;     measures the box, and a gate that goes red when the machine is busy is a gate
+;;     people learn to ignore. Recalibrate these for your machine; they exist to
+;;     notice a collapse, not to grade a CPU.
+;;
+;; Every limit below is a *measured* number, not a guess -- the measurements are in
+;; the comment beside each and `DECISIONS.md` `D134` says how they were taken. A
+;; budget added without a sensor fails rather than passes (`bench/sensors`), which
+;; is the point of having the arm at all.
+;; A browser target's numbers are measured by a *browser run*, in the page for the
+;; timings and through the DevTools Protocol for the allocation a page cannot see
+;; (`D116`, `D134`). A `check-budgets!` called without such a run reports those
+;; budgets as unsupported, which under `:fail` is a failure -- a budget nothing
+;; measured has not held, it has not happened.
+{:allocation-bytes
+ ;; Measured 0.0 bytes per rendered block *over the same loop calling a no-op
+ ;; process*, smallest of three rounds: the JVM kernel path allocates nothing of its
+ ;; own. The limit is the counter's granularity rather than a budget for waste, and
+ ;; it is tight on purpose -- a per-block boxed scalar is tens of bytes, and the
+ ;; regression this guards against (an unhinted primitive-array access) was ~24 KB.
+ ;;
+ ;; The browser numbers are the same shape and the same measurement: the gain
+ ;; kernel on a staged loop, 20,000 blocks, smallest of three rounds, with the CDP
+ ;; floor measured in the same run. Measured 0.07-0.12 bytes per block on
+ ;; JavaScript and 0.15 on Wasm -- nothing of their own either. The limit is
+ ;; tighter than the JVM's because this instrument is finer: V8's heap is read in
+ ;; bytes, where the JVM meter reports in TLAB-sized jumps. 1.0 is above the
+ ;; residual noise of the subtraction (the floor and the loop each jitter by a
+ ;; kilobyte or two, which is 0.05-0.1 bytes per block at this count) and below
+ ;; the smallest per-block allocation a regression is likely to be -- measured, by
+ ;; the R5 control: one `js-obj` per block reads 3.1 and fails this limit.
+ {:jvm {:limit 8 :mode :fail}
+  :js {:limit 1.0 :mode :fail}
+  :wasm {:limit 1.0 :mode :fail}}
+
+ :max-voices-active
+ ;; Eight slots, eight notes: the pool must not report more voices sounding than
+ ;; it holds.
+ {:jvm {:limit 8 :mode :fail}}
+
+ :steal-count
+ ;; A schedule of free slots must not steal one. Measured 0.
+ {:jvm {:limit 0 :mode :fail}}
+
+ :containment-resets
+ ;; Measured 0 with containment off, as D45/D47 measure it.
+ {:jvm {:limit 0 :mode :fail}}
+
+ :latency-ms
+ ;; Measured 0.0028 ms per 128-frame block on the JVM, 0.000035 on JavaScript and
+ ;; 0.00006 on Wasm -- the two browser kernels are *faster* than the JVM's here,
+ ;; which is worth knowing before reading a limit as headroom. Two orders of
+ ;; magnitude of headroom, because the machine's state is not the DSP's business.
+ {:jvm {:limit 0.05 :mode :warn}
+  :js {:limit 0.002 :mode :warn}
+  :wasm {:limit 0.003 :mode :warn}}
+
+ :throughput-per-second
+ ;; Measured 353,000 blocks per second on the JVM, 28.6 million on JavaScript and
+ ;; 16.7 million on Wasm. Warn for the same reason as latency, with the same
+ ;; headroom -- and `:at-least`, because throughput is a floor: written as a
+ ;; ceiling this entry would read as breached on every run that passed.
+ {:jvm {:limit 20000 :mode :warn :compare :at-least}
+  :js {:limit 1000000 :mode :warn :compare :at-least}
+  :wasm {:limit 500000 :mode :warn :compare :at-least}}}

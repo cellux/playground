@@ -214,6 +214,30 @@
   (is (suites/non-check-row? "browser suite"))
   (is (not (suites/non-check-row? "JavaScript pool host"))))
 
+(def passing-zero-alloc
+  "What a zero-allocation arm reports when it passes, in `harness.browser`'s shape.
+
+  A fixture for the same reason the measurements are one: the numbers come from a
+  real page run, and what these tests are about is what a verdict does with them."
+  {:passed? true
+   :limit 0.1
+   :figures [{:target :js :precision :f32 :bytes-per-block 4.6
+              :control-bytes-per-block 136.3 :fraction 0.034 :failures []}
+             {:target :wasm :precision :f32 :bytes-per-block 9.5
+              :control-bytes-per-block 152.6 :fraction 0.062 :failures []}]
+   :attachment {:types ["worklet"] :sessions 1 :worklets ["a"] :addressable? false}
+   :failures []
+   :detail "2 adapter render paths allocate nothing this instrument can see"})
+
+(def browser-measurements
+  "What a browser run measures, in the shape `harness.browser` reports it.
+
+  A fixture rather than a run: these tests are about what the budget arm does with
+  numbers, and a browser run is what the suites themselves are for. The numbers
+  are the ones measured on this machine, inside the configured limits."
+  {:js {:allocation-bytes 0.07 :latency-ms 3.5e-5 :throughput-per-second 2.86e7}
+   :wasm {:allocation-bytes 0.15 :latency-ms 6.0e-5 :throughput-per-second 1.67e7}})
+
 (defn- a-run
   "A decoded page run over the recorded vocabulary, with `failing` rows failed.
 
@@ -233,14 +257,20 @@
       :results rows})))
 
 (deftest a-verdict-is-made-of-its-own-rows-its-reading-and-its-budgets
-  (let [verdict (suites.browser/verdict :js (a-run) (bench/check-budgets!))]
+  (let [verdict (suites.browser/verdict :js (a-run)
+                                        (bench/check-budgets! [:js] browser-measurements)
+                                        passing-zero-alloc)]
     (is (true? (:passed? verdict)))
     (is (= 48 (:total (:result verdict))) "17 its own, 31 shared")
     (is (true? (:total? (:coverage verdict))))
     (is (= [] (:failures verdict))))
   (let [failing (a-run #{"Wasm pool host"})
-        wasm (suites.browser/verdict :wasm failing (bench/check-budgets!))
-        js (suites.browser/verdict :js failing (bench/check-budgets!))]
+        wasm (suites.browser/verdict :wasm failing
+                                     (bench/check-budgets! [:wasm] browser-measurements)
+                                     passing-zero-alloc)
+        js (suites.browser/verdict :js failing
+                                   (bench/check-budgets! [:js] browser-measurements)
+                                   passing-zero-alloc)]
     (is (false? (:passed? wasm)))
     (is (= [[:wasm "Wasm pool host" "mismatch"]] (:failures wasm)))
     ;; The page failed, and the JS verdict is still the JS target's own: a row
@@ -249,6 +279,40 @@
     ;; would answer "is this target releasable?" with somebody else's answer.
     (is (true? (:passed? js)))
     (is (= 48 (:total (:result js))))))
+
+(deftest a-zero-alloc-failure-belongs-to-the-arm-that-owns-it
+  ;; The runtime arm measures both browser targets in one run, and a verdict
+  ;; narrows it to its own targets -- the wasm adapter's failure is the wasm arm's
+  ;; to report, exactly as a row another arm owns is that arm's to fail on. The
+  ;; umbrella arm runs both targets' shared checks, so it reports both.
+  (let [wasm-failure {:passed? false
+                      :limit 0.1
+                      :figures []
+                      :attachment {:types ["worklet"] :worklets ["a"]
+                                   :addressable? false}
+                      :failures [[:wasm :f32 "the adapter allocates 200 bytes per block"]]}
+        js (suites.browser/verdict :js (a-run)
+                                   (bench/check-budgets! [:js] browser-measurements)
+                                   wasm-failure)
+        wasm (suites.browser/verdict :wasm (a-run)
+                                     (bench/check-budgets! [:wasm] browser-measurements)
+                                     wasm-failure)]
+    (is (true? (:passed? js)))
+    (is (= [] (:failures js)))
+    (is (false? (:passed? wasm)))
+    (is (= [[:wasm "zero-alloc wasm/f32"
+             "the adapter allocates 200 bytes per block"]]
+           (:failures wasm)))))
+
+(deftest a-run-that-measured-no-adapter-allocation-fails
+  ;; A run started without the measurement reports no arm, and an arm nothing
+  ;; measured has not passed -- the same rule the budgets follow.
+  (let [verdict (suites.browser/verdict :js (a-run)
+                                        (bench/check-budgets! [:js] browser-measurements)
+                                        nil)]
+    (is (false? (:passed? verdict)))
+    (is (= [[:js "zero-alloc" "the run measured no adapter allocation"]]
+           (:failures verdict)))))
 
 ;;; The one exclusion ----------------------------------------------------------
 
@@ -265,23 +329,109 @@
 
 ;;; Budgets -------------------------------------------------------------------
 
-(deftest no-budgets-are-configured-and-that-is-said
-  (let [{:keys [passed? checked unsupported detail]} (bench/check-budgets!)]
-    (is (true? passed?) "an empty budget file is a legitimate state")
-    (is (= [] checked))
-    (is (= [] unsupported))
-    (is (= "no budgets configured" detail)
-        "and a state, not a silence: the arm says what it found")))
+(deftest the-configured-budgets-are-measured-and-met
+  ;; The budgets in `budgets.edn` are real, and this is the arm that says so: each
+  ;; one is measured by a sensor (`bench/sensors`) and the file's own limits hold.
+  (testing "the JVM's, which this process can measure by itself"
+    (let [{:keys [passed? checked warned unsupported failed detail]}
+          (bench/check-budgets! [:jvm])]
+      (is (true? passed?) (str "budgets: " detail))
+      (is (= [] unsupported) "every configured budget has a sensor")
+      (is (= [] failed))
+      (is (seq checked) "and something was measured")
+      (is (some (fn [[metric]] (= :allocation-bytes metric)) checked)
+          "including the allocation the host paths are held to")
+      (is (every? (fn [[_metric target _value _limit]] (= :jvm target)) checked))
+      (is (every? (fn [[_metric target _value _limit]] (= :jvm target)) warned)
+          "timing is a warning, and only the JVM's is measured here")))
+  (testing "the browser targets', which need a run to measure them"
+    (let [{:keys [passed? unsupported failed detail]} (bench/check-budgets!)]
+      (is (false? passed?)
+          "a budget nothing measured is not a budget that held")
+      (is (= 6 (count unsupported)) "three metrics on each of two targets")
+      (is (= [[:allocation-bytes :js "no-value"] [:allocation-bytes :wasm "no-value"]]
+             failed)
+          "the :fail entries fail the run; the timing ones are warnings")
+      (is (re-find #"failed" detail))))
+  (testing "and with a run's measurements they hold"
+    (let [{:keys [passed? checked failed]}
+          (bench/check-budgets! [:js :wasm] browser-measurements)]
+      (is (true? passed?))
+      (is (= [] failed))
+      (is (= #{:js :wasm}
+             (into #{} (map (fn [[_metric target _value _limit]] target)) checked))
+          "both targets, and nothing else"))))
+
+(deftest a-real-sensor-fails-a-tightened-limit
+  ;; `PLAN.md` §7's acceptance criterion, with the *real* sensor rather than a
+  ;; synthetic one: tighten a limit under what the JVM actually allocates and the
+  ;; budget fails, naming the metric and the two numbers.
+  (let [measured (:allocation-bytes (bench/jvm-process-measurement))]
+    (is (number? measured) "the JVM reports what a block allocates")
+    (testing "a limit under the measurement fails"
+      (with-redefs [bench/read-budgets
+                    (constantly {:allocation-bytes {:jvm {:limit (- measured 0.5)}}})]
+        (let [{:keys [passed? failed]} (bench/check-budgets!)]
+          (is (false? passed?))
+          (is (= [[:allocation-bytes :jvm]] (mapv (fn [[metric target _reason]]
+                                                    [metric target])
+                                                  failed))))))
+    (testing "and a limit over it holds"
+      (with-redefs [bench/read-budgets
+                    (constantly {:allocation-bytes {:jvm {:limit (+ measured 8.0)}}})]
+        (is (true? (:passed? (bench/check-budgets!))))))))
+
+(deftest a-tightened-browser-limit-fails
+  ;; The same half of `PLAN.md` §7's acceptance criterion, on a target this
+  ;; process cannot measure: the measurements that meet the configured limits
+  ;; breach a tightened one, and the failure names metric and target.
+  (with-redefs [bench/read-budgets
+                (constantly {:allocation-bytes {:js {:limit 0.05}
+                                                :wasm {:limit 0.05}}})]
+    (let [{:keys [passed? failed]} (bench/check-budgets! [:js :wasm]
+                                                         browser-measurements)]
+      (is (false? passed?))
+      (is (= [[:allocation-bytes :js] [:allocation-bytes :wasm]]
+             (mapv (fn [[metric target _reason]] [metric target]) failed))))))
+
+(deftest a-throughput-budget-is-a-floor
+  ;; Throughput is the one metric whose bound is what a target has to keep *up*.
+  ;; Written as a ceiling, a passing run reads as breached -- which is how the
+  ;; first version of these budgets shipped, and why `:compare` exists.
+  (with-redefs [bench/read-budgets
+                (constantly {:throughput-per-second
+                             {:js {:limit 1000 :mode :warn :compare :at-least}}})]
+    (testing "above the floor is met"
+      (is (= [[:throughput-per-second :js 5000 1000]]
+             (:checked (bench/check-budgets! [:js] {:js {:throughput-per-second 5000}})))))
+    (testing "below it is a breach"
+      (is (= [[:throughput-per-second :js 5 1000]]
+             (:warned (bench/check-budgets! [:js] {:js {:throughput-per-second 5}}))))))
+  (testing "and a direction nothing understands is malformed"
+    (with-redefs [bench/read-budgets
+                  (constantly {:latency-ms {:js {:limit 1.0
+                                                 :compare :sideways}}})]
+      (is (= [[:latency-ms :js "malformed"]] (:failed (bench/check-budgets!)))))))
+
+(deftest a-target-with-no-budgets-yet-says-so
+  ;; `:interpreter` is one of the four targets the plan's budget vocabulary names,
+  ;; and the one nothing is configured for yet: an arm asked for a target with no
+  ;; entries says which target it found nothing for, rather than reporting the
+  ;; absence of a budget as if it had one.
+  (let [{:keys [passed? detail]} (bench/check-budgets! [:interpreter])]
+    (is (true? passed?))
+    (is (re-find #"no budgets for" detail))))
 
 (deftest a-budget-with-no-sensor-fails
   ;; The point of the arm being *named*: a budget nothing measures must not pass
-  ;; as if it had. Written against `read-budgets` so it holds until a sensor
-  ;; exists, and after.
-  (with-redefs [bench/read-budgets (constantly {:latency-ms {:jvm {:limit 1.0}}})]
+  ;; as if it had. Written against a target that will never have a sensor — every
+  ;; real pair gets one eventually, and this property is about the ones that do
+  ;; not — and against `read-budgets`, so it holds whatever `budgets.edn` says.
+  (with-redefs [bench/read-budgets (constantly {:latency-ms {:gpu {:limit 1.0}}})]
     (let [{:keys [passed? unsupported failed detail]} (bench/check-budgets!)]
       (is (false? passed?))
-      (is (= [[:latency-ms :jvm :no-sensor]] unsupported))
-      (is (= [[:latency-ms :jvm "no-sensor"]] failed))
+      (is (= [[:latency-ms :gpu :no-sensor]] unsupported))
+      (is (= [[:latency-ms :gpu "no-sensor"]] failed))
       (is (re-find #"1 of 1 budgets failed" detail)))))
 
 (deftest an-unknown-metric-fails
@@ -294,7 +444,7 @@
 
 (deftest a-warn-mode-breach-does-not-fail-the-run
   (with-redefs [bench/read-budgets (constantly {:latency-ms {:js {:limit 1.0 :mode :warn}}})
-                bench/sensors {:latency-ms {:js (fn [_] 2.0)}}]
+                bench/sensors {:latency-ms {:js (fn [_ _] 2.0)}}]
     (let [{:keys [passed? checked warned failed]} (bench/check-budgets!)]
       (is (true? passed?) "a warning is recorded, not enforced")
       (is (empty? checked))
@@ -303,28 +453,28 @@
 
 (deftest a-breaching-measurement-fails-and-a-passing-one-does-not
   (with-redefs [bench/read-budgets (constantly {:latency-ms {:wasm {:limit 1.0}}})
-                bench/sensors {:latency-ms {:wasm (fn [_] 2.0)}}]
+                bench/sensors {:latency-ms {:wasm (fn [_ _] 2.0)}}]
     (let [{:keys [passed? checked failed]} (bench/check-budgets!)]
       (is (false? passed?))
       (is (= [] checked))
       (is (= [[:latency-ms :wasm "2.0 > 1.0"]] failed))))
   (with-redefs [bench/read-budgets (constantly {:latency-ms {:wasm {:limit 1.0}}})
-                bench/sensors {:latency-ms {:wasm (fn [_] 0.5)}}]
+                bench/sensors {:latency-ms {:wasm (fn [_ _] 0.5)}}]
     (let [{:keys [passed? checked failed]} (bench/check-budgets!)]
       (is (true? passed?))
       (is (= [[:latency-ms :wasm 0.5 1.0]] checked))
       (is (= [] failed))))
   ;; A sensor that cannot measure this run is unsupported, not zero.
   (with-redefs [bench/read-budgets (constantly {:latency-ms {:wasm {:limit 1.0}}})
-                bench/sensors {:latency-ms {:wasm (fn [_] nil)}}]
+                bench/sensors {:latency-ms {:wasm (fn [_ _] nil)}}]
     (is (= [[:latency-ms :wasm :no-value]] (:unsupported (bench/check-budgets!))))))
 
 (deftest a-suite-checks-only-its-own-targets-budgets
   (with-redefs [bench/read-budgets (constantly {:latency-ms {:js {:limit 1.0}
                                                              :wasm {:limit 1.0}}})]
-    (is (= [[:latency-ms :js :no-sensor]] (:unsupported (bench/check-budgets! [:js]))))
-    (is (= [[:latency-ms :wasm :no-sensor]] (:unsupported (bench/check-budgets! [:wasm]))))
-    (is (= [[:latency-ms :js :no-sensor] [:latency-ms :wasm :no-sensor]]
+    (is (= [[:latency-ms :js :no-value]] (:unsupported (bench/check-budgets! [:js]))))
+    (is (= [[:latency-ms :wasm :no-value]] (:unsupported (bench/check-budgets! [:wasm]))))
+    (is (= [[:latency-ms :js :no-value] [:latency-ms :wasm :no-value]]
            (:unsupported (bench/check-budgets! [:js :wasm]))))))
 
 ;;; The entrypoints ------------------------------------------------------------

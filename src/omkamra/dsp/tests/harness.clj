@@ -6,7 +6,8 @@
   dropped before keywordizing, or every lookup by case id silently matches
   nothing — and the two queries over a result that a parity check needs: whether
   one case ran and on which targets, and what a whole run proved per case."
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [omkamra.dsp.harness.browser :as browser]
             [omkamra.dsp.harness.conformance :as conformance]
@@ -298,3 +299,105 @@
     ;; of the window — the first one after the leading ellipsis.
     (is (= "1" (subs (:actual difference) 49 50)))
     (is (= "2" (subs (:expected difference) 49 50)))))
+
+;;; The worklet render path's static zero-allocation arm -------------------------
+
+(deftest the-worklet-adapters-allocate-nothing-their-render-path-can-see
+  ;; The static half of `PLAN.md` §7's zero-allocation arm: what a scan of the
+  ;; emitted JavaScript can say, which is less than the runtime arm says and needs
+  ;; no browser. Scoped to `process()`, because a module-level closure or literal
+  ;; is the module's shape rather than the path that runs per block (`D103`).
+  (doseq [kind [:js :wasm]]
+    (let [source (worklet/adapter-source kind)]
+      (is (some? (worklet/process-body source))
+          (str (name kind) " has a process() to inspect"))
+      (is (= [] (worklet/allocation-findings source))
+          (str (name kind) " render path: "
+               (pr-str (worklet/allocation-findings source)))))))
+
+(deftest an-allocating-render-path-is-found-named-and-located
+  ;; The R5 the check needs, and the reason its pattern list is the one it is: an
+  ;; allocating path has to be caught, by pattern, with the line it is on.
+  (let [source (str "(class A {\n"
+                    "  process(inputs, outputs) {\n"
+                    "    const first = 0;\n"
+                    "    return this.x.subarray(0, 4);\n"
+                    "  }\n"
+                    "})")
+        findings (worklet/allocation-findings source)]
+    (is (= [:subarray] (mapv :pattern findings)))
+    (is (= [4] (mapv :line findings))
+        "the line is the line in the module, not in the body")
+    (is (= ["return this.x.subarray(0, 4);"] (mapv :text findings))))
+  ;; A module with no process() is unreadable, not clean: a check that reads
+  ;; nothing must not report nothing.
+  (is (= [:no-process]
+         (mapv :pattern (worklet/allocation-findings "(class A { render() {} })"))))
+  ;; And the patterns that were dropped are dropped on purpose: Squint emits an
+  ;; IIFE for a `let`, and the adapters call `.apply` with a reused array, so a
+  ;; scan that flagged either would fire on every adapter and mean nothing.
+  (is (= [] (worklet/allocation-findings
+             "(class A { process() { return (() => { return 1; })(); } })")))
+  (is (= [] (worklet/allocation-findings
+             "(class A { process() { return f.apply(null, reused); } })"))))
+
+;;; One owner for the browser world's blob URLs (P16) ----------------------------
+
+(defn- source-text
+  "A DSP source file's text, read from the repository root the suite runs in."
+  [path]
+  (slurp (io/file (str "src/omkamra/dsp/" path))))
+
+(defn- blob-url-sites
+  "How many blob-URL sites a source text spells out for itself.
+
+  A *site* is a place that makes a module URL, and each is one decision about a
+  URL's lifetime; the count is what makes this checkable rather than a matter of
+  taste. The revoke count is reported beside the create count because a URL that
+  is made and never revoked, and one that is revoked where it was made, are not
+  the same mistake -- the harness had both."
+  [text]
+  {:creates (count (re-seq #"createObjectURL" text))
+   :revokes (count (re-seq #"revokeObjectURL" text))
+   :blobs (count (re-seq #"js/Blob\." text))
+   :imports (count (re-seq #"import\(~\{\}\)" text))})
+
+(deftest the-browser-world-owns-its-blob-urls
+  ;; P16's testbed dedup. A blob URL is made in one place and revoked by the
+  ;; loader that made it, and those loaders are `hosts.browser`'s: the page used
+  ;; to spell out 29 of them -- make a blob, make a URL, import it, revoke it in a
+  ;; `finally` -- and the point of the check is that the thirtieth is a red test
+  ;; rather than one more copy.
+  (let [host (source-text "hosts/browser.cljs")
+        page (source-text "harness/testbed.cljs")]
+    (testing "the page makes no blob URL of its own"
+      (is (= {:creates 0 :revokes 0 :blobs 0 :imports 0}
+             (blob-url-sites page))
+          "the page loads modules through the host, not through its own blobs"))
+    (testing "the host owns them, in one place"
+      ;; One creation site, one import primitive, and revocation only inside the
+      ;; four loaders that make a URL: fewer creations than revocations is the
+      ;; shape a helper owning the lifetime has.
+      (is (= 1 (:creates (blob-url-sites host))))
+      ;; Three of them, one per loader: `import-module!` revokes the one URL it
+      ;; made, `import-modules!` revokes each in a loop, and the worklet loader
+      ;; revokes after `addModule` settles.
+      (is (= 3 (:revokes (blob-url-sites host))))
+      (is (= 1 (:blobs (blob-url-sites host))))
+      (is (= 1 (:imports (blob-url-sites host))))
+      (doseq [loader ["(defn module-url"
+                      "(defn import-module!"
+                      "(defn import-modules!"
+                      "(defn add-module-text!"]]
+        (is (str/includes? host loader) (str loader " is the host's, not a copy"))))))
+
+(deftest a-blob-url-site-is-counted-wherever-it-appears
+  ;; The R5 the check above needs: it can only be green because there is nothing
+  ;; to count, so a site the scan cannot see would read as a clean page. This is
+  ;; the shape it must see -- the four steps the page used to repeat -- and it is
+  ;; counted, blobs and revocation included.
+  (is (= {:creates 1 :revokes 1 :blobs 1 :imports 1}
+         (blob-url-sites (str "(let [blob (js/Blob. #js [source] #js {:type \"text/javascript\"})\n"
+                              "      url (js/URL.createObjectURL blob)]\n"
+                              "  (-> (js* \"import(~{})\" url)\n"
+                              "      (.finally #(js/URL.revokeObjectURL url))))")))))

@@ -130,8 +130,8 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   `worklet_adapters/*`, zero `squint_core` imports, zero-alloc callback,
   testbed reconstruction removal.
 - **Verification:** `PLAN.md` §4 acceptance.
-- **Status:** **done** except the browser worklet-isolate CDP allocation check,
-  which is P16. Done: the adapters are standalone modules (no `squint_core`
+- **Status:** **done** (the last item of its scope, the testbed dedup, landed in
+  P16 as `D136`). Done: the adapters are standalone modules (no `squint_core`
   import, no placeholder, base class on `globalThis`) served by
   `harness/worklet.clj`; `hosts/browser.cljs` generates `parameter-descriptors`,
   `processor-options`, `registration-module`, and `install-worklet!`; the testbed
@@ -238,7 +238,8 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
 - **Scope:** `harness/compare.cljc`, `vectors.cljc`, three suites, EDN budgets,
   CDP zero-alloc check, doc reconciliation.
 - **Verification:** `PLAN.md` §7 acceptance and the completion criteria.
-- **Status:** **open**, and started (`D126`). Done: the harness's comparison is one
+- **Status:** **done** (`D126`–`D136`), which closes `PLAN.md` §7. Done: the
+  harness's comparison is one
   `.cljc` module, `omkamra.dsp.harness.compare` — the leaf rule, the one tolerance
   and the target allowed it, and a walk that reports a difference as a path, a
   kind, both values, an absolute and relative difference, a count and a maximum.
@@ -260,14 +261,30 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   `tests.suite/run-all!` reads three verdicts out of one JVM suite and *one* full
   page run — the browser verdicts are partitions of it, which is 80s instead of
   146s. A verdict is the rows, a reading that none of them went missing
-  (`suites/coverage`), and the target's budgets; the budget arm is wired and
-  reports "no budgets configured" until `budgets.edn` has entries, and a
-  configured budget with no sensor fails rather than passes. What remains is the
-  rest of `PLAN.md` §7, three items: the budget **sensors** (the framework measures
-  nothing yet); the **worklet-isolate CDP** zero-allocation check and its `R5`
-  negative control; and the **testbed dedup**, which is the largest one — 25
-  `createObjectURL` sites in `testbed.cljs` (4 more in `hosts/browser.cljs`) and 5
-  `WebAssembly.instantiate` sites, against §7's "~12 duplicated wrappers". The two
+  (`suites/coverage`), and the target's budgets; a configured budget with no sensor
+  fails rather than passes, and a browser target's budget fails without the run's
+  own measurements threaded in (`D134`). The **budget sensors are in**
+  (`D134`/`D135`): six JVM budgets with measured limits, the allocation one
+  catching a flaw in its own measurement first (a per-block figure divides the
+  meter's fixed slack by the block count), plus three on each browser target,
+  measured in the page for the timings and through CDP for the allocation a page
+  cannot see. The **static zero-allocation arm** is in, over the emitted worklet
+  modules, with §7's pattern list corrected by measurement: the closure and `apply`
+  patterns fire falsely on Squint's IIFEs and on the adapters' reused argument
+  array, so the retained set is the one with no false positive in emitted code. The
+  **runtime arm is in too** (`D135`): the CDP attach is attempted against a live
+  `AudioWorklet` and reported every run — Chromium announces the scope and
+  Playwright cannot address it — and the adapter's `process()` is measured on the
+  page's main thread, §7's documented fallback, on both targets and both precisions,
+  with a retained-allocation control, a rendered-sample guard and a fraction-of-the-
+  control bound. The **testbed dedup is done** (`D136`), which closes §7: the 29
+  blob-URL sites the page spelled out for itself plus the host's 2 are now one
+  creation site behind four loaders in `hosts/browser.cljs`, the page's private
+  `dynamic-import`/`compile-wasm`/`wat->bytes!` are gone, and the page loads WABT
+  once instead of twice — the host assembles. What is left of §7's "compile-and-
+  instantiate wrappers" is the standard `WebAssembly.instantiate`/`Module`
+  constructor called with site-specific glue, which is deliberately *not* wrapped,
+  and a test now holds the dedup (`tests/harness.clj`, with its `R5`). The two
   *definitions* that bullet also named are already single-homed: `bounded-loop-definition`
   lives in `testbed.clj` and the page fetches it over HTTP, and `lane-in-callee`
   lives in the shared `harness/call_fixture.cljc`.

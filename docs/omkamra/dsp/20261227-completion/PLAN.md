@@ -768,7 +768,18 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
       asserted rather than asserted-to-be-close.
   - Eliminate the ~12 duplicated JS blob-URL import/revoke and Wasm
     compile-and-instantiate wrappers via shared browser helpers in
-    `hosts/browser.cljs` / harness helpers.
+    `hosts/browser.cljs` / harness helpers. **In** (`D136`), measured first: 29
+    `createObjectURL` sites in `testbed.cljs` plus 2 in `hosts/browser.cljs` and 27
+    blob constructions, against a plan that said ~12 — the count grew with every
+    slice that installs something. They are now one creation site behind four
+    loaders in `hosts/browser.cljs` (`module-url`, `import-module!`,
+    `import-modules!`, `add-module-text!`), and the page's own `dynamic-import`,
+    `compile-wasm` and `wat->bytes!` are gone with its second WABT runtime: the host
+    assembles. The `compile-and-instantiate` half divides — the assembler was a real
+    duplicate and is single-homed; the `WebAssembly.instantiate`/`Module` calls that
+    remain are the standard API with site-specific glue and are deliberately not
+    wrapped. `tests/harness.clj` holds the dedup, with an `R5` that counts a site the
+    scan could miss.
   - Deduplicate `bounded-loop-definition`, `lane-in-callee`, and `equivalence.cljs`
     loops; remove dead `conformance.clj` `:wasm` method; remove stale
     8-skipped-library-def comments/marks in `tests/equivalence.clj`,
@@ -785,9 +796,9 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
   a browser suite's 48 or 51 rows, so running each arm's own selection runs 100
   rows to cover 69 checks and needs three browsers, for verdicts the one result
   already contains. `run-all!` is 80s where three page runs were 146s. Budgets are
-  wired as an arm per suite (`bench/check-budgets!`), with `budgets.edn` empty and
-  every suite reporting "no budgets configured"; a configured budget whose sensor
-  is missing fails.
+  wired as an arm per suite (`bench/check-budgets!`); a configured budget whose
+  sensor is missing fails, and the sensors are in (`D134`/`D135`) — measured limits
+  on the JVM and, for the browser targets, numbers a browser run measures itself.
   - **Shadow build wiring:** `suites/js` and `suites/wasm` **reuse the existing
     `:omkamra.dsp.harness.testbed` Shadow build** via a suite-selector hook
     (no new Shadow builds for P16; only H1 adds the `:audio-worklet` build,
@@ -818,12 +829,19 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
     checks live in a shared cross-target runner invoked by `parity` /
     `run-all!`.
 - **Performance & allocation budgets (EDN, separate from semantic tests):**
-  **Partly in** (`D132`): `budgets.edn` exists in the documented schema, the
-  metric vocabulary is closed (an unknown metric fails), and `check-budgets!`
-  reports pass/warn/fail separately from the semantic tests, per target, with a
-  malformed entry, an unknown metric, a missing sensor and a sensor with no value
-  all reported as failures under `:fail`. Every suite carries the arm. No sensor
-  is written yet, so no budget is measured.
+  **In** (`D132`, `D134`, `D135`): `budgets.edn` is in the documented schema with a
+  `:compare` direction (`:at-most` by default, `:at-least` for throughput, which is
+  a floor), the metric vocabulary is closed (an unknown metric fails), and
+  `check-budgets!` reports pass/warn/fail separately from the semantic tests, per
+  target, with a malformed entry, an unknown metric, a missing sensor and a sensor
+  with no value all reported as failures under `:fail`. Every suite carries the
+  arm, and the sensors measure: on the JVM allocation (against a no-op process),
+  latency, throughput and the pool's worst-case counters; on JS and Wasm three
+  numbers a browser run measures — the page times its own staged loop, and the
+  allocation comes from outside the page through CDP (`harness.cdp`), with the
+  instrument's floor subtracted in the same run. Limits are measured with headroom,
+  `:fail` only where the figure is a statement about the code, and timing always a
+  warning (`D134`).
   - Store baseline thresholds in `src/omkamra/dsp/harness/budgets.edn` with
     schema `{:metric {:target {:limit <number> :mode <:fail | :warn>}}}`
     covering allocation bytes, latency, throughput, and explicit
@@ -836,6 +854,10 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
 - **Browser zero-allocation verification (worklet-isolate aware):**
   1. Static check inspecting emitted/worklet `process()` path for forbidden
      patterns (`.subarray`, closures, object/array literals, dynamic calls).
+     **In** (`D134`), with the list corrected by measurement: the closure and
+     `apply` arms fire falsely on Squint's IIFEs and on the adapters' reused
+     argument array, so the retained set is the one with no false positive in
+     emitted code and the other two claims belong to the runtime arm.
   2. Runtime check in headless Chromium via CDP: because `AudioWorkletProcessor`
      runs in a separate V8 isolate (`AudioWorkletGlobalScope`), page-level
      `Runtime.getHeapUsage` misses worklet allocations. Attach to the worklet
@@ -846,6 +868,23 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
      `HeapProfiler`. Explicitly document Chromium/V8 API precision caveats, and
      include an **`R5` negative control** (an intentionally allocating
      `process()` that causes the check to fail).
+     **In** (`D135`), and the two halves of that turned out to be one answer each:
+     Chromium *does* announce the scope (`Target.setAutoAttach` with `:flatten
+     true` gives a `"worklet"` target with a child session id, never listed by
+     `Target.getTargets`), and Playwright's `CDPSession` cannot address it (no
+     `sessionId` argument; the legacy `Target.sendMessageToTarget` is accepted and
+     never answers). So the check takes the fallback the plan allowed — the
+     adapter's own `process()`, on the page's main thread, from the same served
+     module, generated shim and processor options a worklet gets — and it
+     *re-measures* the caveat every run: it keeps a real `AudioWorklet` alive,
+     attaches, and reports how many worklet targets it saw and that they were not
+     addressable. The `R5` is built in: the same loop with one retained allocation
+     per block is measured beside it, and the bound is a fraction of that control
+     rather than an absolute number, because the noise is the instrument's. Two
+     further guards came from bugs: the first control measured nothing (V8 deleted
+     an allocation nothing read, `T29`), and the measured loop returns its first
+     output sample so that a loop V8 deleted or a kernel that threw on every call
+     cannot read as clean (`T28`).
 - **Doc reconciliation:**
   - Update `PLAN.md` (this file's completion criteria), `TESTING.md` (new 3-suite
     nREPL commands), and `CURRENT_STATUS.md` / `CURRENT_ARCHITECTURE.md` once

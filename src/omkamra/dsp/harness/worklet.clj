@@ -94,3 +94,84 @@
         (let [source (standalone-source (slurp file))]
           (swap! cache assoc key source)
           source))))
+
+;;; ---------------------------------------------------------------------------
+;;; What the render path may not do
+;;; ---------------------------------------------------------------------------
+
+(def allocation-patterns
+  "What a worklet `process()` path may not contain, as `[name regex why]`.
+
+  A heuristic, not a proof, and its limits were *measured* rather than assumed.
+  `PLAN.md` §7 asks for a scan of ``.subarray``, closures, object and array
+  literals, and dynamic calls; run against the emitted adapters, the closure and
+  `apply` arms fire immediately and falsely. Squint compiles a `let` or an `if`
+  into an immediately-invoked arrow function, so the render path is full of
+  `(() => { ... })()`, and `process_args.apply(kernel, process_args)` passes an
+  array the adapter reuses rather than building one (`D103`). A regex cannot tell
+  either from an allocation, and a check that always fires is not a check.
+
+  What is left is the set with no false positive in emitted code: a view, a fresh
+  object or array literal, a spread, a bound function. That is a smaller claim than
+  §7's list and an honest one; the closure and dynamic-call claims belong to the
+  runtime arm, which measures the render path in its own isolate instead of
+  guessing from its text."
+  [[:subarray #"\.subarray\s*\(" "a view allocates a wrapper object"]
+   [:object-literal #"[=(,]\s*\{[^}]*\}" "an object literal allocates"]
+   [:array-literal #"[=(,]\s*\[[^\]]*\]" "an array literal allocates"]
+   [:spread #"\.\.\." "a spread builds an argument array"]
+   [:bind #"\.bind\s*\(" "bind allocates a bound function"]])
+
+(defn- balanced-block
+  "The `{...}` from the first `{` at or after `from`, by brace count.
+
+  Brace counting, not parsing: a `{` inside a string would fool it, which is
+  acceptable for a heuristic that reads emitted code rather than hand-written, and
+  is written down here so nobody has to discover it."
+  [text from]
+  (when-let [open (str/index-of text "{" from)]
+    (loop [index (inc (long open))
+           depth 1]
+      (when (< index (count text))
+        (let [character (.charAt ^String text index)]
+          (cond
+            (= character \{) (recur (inc index) (inc depth))
+            (= character \}) (if (= depth 1)
+                               (subs text open (inc index))
+                               (recur (inc index) (dec depth)))
+            :else (recur (inc index) depth)))))))
+
+(defn process-body
+  "The `process(...)` block of an emitted adapter, or `nil` when it has none.
+
+  Scoped on purpose: a module-level closure or object literal is not the render
+  path, and a check that flagged them would be flagging the module's shape."
+  [js]
+  (when-let [at (str/index-of js "process(")]
+    (balanced-block js at)))
+
+(defn allocation-findings
+  "What `allocation-patterns` finds in the render path of one emitted module.
+
+  Returns `[{:pattern :line :text :why} ...]`, empty when the path is clean, and a
+  single `:no-process` finding when there is no `process()` to read — a module that
+  cannot be inspected must not read as one that was inspected. `:line` is the line
+  in the *module*, not in the body, because a finding is read next to the file it
+  came from."
+  [js]
+  (if-let [body (process-body js)]
+    (let [offset (count (str/split (subs js 0 (str/index-of js body)) #"\n" -1))
+          lines (str/split-lines body)]
+      (vec (for [[name pattern why] allocation-patterns
+                 [index line] (keep-indexed (fn [index line]
+                                              (when (re-find pattern line)
+                                                [index line]))
+                                            lines)]
+             {:pattern name
+              :line (+ offset (long index))
+              :text (str/trim line)
+              :why why})))
+    [{:pattern :no-process
+      :line nil
+      :text nil
+      :why "the module has no process() to inspect"}]))

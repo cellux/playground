@@ -33,8 +33,7 @@
             [omkamra.dsp.reference :as reference]
             [omkamra.dsp.schedule :as schedule]
             [omkamra.dsp.source :as source]
-            [omkamra.dsp.synth.pool :as pool]
-            ["wabt" :default wabt]))
+            [omkamra.dsp.synth.pool :as pool]))
 
 (defonce app-state (atom nil))
 (defonce ^:private last-results (atom nil))
@@ -135,10 +134,6 @@
            (when max-abs-diff (str ", largest absolute difference " max-abs-diff))
            (when (> (:count report) 1)
              (str ", " (:count report) " differences"))))))
-
-(defn- dynamic-import
-  [url]
-  (js* "import(~{})" url))
 
 ;; ---------------------------------------------------------------------------
 ;; Plan decoding and the browser-side interpreter oracle
@@ -300,13 +295,10 @@
 (defn- js-process-outputs
   "Import a JS source string and run the plan, returning the raw outputs."
   [source plan precision]
-  (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-        url (js/URL.createObjectURL blob)]
-    (-> (dynamic-import url)
-        (.then
-         (clojure.core/fn [module]
-           (replay-process plan (js-process-runner module precision plan))))
-        (.finally #(js/URL.revokeObjectURL url)))))
+  (-> (browser-host/import-module! source)
+      (.then
+       (clojure.core/fn [module]
+         (replay-process plan (js-process-runner module precision plan))))))
 
 (defn- run-process-case-on-js
   [c precision optimize?]
@@ -326,8 +318,6 @@
                                    (describe-mismatch :js precision actual expected)))
                     {:target :js :passed? true})))))))))
 
-(declare compile-wasm)
-
 (defn- wasm-process-outputs
   "Instantiate a Wasm module and run its plan, returning the raw outputs.
 
@@ -336,7 +326,7 @@
   under the documented Wasm tolerance (D14), while the optimizer differential
   compares two runs of the same case bit for bit."
   [wat metadata plan precision]
-  (-> (compile-wasm wat)
+  (-> (browser-host/assemble-wasm! wat)
       (.then
        (clojure.core/fn [bytes]
          (-> (js/WebAssembly.instantiate bytes)
@@ -474,15 +464,12 @@
 (defn- js-function-outputs
   "Import a JS function module and apply it to every vector in the plan."
   [source plan]
-  (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-        url (js/URL.createObjectURL blob)]
-    (-> (dynamic-import url)
-        (.then
-         (clojure.core/fn [module]
-           (let [invoke (gobj/get module "invoke")]
-             (mapv (fn [args] (apply invoke (decode-values args)))
-                   (:vectors plan)))))
-        (.finally #(js/URL.revokeObjectURL url)))))
+  (-> (browser-host/import-module! source)
+      (.then
+       (clojure.core/fn [module]
+         (let [invoke (gobj/get module "invoke")]
+           (mapv (fn [args] (apply invoke (decode-values args)))
+                 (:vectors plan)))))))
 
 (defn- run-function-case!
   [c precision optimize?]
@@ -634,23 +621,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Worklet and Wasm trap checks
 ;; ---------------------------------------------------------------------------
-
-(defn- compile-wasm
-  [wat]
-  (-> (wabt)
-      (.then
-       (fn [^js wabt-instance]
-         (let [^js module (.parseWat wabt-instance "kernel.wat" wat)]
-           (.validate module)
-           (let [^js binary (.toBinary module #js {:write_debug_names true})
-                 bytes (.-buffer binary)]
-             (.destroy module)
-             bytes))))))
-
-(defn wat->bytes!
-  "Compile WAT to a Wasm ArrayBuffer through the browser WABT runtime."
-  [wat]
-  (compile-wasm wat))
 
 (defn- worklet-ready
   [node]
@@ -921,7 +891,7 @@
          (let [layout metadata
                input-offset (region-offset layout :input)
                output-offset (region-offset layout :output)]
-           (-> (compile-wasm wat)
+           (-> (browser-host/assemble-wasm! wat)
                (.then
                 (fn [bytes]
                   (-> (js/WebAssembly.instantiate bytes)
@@ -1138,7 +1108,7 @@
         (.then
          (fn [[wat metadata]]
            (let [layout metadata]
-             (-> (compile-wasm wat)
+             (-> (browser-host/assemble-wasm! wat)
                  (.then (fn [bytes] (js/WebAssembly.instantiate bytes)))
                  (.then
                   (fn [result]
@@ -1233,18 +1203,15 @@
     (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
         (.then
          (fn [[source plan]]
-           (let [controls (decode-values (:controls plan))
-                 blob (js/Blob. #js [source] #js {:type "text/javascript"})
-                 url (js/URL.createObjectURL blob)]
-             (-> (dynamic-import url)
+           (let [controls (decode-values (:controls plan))]
+             (-> (browser-host/import-module! source)
                  (.then (fn [module]
                           (instance-independence
                            :js
                            (fn [count]
                              (js/Promise.resolve
                               (mapv (fn [_] (js-process-instance module precision controls))
-                                    (range count)))))))
-                 (.finally #(js/URL.revokeObjectURL url)))))))))
+                                    (range count))))))))))))))
 
 (defn- wasm-independence-test
   [precision]
@@ -1259,7 +1226,7 @@
         (.then
          (fn [[plan wat layout]]
            (let [controls (decode-values (:controls plan))]
-             (-> (compile-wasm wat)
+             (-> (browser-host/assemble-wasm! wat)
                  (.then
                   (fn [bytes]
                     (instance-independence
@@ -1385,13 +1352,9 @@
     (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
         (.then
          (fn [[source plan]]
-           (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-                 url (js/URL.createObjectURL blob)
-                 controls (decode-values (:controls plan))
+           (let [controls (decode-values (:controls plan))
                  control-name (get-in (plan-ir plan) [:controls 0 :name])]
-             ;; The blob URL is deliberately not revoked: the testbed is a
-             ;; one-shot page and the source is a few KB.
-             (-> (dynamic-import url)
+             (-> (browser-host/import-module! source)
                  (.then
                   (fn [module]
                     (schedule-verdict
@@ -1419,7 +1382,7 @@
          (fn [[plan wat layout]]
            (let [controls (decode-values (:controls plan))
                  control-name (get-in (plan-ir plan) [:controls 0 :name])]
-             (-> (compile-wasm wat)
+             (-> (browser-host/assemble-wasm! wat)
                  (.then
                   (fn [bytes]
                     (schedule-verdict
@@ -1576,19 +1539,16 @@
             (response-text "/omkamra/dsp/harness/testbed/synth-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)]
-           (-> (dynamic-import url)
-               (.then
-                (clojure.core/fn [module]
-                  (let [abi (:abi bundle)]
-                    (check-host-pool
-                     "JavaScript pool host"
-                     (:runtime bundle) abi (reader/read-string (:ir bundle))
-                     (get-in abi [:channels :count])
-                     (js-kernels/js-kernel (gobj/get module "createKernel") abi
-                                           {:precision (:precision bundle)})))))
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [abi (:abi bundle)]
+                  (check-host-pool
+                   "JavaScript pool host"
+                   (:runtime bundle) abi (reader/read-string (:ir bundle))
+                   (get-in abi [:channels :count])
+                   (js-kernels/js-kernel (gobj/get module "createKernel") abi
+                                         {:precision (:precision bundle)}))))))))))
 
 (defn- wasm-pool-test
   "The Wasm host: the same differential check over a kernel that writes into its
@@ -1597,7 +1557,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/synth-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -1695,19 +1655,16 @@
             (response-text "/omkamra/dsp/harness/testbed/lane-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)]
-           (-> (dynamic-import url)
-               (.then
-                (clojure.core/fn [module]
-                  (let [abi (:abi bundle)]
-                    (check-lane-pool
-                     "JavaScript lane delivery"
-                     (:runtime bundle) abi (reader/read-string (:ir bundle))
-                     (or (get-in abi [:channels :count]) 1)
-                     (js-kernels/js-kernel (gobj/get module "createKernel") abi
-                                           {:precision (:precision bundle)})))))
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [abi (:abi bundle)]
+                  (check-lane-pool
+                   "JavaScript lane delivery"
+                   (:runtime bundle) abi (reader/read-string (:ir bundle))
+                   (or (get-in abi [:channels :count]) 1)
+                   (js-kernels/js-kernel (gobj/get module "createKernel") abi
+                                         {:precision (:precision bundle)}))))))))))
 
 (defn- wasm-lane-test
   "The Wasm host: the region is copied into each instance's linear memory."
@@ -1715,7 +1672,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/lane-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -1817,19 +1774,16 @@
             (response-text "/omkamra/dsp/harness/testbed/bend-lane-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)]
-           (-> (dynamic-import url)
-               (.then
-                (clojure.core/fn [module]
-                  (let [abi (:abi bundle)]
-                    (check-channel-lane-pool
-                     "JavaScript channel lane"
-                     (:runtime bundle) abi (reader/read-string (:ir bundle))
-                     (or (get-in abi [:channels :count]) 1)
-                     (js-kernels/js-kernel (gobj/get module "createKernel") abi
-                                           {:precision (:precision bundle)})))))
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [abi (:abi bundle)]
+                  (check-channel-lane-pool
+                   "JavaScript channel lane"
+                   (:runtime bundle) abi (reader/read-string (:ir bundle))
+                   (or (get-in abi [:channels :count]) 1)
+                   (js-kernels/js-kernel (gobj/get module "createKernel") abi
+                                         {:precision (:precision bundle)}))))))))))
 
 (defn- wasm-channel-lane-test
   "The Wasm host over the same pool: each instance owns its memory, so the curve
@@ -1838,7 +1792,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/bend-lane-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -1895,19 +1849,16 @@
             (response-text "/omkamra/dsp/harness/testbed/shared-voice-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)]
-           (-> (dynamic-import url)
-               (.then
-                (clojure.core/fn [module]
-                  (let [abi (:abi bundle)]
-                    (check-shared-pool
-                     "JavaScript shared parameter"
-                     (:runtime bundle) abi (reader/read-string (:ir bundle))
-                     (or (get-in abi [:channels :count]) 1)
-                     (js-kernels/js-kernel (gobj/get module "createKernel") abi
-                                           {:precision (:precision bundle)})))))
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [abi (:abi bundle)]
+                  (check-shared-pool
+                   "JavaScript shared parameter"
+                   (:runtime bundle) abi (reader/read-string (:ir bundle))
+                   (or (get-in abi [:channels :count]) 1)
+                   (js-kernels/js-kernel (gobj/get module "createKernel") abi
+                                         {:precision (:precision bundle)}))))))))))
 
 (defn- wasm-shared-test
   "The Wasm host: the pool's region is copied into each instance's memory."
@@ -1915,7 +1866,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/shared-voice-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -1935,19 +1886,16 @@
             (response-text "/omkamra/dsp/harness/testbed/voice-lane-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)]
-           (-> (dynamic-import url)
-               (.then
-                (clojure.core/fn [module]
-                  (let [abi (:abi bundle)]
-                    (check-voice-lane-pool
-                     "JavaScript voice lane delivery"
-                     (:runtime bundle) abi (reader/read-string (:ir bundle))
-                     (or (get-in abi [:channels :count]) 1)
-                     (js-kernels/js-kernel (gobj/get module "createKernel") abi
-                                           {:precision (:precision bundle)})))))
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [abi (:abi bundle)]
+                  (check-voice-lane-pool
+                   "JavaScript voice lane delivery"
+                   (:runtime bundle) abi (reader/read-string (:ir bundle))
+                   (or (get-in abi [:channels :count]) 1)
+                   (js-kernels/js-kernel (gobj/get module "createKernel") abi
+                                         {:precision (:precision bundle)}))))))))))
 
 (defn- wasm-voice-lane-test
   "The Wasm host: the region is each instance's own, in its own memory."
@@ -1955,7 +1903,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/voice-lane-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -2237,23 +2185,20 @@
             (response-text "/omkamra/dsp/harness/testbed/stateless-fused-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)]
-           (-> (dynamic-import url)
-               (.then
-                (clojure.core/fn [module]
-                  (let [abi (:abi bundle)]
-                    (check-stateless-fused-pool
-                     "JavaScript stateless fused pool"
-                     (:runtime bundle) (:base-abi bundle)
-                     (reader/read-string (:base-ir bundle))
-                     (or (get-in abi [:channels :count]) 1)
-                     (js-kernels/js-kernel
-                      (gobj/get module "createKernel") abi
-                      {:precision (:precision bundle)
-                       :mapping (fusion/runtime-mapping (:controls abi)
-                                                        (:fusion bundle))})))))
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [abi (:abi bundle)]
+                  (check-stateless-fused-pool
+                   "JavaScript stateless fused pool"
+                   (:runtime bundle) (:base-abi bundle)
+                   (reader/read-string (:base-ir bundle))
+                   (or (get-in abi [:channels :count]) 1)
+                   (js-kernels/js-kernel
+                    (gobj/get module "createKernel") abi
+                    {:precision (:precision bundle)
+                     :mapping (fusion/runtime-mapping (:controls abi)
+                                                      (:fusion bundle))}))))))))))
 
 (defn- wasm-stateless-fused-test
   "The Wasm host over the same pool: an empty partition has no layout segments in
@@ -2263,7 +2208,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/stateless-fused-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -2288,9 +2233,7 @@
             (response-text "/omkamra/dsp/harness/testbed/fused-pool-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)
-               run (clojure.core/fn [module]
+         (let [run (clojure.core/fn [module]
                      (let [abi (:abi bundle)
                            kernel (js-kernels/js-kernel
                                    (gobj/get module "createKernel") abi
@@ -2303,9 +2246,8 @@
                         (reader/read-string (:base-ir bundle))
                         (or (get-in abi [:channels :count]) 1)
                         kernel)))]
-           (-> (dynamic-import url)
-               (.then run)
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+           (-> (browser-host/import-module! source)
+               (.then run)))))))
 
 (defn- wasm-fused-pool-test
   "The Wasm host: the fused instance is one module instance, and a per-slot reset
@@ -2314,7 +2256,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-pool-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -2665,7 +2607,7 @@
                                  (browser-host/kernel-registration-module
                                   {:kernel-id kernel-id
                                    :kernel-source kernel-source}))
-                            :wasm (compile-wasm (:wat bundle)))
+                            :wasm (browser-host/assemble-wasm! (:wat bundle)))
                  ir (reader/read-string (:ir bundle))
                  oracle (clojure.core/fn [block-frames]
                           (pool-worklet-oracle (:runtime bundle) abi ir channels
@@ -2791,7 +2733,7 @@
                                                pool-event-timeline block-frames
                                                (pool-event-setup capacity)))
                  prepared (case target
-                            :wasm (compile-wasm (:wat bundle))
+                            :wasm (browser-host/assemble-wasm! (:wat bundle))
                             (js/Promise.resolve nil))]
              (-> (js/Promise.all
                   #js [prepared
@@ -3040,7 +2982,7 @@
                  restarting (replay (pool-split-lanes curve stride :restart)
                                     pool-split-block-frames)
                  prepared (case target
-                            :wasm (compile-wasm (:wat bundle))
+                            :wasm (browser-host/assemble-wasm! (:wat bundle))
                             (js/Promise.resolve nil))]
              (-> prepared
                  (.then
@@ -3317,34 +3259,25 @@
             (response-text "/omkamra/dsp/harness/testbed/fused-reference-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [make-url (clojure.core/fn [text]
-                          (js/URL.createObjectURL
-                           (js/Blob. #js [text] #js {:type "text/javascript"})))
-               fused-url (make-url source)
-               base-url (make-url (:base-source bundle))
-               abi (:abi bundle)
-               build (clojure.core/fn [module-url module-abi mapping]
-                       (-> (dynamic-import module-url)
+         (let [abi (:abi bundle)
+               build (clojure.core/fn [source module-abi mapping]
+                       (-> (browser-host/import-module! source)
                            (.then
                             (clojure.core/fn [module]
                               (js-kernels/js-kernel
                                (gobj/get module "createKernel") module-abi
                                (cond-> {:precision (:precision bundle)}
                                  mapping (assoc :mapping mapping)))))))
-               fused (build fused-url abi
+               fused (build source abi
                             (fusion/runtime-mapping (:controls abi) (:fusion bundle)))
-               plain (build base-url (:base-abi bundle) nil)]
+               plain (build (:base-source bundle) (:base-abi bundle) nil)]
            (-> (js/Promise.all #js [fused plain])
                (.then
                 (clojure.core/fn [[fused-kernel plain-kernel]]
                   (check-fused-reference
                    "JavaScript fused reference voice"
                    (:runtime bundle) (or (get-in abi [:channels :count]) 1)
-                   plain-kernel fused-kernel)))
-               (.finally
-                (clojure.core/fn []
-                  (js/URL.revokeObjectURL fused-url)
-                  (js/URL.revokeObjectURL base-url)))))))))
+                   plain-kernel fused-kernel)))))))))
 
 (defn- wasm-fused-reference-test
   "The Wasm host over the fused reference voice."
@@ -3352,8 +3285,8 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-reference-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (js/Promise.all #js [(compile-wasm (:wat bundle))
-                                  (compile-wasm (:base-wat bundle))])
+         (-> (js/Promise.all #js [(browser-host/assemble-wasm! (:wat bundle))
+                                  (browser-host/assemble-wasm! (:base-wat bundle))])
              (.then
               (clojure.core/fn [[fused-bytes base-bytes]]
                 (let [build (clojure.core/fn [bytes page-abi memory mapping]
@@ -3476,35 +3409,22 @@
       (.then
        (clojure.core/fn [[pool-bundle pool-source fused-bundle fused-source
                           inlined-bundle inlined-source]]
-         (let [pool-url (js/URL.createObjectURL
-                         (js/Blob. #js [pool-source] #js {:type "text/javascript"}))
-               fused-url (js/URL.createObjectURL
-                          (js/Blob. #js [fused-source] #js {:type "text/javascript"}))
-               inlined-url (js/URL.createObjectURL
-                            (js/Blob. #js [inlined-source]
-                                      #js {:type "text/javascript"}))]
-           (-> (js/Promise.all #js [(dynamic-import pool-url)
-                                    (dynamic-import fused-url)
-                                    (dynamic-import inlined-url)])
-               (.then
-                (clojure.core/fn [[pool-module fused-module inlined-module]]
-                  {:pool (attempt
-                          (clojure.core/fn []
-                            (bench-pool-ms
-                             pool-bundle
-                             (js-kernels/js-kernel (gobj/get pool-module "createKernel")
-                                                   (:abi pool-bundle)
-                                                   {:precision (:precision pool-bundle)})
-                             voices)))
-                   :fused (attempt (clojure.core/fn []
-                                     (bench-fused-js-ms fused-module fused-bundle)))
-                   :fused-inlined (attempt
-                                   (clojure.core/fn []
-                                     (bench-fused-js-ms inlined-module inlined-bundle)))}))
-               (.finally (clojure.core/fn []
-                           (js/URL.revokeObjectURL pool-url)
-                           (js/URL.revokeObjectURL fused-url)
-                           (js/URL.revokeObjectURL inlined-url)))))))))
+         (-> (browser-host/import-modules! [pool-source fused-source inlined-source])
+             (.then
+              (clojure.core/fn [[pool-module fused-module inlined-module]]
+                {:pool (attempt
+                        (clojure.core/fn []
+                          (bench-pool-ms
+                           pool-bundle
+                           (js-kernels/js-kernel (gobj/get pool-module "createKernel")
+                                                 (:abi pool-bundle)
+                                                 {:precision (:precision pool-bundle)})
+                           voices)))
+                 :fused (attempt (clojure.core/fn []
+                                   (bench-fused-js-ms fused-module fused-bundle)))
+                 :fused-inlined (attempt
+                                 (clojure.core/fn []
+                                   (bench-fused-js-ms inlined-module inlined-bundle)))})))))))
 
 (defn- bench-wasm
   "Time the three lowerings on the Wasm host."
@@ -3516,9 +3436,9 @@
                             "&inline=1"))])
       (.then
        (clojure.core/fn [[pool-bundle fused-bundle inlined-bundle]]
-         (-> (js/Promise.all #js [(compile-wasm (:wat pool-bundle))
-                                  (compile-wasm (:wat fused-bundle))
-                                  (compile-wasm (:wat inlined-bundle))])
+         (-> (js/Promise.all #js [(browser-host/assemble-wasm! (:wat pool-bundle))
+                                  (browser-host/assemble-wasm! (:wat fused-bundle))
+                                  (browser-host/assemble-wasm! (:wat inlined-bundle))])
              (.then
               (clojure.core/fn [[pool-bytes fused-bytes inlined-bytes]]
                 {:pool (attempt
@@ -3604,27 +3524,19 @@
             (response-text "/omkamra/dsp/harness/testbed/containment-source?case=loud")])
       (.then
        (clojure.core/fn [[bundle source loud-bundle loud-source]]
-         (let [voice-blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               loud-blob (js/Blob. #js [loud-source] #js {:type "text/javascript"})
-               voice-url (js/URL.createObjectURL voice-blob)
-               loud-url (js/URL.createObjectURL loud-blob)]
-           (-> (js/Promise.all #js [(dynamic-import voice-url)
-                                    (dynamic-import loud-url)])
-               (.then
-                (clojure.core/fn [[module loud-module]]
-                  (check-containment-scenarios
-                   "JavaScript containment"
-                   (:runtime bundle)
-                   (clojure.core/fn [mode]
-                     (js-kernels/js-kernel (gobj/get module "createKernel") (:abi bundle)
-                                           {:precision (:precision bundle) :containment mode}))
-                   (:runtime loud-bundle)
-                   (clojure.core/fn [mode]
-                     (js-kernels/js-kernel (gobj/get loud-module "createKernel") (:abi loud-bundle)
-                                           {:precision (:precision loud-bundle) :containment mode})))))
-               (.finally (clojure.core/fn []
-                           (js/URL.revokeObjectURL voice-url)
-                           (js/URL.revokeObjectURL loud-url)))))))))
+         (-> (browser-host/import-modules! [source loud-source])
+             (.then
+              (clojure.core/fn [[module loud-module]]
+                (check-containment-scenarios
+                 "JavaScript containment"
+                 (:runtime bundle)
+                 (clojure.core/fn [mode]
+                   (js-kernels/js-kernel (gobj/get module "createKernel") (:abi bundle)
+                                         {:precision (:precision bundle) :containment mode}))
+                 (:runtime loud-bundle)
+                 (clojure.core/fn [mode]
+                   (js-kernels/js-kernel (gobj/get loud-module "createKernel") (:abi loud-bundle)
+                                         {:precision (:precision loud-bundle) :containment mode}))))))))))
 
 (defn- wasm-containment-test
   []
@@ -3633,8 +3545,8 @@
             (fetch-edn "/omkamra/dsp/harness/testbed/containment-bundle?case=loud&target=wasm")])
       (.then
        (clojure.core/fn [[bundle loud-bundle]]
-         (-> (js/Promise.all #js [(compile-wasm (:wat bundle))
-                                  (compile-wasm (:wat loud-bundle))])
+         (-> (js/Promise.all #js [(browser-host/assemble-wasm! (:wat bundle))
+                                  (browser-host/assemble-wasm! (:wat loud-bundle))])
              (.then
               (clojure.core/fn [[voice-bytes loud-bytes]]
                 (let [voice-module (js/WebAssembly.Module. voice-bytes)
@@ -3813,37 +3725,27 @@
             (fetch-edn "/omkamra/dsp/harness/testbed/instrument-source")])
       (.then
        (clojure.core/fn [[bundle sources]]
-         (let [voice-blob (js/Blob. #js [(:voice sources)]
-                                    #js {:type "text/javascript"})
-               bus-blob (js/Blob. #js [(:bus sources)]
-                                  #js {:type "text/javascript"})
-               voice-url (js/URL.createObjectURL voice-blob)
-               bus-url (js/URL.createObjectURL bus-blob)]
-           (-> (js/Promise.all #js [(dynamic-import voice-url)
-                                    (dynamic-import bus-url)])
-               (.then
-                (clojure.core/fn [[voice-module bus-module]]
-                  (let [voice-kernel
-                        (js-kernels/js-kernel (gobj/get voice-module "createKernel")
-                                              (:voice-abi bundle)
-                                              {:precision (:precision bundle)
-                                               :containment :off})
-                        bus-runner
-                        (js-kernels/js-bus-kernel (gobj/get bus-module "createKernel")
-                                                  (:bus-abi bundle))]
-                    (check-reference-host "JavaScript instrument host"
-                                          bundle voice-kernel bus-runner 0.0))))
-               (.finally (clojure.core/fn []
-                           (js/URL.revokeObjectURL voice-url)
-                           (js/URL.revokeObjectURL bus-url)))))))))
+         (-> (browser-host/import-modules! [(:voice sources) (:bus sources)])
+             (.then
+              (clojure.core/fn [[voice-module bus-module]]
+                (let [voice-kernel
+                      (js-kernels/js-kernel (gobj/get voice-module "createKernel")
+                                            (:voice-abi bundle)
+                                            {:precision (:precision bundle)
+                                             :containment :off})
+                      bus-runner
+                      (js-kernels/js-bus-kernel (gobj/get bus-module "createKernel")
+                                                (:bus-abi bundle))]
+                  (check-reference-host "JavaScript instrument host"
+                                        bundle voice-kernel bus-runner 0.0)))))))))
 
 (defn- wasm-instrument-test
   []
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/instrument-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (js/Promise.all #js [(compile-wasm (:voice-wat bundle))
-                                  (compile-wasm (:bus-wat bundle))])
+         (-> (js/Promise.all #js [(browser-host/assemble-wasm! (:voice-wat bundle))
+                                  (browser-host/assemble-wasm! (:bus-wat bundle))])
              (.then
               (clojure.core/fn [[voice-bytes bus-bytes]]
                 (let [voice-module (js/WebAssembly.Module. voice-bytes)
@@ -3982,44 +3884,29 @@
             (fetch-edn "/omkamra/dsp/harness/testbed/bus-shared-source")])
       (.then
        (clojure.core/fn [[lane-bundle lane-sources shared-bundle shared-sources]]
-         (let [blobs (clojure.core/fn [sources]
-                       [(js/Blob. #js [(:voice sources)] #js {:type "text/javascript"})
-                        (js/Blob. #js [(:bus sources)] #js {:type "text/javascript"})])
-               [lane-voice lane-bus] (blobs lane-sources)
-               [shared-voice shared-bus] (blobs shared-sources)
-               urls #js [(js/URL.createObjectURL lane-voice)
-                         (js/URL.createObjectURL lane-bus)
-                         (js/URL.createObjectURL shared-voice)
-                         (js/URL.createObjectURL shared-bus)]]
-           (-> (js/Promise.all
-                #js [(dynamic-import (aget urls 0))
-                     (dynamic-import (aget urls 1))
-                     (dynamic-import (aget urls 2))
-                     (dynamic-import (aget urls 3))])
-               (.then
-                (clojure.core/fn [[lane-voice-module lane-bus-module
-                                   shared-voice-module shared-bus-module]]
-                  (let [run (clojure.core/fn [bundle voice-module bus-module kind values expected]
-                              (check-bus-region
-                               (str "JavaScript post-mix " (clojure.core/name kind))
-                               bundle
-                               (js-kernels/js-kernel (gobj/get voice-module "createKernel")
-                                                     (:voice-abi bundle)
-                                                     {:precision (:precision bundle)
-                                                      :containment :off})
-                               (js-kernels/js-bus-kernel (gobj/get bus-module "createKernel")
-                                                         (:bus-abi bundle))
-                               kind values expected))
-                        [[lane-kind lane-values lane-expected]
-                         [shared-kind shared-values shared-expected]]
-                        (bus-region-cases (:precision lane-bundle))]
-                    [(run lane-bundle lane-voice-module lane-bus-module
-                          lane-kind lane-values lane-expected)
-                     (run shared-bundle shared-voice-module shared-bus-module
-                          shared-kind shared-values shared-expected)])))
-               (.finally (clojure.core/fn []
-                           (dotimes [index (.-length urls)]
-                             (js/URL.revokeObjectURL (aget urls index)))))))))))
+         (-> (browser-host/import-modules! [(:voice lane-sources) (:bus lane-sources)
+                                            (:voice shared-sources) (:bus shared-sources)])
+             (.then
+              (clojure.core/fn [[lane-voice-module lane-bus-module
+                                 shared-voice-module shared-bus-module]]
+                (let [run (clojure.core/fn [bundle voice-module bus-module kind values expected]
+                            (check-bus-region
+                             (str "JavaScript post-mix " (clojure.core/name kind))
+                             bundle
+                             (js-kernels/js-kernel (gobj/get voice-module "createKernel")
+                                                   (:voice-abi bundle)
+                                                   {:precision (:precision bundle)
+                                                    :containment :off})
+                             (js-kernels/js-bus-kernel (gobj/get bus-module "createKernel")
+                                                       (:bus-abi bundle))
+                             kind values expected))
+                      [[lane-kind lane-values lane-expected]
+                       [shared-kind shared-values shared-expected]]
+                      (bus-region-cases (:precision lane-bundle))]
+                  [(run lane-bundle lane-voice-module lane-bus-module
+                        lane-kind lane-values lane-expected)
+                   (run shared-bundle shared-voice-module shared-bus-module
+                        shared-kind shared-values shared-expected)]))))))))
 
 (defn- wasm-bus-region-test
   "The Wasm host over the same two chains. A Wasm instance owns its memory, so the
@@ -4031,10 +3918,10 @@
       (.then
        (clojure.core/fn [[lane-bundle shared-bundle]]
          (-> (js/Promise.all
-              #js [(compile-wasm (:voice-wat lane-bundle))
-                   (compile-wasm (:bus-wat lane-bundle))
-                   (compile-wasm (:voice-wat shared-bundle))
-                   (compile-wasm (:bus-wat shared-bundle))])
+              #js [(browser-host/assemble-wasm! (:voice-wat lane-bundle))
+                   (browser-host/assemble-wasm! (:bus-wat lane-bundle))
+                   (browser-host/assemble-wasm! (:voice-wat shared-bundle))
+                   (browser-host/assemble-wasm! (:bus-wat shared-bundle))])
              (.then
               (clojure.core/fn [[lane-voice-bytes lane-bus-bytes
                                  shared-voice-bytes shared-bus-bytes]]
@@ -4114,14 +4001,8 @@
             (fetch-edn "/omkamra/dsp/harness/testbed/fused-instrument-source")])
       (.then
        (clojure.core/fn [[bundle sources]]
-         (let [make-url (clojure.core/fn [text]
-                          (js/URL.createObjectURL
-                           (js/Blob. #js [text] #js {:type "text/javascript"})))
-               fused-url (make-url (:voice sources))
-               base-url (make-url (:base-source bundle))
-               bus-url (make-url (:bus sources))
-               build-voice (clojure.core/fn [url abi mapping]
-                             (-> (dynamic-import url)
+         (let [build-voice (clojure.core/fn [source abi mapping]
+                             (-> (browser-host/import-module! source)
                                  (.then
                                   (clojure.core/fn [module]
                                     (js-kernels/js-kernel
@@ -4131,11 +4012,11 @@
                                        mapping (assoc :mapping mapping)))))))]
            (-> (js/Promise.all
                 #js [(build-voice
-                      fused-url (:voice-abi bundle)
+                      (:voice sources) (:voice-abi bundle)
                       (fusion/runtime-mapping (:controls (:voice-abi bundle))
                                               (:fusion bundle)))
-                     (build-voice base-url (:base-voice-abi bundle) nil)
-                     (-> (dynamic-import bus-url)
+                     (build-voice (:base-source bundle) (:base-voice-abi bundle) nil)
+                     (-> (browser-host/import-module! (:bus sources))
                          (.then
                           (clojure.core/fn [module]
                             (js-kernels/js-bus-kernel
@@ -4145,12 +4026,7 @@
                 (clojure.core/fn [[fused-kernel plain-kernel bus-runner]]
                   (check-fused-instrument "JavaScript fused instrument"
                                           bundle plain-kernel fused-kernel
-                                          bus-runner)))
-               (.finally
-                (clojure.core/fn []
-                  (js/URL.revokeObjectURL fused-url)
-                  (js/URL.revokeObjectURL base-url)
-                  (js/URL.revokeObjectURL bus-url)))))))))
+                                          bus-runner)))))))))
 
 (defn- wasm-fused-instrument-test
   []
@@ -4158,9 +4034,9 @@
        "/omkamra/dsp/harness/testbed/fused-instrument-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (js/Promise.all #js [(compile-wasm (:voice-wat bundle))
-                                  (compile-wasm (:base-voice-wat bundle))
-                                  (compile-wasm (:bus-wat bundle))])
+         (-> (js/Promise.all #js [(browser-host/assemble-wasm! (:voice-wat bundle))
+                                  (browser-host/assemble-wasm! (:base-voice-wat bundle))
+                                  (browser-host/assemble-wasm! (:bus-wat bundle))])
              (.then
               (clojure.core/fn [[fused-bytes base-bytes bus-bytes]]
                 (let [abi (:voice-abi bundle)
@@ -4277,9 +4153,7 @@
             (response-text "/omkamra/dsp/harness/testbed/fused-lane-source")])
       (.then
        (clojure.core/fn [[bundle source]]
-         (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-               url (js/URL.createObjectURL blob)
-               run (clojure.core/fn [module]
+         (let [run (clojure.core/fn [module]
                      (let [abi (:abi bundle)
                            kernel (js-kernels/js-kernel
                                    (gobj/get module "createKernel") abi
@@ -4291,9 +4165,8 @@
                         (reader/read-string (:base-ir bundle))
                         (or (get-in abi [:channels :count]) 1)
                         kernel)))]
-           (-> (dynamic-import url)
-               (.then run)
-               (.finally (clojure.core/fn [] (js/URL.revokeObjectURL url)))))))))
+           (-> (browser-host/import-module! source)
+               (.then run)))))))
 
 (defn- wasm-fused-lane-test
   "The Wasm host over a fused pool whose voices are automated per voice."
@@ -4301,7 +4174,7 @@
   (-> (fetch-edn "/omkamra/dsp/harness/testbed/fused-lane-bundle?target=wasm")
       (.then
        (clojure.core/fn [bundle]
-         (-> (compile-wasm (:wat bundle))
+         (-> (browser-host/assemble-wasm! (:wat bundle))
              (.then
               (clojure.core/fn [bytes]
                 (let [module (js/WebAssembly.Module. bytes)
@@ -4843,6 +4716,437 @@
                                                  :needles])))
                              results)})))))))
 
+;; ---------------------------------------------------------------------------
+;; Budget probes
+;; ---------------------------------------------------------------------------
+
+;; What `omkamra.dsp.harness.bench` holds a browser target to, measured here
+;; because the JVM cannot reach a browser kernel at all (`D116`: measured in the
+;; browser, never through Node). Three numbers are reported by the page itself --
+;; how long a block took, how many it did per second, and how many blocks a
+;; measured round ran -- and the fourth, the allocation, is taken from *outside*
+;; the page: a page cannot read what it allocated, so `harness.cdp` measures the
+;; heap across a call to `budget-run` below, and this side only makes sure the
+;; call is one the kernel would recognize.
+
+(def ^:private budget-frames
+  "A fallback block length, for a plan whose own invocation does not say.
+
+  The staged buffers are sized from the plan's `:frames`, so the sensor measures
+  the block the case actually asks for; this is only what to use if that is
+  missing."
+  128)
+
+(def ^:private budget-warmup-blocks
+  "Blocks rendered before a timing measurement, so it reports what a settled JIT
+  does rather than what the first block did (`D119`)."
+  2000)
+
+(def ^:private budget-stages
+  "The staged render loops, keyed by `[target case]`, built on first use.
+
+  Staged rather than built per call, and that is the point of the word: every
+  buffer the kernel needs is allocated once, so a measurement sees the kernel's
+  own allocation and not the harness's. The case is part of the key because the
+  caller owns it -- the JVM's sensor names the case the browser one has to render,
+  and passing it in rather than repeating it here is what keeps the two from
+  drifting apart."
+  (atom {}))
+
+(defn- budget-plan-frames
+  "The frame count the plan's own process invocation asks for."
+  [plan]
+  (long (or (:frames (first (filter #(= "process" (:op %)) (:invocations plan))))
+            budget-frames)))
+
+(defn- budget-js-stage
+  "A staged JavaScript render loop for `case-name`."
+  [case-name]
+  (let [query (str "?case=" case-name "&precision=f32")
+        source-url (str "/omkamra/dsp/harness/testbed/source" query)
+        plan-url (str "/omkamra/dsp/harness/testbed/plan" query)]
+    (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
+        (.then
+         (clojure.core/fn [[source plan]]
+           (-> (browser-host/import-module! source)
+               (.then
+                (clojure.core/fn [module]
+                  (let [kernel ((gobj/get module "createKernel"))
+                        reset (gobj/get kernel "reset")
+                        process (gobj/get kernel "process")
+                        frames (budget-plan-frames plan)
+                        input (real-array :f32 (repeat frames 0.5))
+                        output (real-array :f32 (repeat frames 0.0))
+                        controls (decode-values (:controls plan))
+                          ;; The kernel's ABI, staged once: input, output, frames,
+                          ;; sample rate, controls.
+                        args (to-array (concat [input output frames
+                                                catalog/sample-rate]
+                                               controls))]
+                    (.call reset kernel)
+                    {:run (clojure.core/fn [blocks]
+                            (dotimes [_ blocks] (.apply process kernel args)))})))))))))
+
+(defn- budget-wasm-stage
+  "A staged Wasm render loop for `case-name`.
+
+  The kernel writes into linear memory, so the staged arguments are the two region
+  offsets -- read from the module's own metadata (`P12`), never repeated here --
+  and the input region is filled once."
+  [case-name]
+  (let [query (str "?case=" case-name "&precision=f32")
+        plan-url (str "/omkamra/dsp/harness/testbed/plan" query)
+        wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)
+        metadata-url (str "/omkamra/dsp/harness/testbed/wasm-metadata" query)]
+    (-> (js/Promise.all #js [(fetch-json plan-url) (response-text wat-url)
+                             (fetch-json metadata-url)])
+        (.then
+         (clojure.core/fn [[plan wat metadata]]
+           (-> (browser-host/assemble-wasm! wat)
+               (.then
+                (clojure.core/fn [bytes]
+                  (-> (js/WebAssembly.instantiate bytes)
+                      (.then
+                       (clojure.core/fn [result]
+                         (let [exports (.-exports (.-instance result))
+                               memory (gobj/get exports "memory")
+                               reset (gobj/get exports "reset")
+                               process (gobj/get exports "process")
+                               frames (budget-plan-frames plan)
+                               input-offset (region-offset metadata :input)
+                               output-offset (region-offset metadata :output)
+                               input (js/Float32Array.
+                                      (.-buffer memory) input-offset (max 1 frames))
+                               controls (decode-values (:controls plan))
+                               args (to-array (concat [input-offset output-offset frames
+                                                       catalog/sample-rate]
+                                                      controls))]
+                           (.fill input 0.5)
+                           (.call reset nil)
+                           {:run (clojure.core/fn [blocks]
+                                   (dotimes [_ blocks]
+                                     (.apply process nil args)))}))))))))))))
+
+(defn- budget-stage!
+  "The staged loop for `target` and `case-name`, built once and remembered."
+  [target case-name]
+  (if-let [stage (get @budget-stages [target case-name])]
+    (js/Promise.resolve stage)
+    (-> (case target
+          "wasm" (budget-wasm-stage case-name)
+          (budget-js-stage case-name))
+        (.then (clojure.core/fn [stage]
+                 (swap! budget-stages assoc [target case-name] stage)
+                 stage)))))
+
+(defn budget-run
+  "Run `blocks` blocks of `case-name`'s staged loop on `target`, and return nil.
+
+  The driver wraps this call in a CDP heap measurement -- `omkamra.dsp.harness.cdp`
+  -- so it returns nothing: what a caller wants to know about this call is what it
+  *allocated*, which is the one thing the page cannot see. Zero blocks is the
+  instrument's own floor, measured in the same run rather than assumed."
+  [target case-name blocks]
+  (let [blocks (long blocks)]
+    (-> (budget-stage! target case-name)
+        (.then (clojure.core/fn [stage]
+                 ((:run stage) blocks)
+                 nil)))))
+
+(defn budget-time
+  "Time `blocks` blocks of `target`'s staged loop.
+
+  Timed in the page with `performance.now`, because the page is the browser
+  (`D116`). The warmup is the page's own (`budget-warmup-blocks`), so both sides
+  of the comparison a budget makes are the page's count. Sequencing is the
+  caller's business: a timing arm run beside another browser arm measures
+  contention, and the driver takes this before it starts a conformance run
+  rather than during one."
+  [target case-name blocks]
+  (-> (budget-stage! target case-name)
+      (.then
+       (clojure.core/fn [stage]
+         (let [run (:run stage)
+               blocks (long blocks)]
+           (run (long budget-warmup-blocks))
+           (let [started (js/performance.now)
+                 _ (run blocks)
+                 elapsed (- (js/performance.now) started)]
+             (js-obj "blocks" blocks
+                     "total-ms" elapsed
+                     "latency-ms" (/ elapsed blocks)
+                     "throughput-per-second" (/ (* 1000.0 blocks) elapsed))))))))
+
+;; ---------------------------------------------------------------------------
+;; The adapter on the main thread
+;; ---------------------------------------------------------------------------
+
+;; `PLAN.md` §7's runtime zero-allocation check. The subject is the *adapter's*
+;; `process()` -- the code that runs on the audio thread -- and the measurement is
+;; taken from outside the page (`omkamra.dsp.harness.cdp`), because a page cannot
+;; read what it allocated.
+;;
+;; A `process()` that allocates does so in an `AudioWorkletGlobalScope`, a
+;; separate V8 isolate the page's heap reading does not cover. Chromium announces
+;; that scope over CDP (`Target.setAutoAttach`), and the announcement is not
+;; addressable through Playwright's session (see `harness.cdp`), so the check is
+;; taken the way §7 permits when the isolate cannot be reached: the same served
+;; module, the same shim, the same processor options, run on the *main thread*.
+;;
+;; What that costs in fidelity is stated rather than hidden, and it is a shorter
+;; list than it looks:
+;;
+;;   - the four globals the adapter reads from its scope -- `AudioWorkletProcessor`
+;;     (for `this.port`), `sampleRate`, `currentFrame`, and `registerProcessor`
+;;     (which the shim calls) -- are defined here for the duration of the harness
+;;     and removed afterwards, so nothing else on the page sees them;
+;;   - the callback's own `inputs`/`outputs`/`parameters` arrays are staged once
+;;     and handed to every call, where Web Audio would build fresh ones per
+;;     callback. That is deliberate and necessary: the harness must not allocate,
+;;     or a measurement of the adapter would be a measurement of the harness;
+;;   - everything else is the real thing. The base module is the one a worklet
+;;     loads, the shim is the one `hosts.browser/registration-module` generates
+;;     for that artifact, the options are its `processor-options`, and the kernel
+;;     is the artifact's own compiled output.
+;;
+;; The R5 control is built in rather than described: `adapter-run-allocating` is
+;; the same loop with one typed array per block, so a run reports both what the
+;; adapter did and what the instrument reads when something *does* allocate.
+
+(def ^:private adapter-harness-globals
+  "The `AudioWorkletGlobalScope` surface the adapters read, saved before the
+  harness defines it and put back after.
+
+  A worklet scope has all four; a page has none of them. `AudioWorkletProcessor`
+  is a stub whose instances carry a `port`, because that is what the adapter's
+  constructor wires its error and event handling to."
+  ["AudioWorkletProcessor" "sampleRate" "currentFrame" "registerProcessor"])
+
+;; The page's own values for the four scope globals, until they are put back.
+(defonce ^:private adapter-scope-saved (atom nil))
+
+(defn- adapter-scope-on!
+  "Define the four scope globals the adapter reads.
+
+  Saved first, and put back by `adapter-scope-off!` when the measurement is over,
+  so nothing else on the page runs with a worklet scope's globals defined."
+  []
+  (when-not @adapter-scope-saved
+    (reset! adapter-scope-saved
+            (mapv (fn [name] [name (aget js/globalThis name)]) adapter-harness-globals)))
+  (set! (.-sampleRate js/globalThis) 44100)
+  (set! (.-currentFrame js/globalThis) 0)
+  ;; What the R5 control's allocations are retained by, so that not allocating
+  ;; them is not an option.
+  (set! (.-__omkamraHarnessSink js/globalThis) #js [])
+  ;; A plain constructor function rather than a class: `extends` needs something
+  ;; callable, and a `port` to post errors and events on is the whole of what the
+  ;; adapter uses from its parent.
+  (set! (.-AudioWorkletProcessor js/globalThis)
+        (js/Function.
+         (str "this.port = { postMessage: function () {}, onmessage: null,"
+              " start: function () {}, close: function () {} };")))
+  (set! (.-registerProcessor js/globalThis)
+        (fn [_name processor-class]
+          (set! (.-__omkamraHarnessProcessor js/globalThis) processor-class)))
+  nil)
+
+(defn adapter-scope-off
+  "Put the page's own definitions of the scope globals back.
+
+  Exported because the driver owns the lifetime: the adapter's `process()` reads
+  `sampleRate` on every call, so the globals have to outlive the construction and
+  the measurement, and it is the measurement's caller that knows when that is."
+  []
+  (when-let [saved @adapter-scope-saved]
+    (doseq [[name value] saved]
+      (aset js/globalThis name value))
+    ;; Drop what the control retained, so a harness run leaves nothing behind.
+    (set! (.-__omkamraHarnessSink js/globalThis) #js [])
+    (reset! adapter-scope-saved nil))
+  nil)
+
+(def ^:private adapter-stages
+  "The loaded adapter loops, keyed by `[target precision]`, built on first use.
+
+  Built once for the same reason the budget loops are: the fetch, the assembly,
+  the shim and the constructor are all work the measurement must not include."
+  (atom {}))
+
+(defn- adapter-build!
+  "The shim source and processor options for an artifact, per target."
+  [artifact target processor-name kernel-id base-name]
+  (if (= :wasm target)
+    (-> (browser-host/assemble-wasm! (:wat artifact))
+        (.then (clojure.core/fn [bytes]
+                 {:shim (browser-host/registration-module
+                         artifact {:base-name base-name
+                                   :processor-name processor-name})
+                  :options (browser-host/processor-options artifact
+                                                           {:wasm-bytes bytes})})))
+    (js/Promise.resolve
+     {:shim (browser-host/registration-module
+             artifact {:base-name base-name
+                       :processor-name processor-name
+                       :kernel-id kernel-id
+                       :kernel-source (:source artifact)})
+      :options (browser-host/processor-options artifact {:kernel-id kernel-id})})))
+
+(defn- adapter-load!
+  "Load the base adapter and the shim as modules and construct the processor.
+
+  Returns a promise of `{:processor processor}`. The scope globals stay defined
+  while the returned processor runs -- its `process()` reads `sampleRate` -- so
+  the caller puts them back with `adapter-scope-off` when it is done."
+  [base-source {:keys [shim options]}]
+  (let [_ (adapter-scope-on!)]
+    ;; Two imports in order, not `import-modules!`: the shim subclasses the base
+    ;; class at module-evaluation time, so the base must be evaluated first.
+    (-> (browser-host/import-module! base-source)
+        (.then (clojure.core/fn [_] (browser-host/import-module! shim)))
+        (.then
+         (clojure.core/fn [_]
+           (let [processor-class (.-__omkamraHarnessProcessor js/globalThis)]
+             (when-not processor-class
+               (throw (js/Error. "the registration shim registered no processor")))
+             ;; `new`, through `Reflect` because the class is a value here and
+             ;; `js*` interpolation splices source names rather than emitted ones
+             ;; (`T18`).
+             {:processor (js/Reflect.construct
+                          processor-class
+                          #js [#js {:processorOptions options}])}))))))
+
+(defn- adapter-loop
+  "The staged `process()` loop for `processor`, over `channels` output channels
+  and `input-channels` input ones.
+
+  Every array is built once. `parameters` is an empty object, which is what makes
+  the adapter read each control's *default* -- the path a k-rate parameter with no
+  automation takes in a real node.
+
+  Both loops **return the first output sample after the run**, and that is not a
+  convenience: a loop whose result nothing ever reads is a loop V8 may delete
+  outright, and a measurement of a deleted loop reports nothing and looks exactly
+  like a measurement of a clean one. Returning the sample makes the kernel's writes
+  observable; the driver uses it to say whether the loop ran at all."
+  [processor channels input-channels]
+  (let [frames 128
+        inputs (into-array (map (fn [_] (js/Float32Array. frames))
+                                (range (max 1 input-channels))))
+        outputs (into-array (map (fn [_] (js/Float32Array. frames))
+                                 (range (max 1 channels))))
+        input-ports #js [inputs]
+        output-ports #js [outputs]
+        first-output (aget outputs 0)
+        parameters (js-obj)]
+    (doseq [channel (array-seq inputs)] (.fill channel 0.5))
+    {:run (clojure.core/fn [blocks]
+            (dotimes [_ (long blocks)]
+              (.process processor input-ports output-ports parameters))
+            (aget first-output 0))
+     ;; The R5 control: the same loop with one typed array per block, *retained*
+     ;; in a global sink. Retaining it is the whole point -- a scratch array whose
+     ;; only use is a store V8 can see the end of is an array V8 does not allocate,
+     ;; and the first version of this control measured 0.0096 bytes per block
+     ;; because of exactly that.
+     :run-allocating
+     (clojure.core/fn [blocks]
+       (let [sink (.-__omkamraHarnessSink js/globalThis)]
+         (dotimes [i (long blocks)]
+           (let [scratch (js/Float32Array. 4)]
+             (aset scratch 0 i)
+             (.push sink scratch)
+             (.process processor input-ports output-ports parameters)))
+         (aget first-output 0)))}))
+
+(defn- adapter-stage!
+  "The loaded adapter loop for `target` at `precision`, built once.
+
+  `target` and `precision` arrive from the driver as strings and are keywords
+  here: the maps that name a target's base adapter (`hosts.browser`'s) are keyed
+  by keyword, so a string would look up nothing and quietly build a shim with an
+  empty base name -- which is exactly what the first version of this did."
+  [target precision]
+  (let [target (keyword target)
+        precision (keyword precision)]
+    (if-let [stage (get @adapter-stages [target precision])]
+      (js/Promise.resolve stage)
+      (let [target-name (name target)
+            precision-name (name precision)
+            artifact-url (str "/omkamra/dsp/harness/testbed/worklet-artifact?target="
+                              target-name "&precision=" precision-name)
+            base-url (str "/omkamra/dsp/harness/testbed/worklet-base-" target-name)
+            processor-name (str "omkamra-dsp-harness-" target-name "-" precision-name)
+            kernel-id (str "__omkamra_dsp_harness_kernel_" target-name "_" precision-name)
+            base-name (get browser-host/base-processor-globals target)
+            staged
+            (fn [artifact base-source]
+              (-> (adapter-build! artifact target processor-name kernel-id base-name)
+                  (.then
+                   (fn [build]
+                     (-> (adapter-load! base-source build)
+                         (.then
+                          (fn [{:keys [processor]}]
+                            (let [channels (long (or (get-in (:abi artifact)
+                                                             [:channels :count])
+                                                     1))
+                                  input-channels (count (:inputs (:abi artifact)))
+                                  loop (adapter-loop processor channels input-channels)
+                                  stage (assoc loop
+                                               :target target
+                                               :precision precision
+                                               :channels channels
+                                               :input-channels input-channels)]
+                              (swap! adapter-stages assoc [target precision] stage)
+                              stage))))))))]
+        (-> (js/Promise.all #js [(fetch-edn artifact-url) (response-text base-url)])
+            (.then (fn [[artifact base-source]] (staged artifact base-source))))))))
+
+(defn worklet-probe
+  "Start a real `AudioWorklet` with a trivial processor, and report its state.
+
+  Not for its audio: an `AudioWorkletGlobalScope` exists while this promise
+  resolves, which is what gives the driver's CDP attach attempt something to see.
+  `PLAN.md` §7 asks for that mechanism to be *confirmed* rather than assumed, and
+  this is what it is confirmed against. The context closes itself shortly after, so
+  the probe leaves no running audio behind."
+  []
+  (let [source (str "class __OmkamraProbe extends AudioWorkletProcessor {"
+                    " process () { return true; } }"
+                    " registerProcessor('__omkamra-probe', __OmkamraProbe);")
+        context (js/AudioContext.)]
+    (-> (browser-host/add-module-text! context source)
+        (.then
+         (clojure.core/fn [_]
+           (let [node (js/AudioWorkletNode. context "__omkamra-probe")]
+             (.connect node (.-destination context))
+             (js/setTimeout (clojure.core/fn [] (.close context)) 1500)
+             (js-obj "state" (.-state context) "rate" (.-sampleRate context))))))))
+
+(defn adapter-run
+  "Run the adapter's `process()` `blocks` times on the main thread, and return nil.
+
+  `target` is `\"js\"` or `\"wasm\"` and `precision` `\"f32\"` or `\"f64\"`: the
+  artifact is the one a worklet would be installed from. The driver wraps this in
+  a CDP heap measurement, so the number it returns is not the point -- what a
+  caller wants to know is what it *allocated* -- but it is what says the loop ran:
+  a kernel that rendered nothing would leave the output at zero, and a loop V8
+  deleted would leave it untouched. Zero blocks is the instrument's floor,
+  measured in the same run."
+  [target precision blocks]
+  (-> (adapter-stage! target precision)
+      (.then (clojure.core/fn [stage] ((:run stage) (long blocks))))))
+
+(defn adapter-run-allocating
+  "The R5 control: `adapter-run`'s loop with one typed array per block.
+
+  A zero-allocation check that cannot fail is not a check, and this is what says
+  it can: the same adapter, the same staged arguments, one allocation added per
+  block. A run reports both numbers."
+  [target precision blocks]
+  (-> (adapter-stage! target precision)
+      (.then (clojure.core/fn [stage] ((:run-allocating stage) (long blocks))))))
+
 (defn run-function-case-matrix!
   "Every function case, both precisions — a devtool entry point."
   []
@@ -4881,6 +5185,19 @@
           #js {:runConformance run-conformance!
                :runFunctionCaseMatrix run-function-case-matrix!
                :benchConcurrency bench-concurrency
+               ;; The budget probes `omkamra.dsp.harness.browser` drives: a
+               ;; staged render loop for a case, and that loop's timing. The
+               ;; case and the block count come from the driver, so the two
+               ;; sides cannot measure different things.
+               :budgetRun budget-run
+               :budgetTime budget-time
+               ;; `PLAN.md` §7's runtime zero-allocation check: the served
+               ;; adapter's own `process()`, on this thread, for a driver-side
+               ;; heap measurement.
+               :adapterRun adapter-run
+               :adapterRunAllocating adapter-run-allocating
+               :adapterScopeOff adapter-scope-off
+               :workletProbe worklet-probe
                :caseIds (clj->js (mapv :id catalog/all-cases))})
     (reset! app-state {:summary summary :results-list results-list})
     (when-not (str/includes? (or (.-search (.-location js/window)) "") "autorun=0")

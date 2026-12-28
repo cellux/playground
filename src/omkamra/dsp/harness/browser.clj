@@ -25,6 +25,8 @@
             [com.blockether.spel.page :as page]
             [omkamra.dev.on-demand-http :as http]
             [omkamra.dev.systems :as systems]
+            [omkamra.dsp.harness.bench :as bench]
+            [omkamra.dsp.harness.cdp :as cdp]
             [omkamra.dsp.harness.conformance :as conformance]))
 
 (def testbed-path
@@ -263,6 +265,244 @@
   [result]
   (conformance/parity (case-rows result)))
 
+(def budget-targets
+  "The targets a browser run measures budget numbers for.
+
+  A browser run is the only run that can: the JVM cannot reach a JS or Wasm
+  kernel at all, and `D116` is explicit that Wasm timing is measured in a
+  browser and never through a Node process."
+  [:js :wasm])
+
+(def budget-blocks
+  "How many blocks one measured round renders.
+
+  Large on purpose, and for the same reason `bench/sensor-blocks` is: the
+  instrument's own cost has to be amortized out of the figure. A CDP round trip
+  allocates about 130 KB by itself -- measured, not assumed -- and the measurement
+  is a heap difference across one page call, so a loop this long puts a per-block
+  allocation of one boxed number (16 bytes, 320 KB) above that floor instead of
+  inside its noise. The floor itself is measured in the same run, by calling the
+  same loop with zero blocks, so what a budget compares is the kernel's allocation
+  rather than the protocol's."
+  20000)
+
+(def budget-rounds
+  "How many rounds an allocation measurement takes, keeping the smallest.
+
+  `cdp/growth` explains why the smallest: a round is a heap difference, and a
+  round that ran while something else in the page allocated only ever reads
+  higher (`D119`). Three is enough to see the floor settle: the first round of a
+  freshly warmed loop still carries JIT compilation, the next ones the steady
+  state."
+  3)
+
+(defn measure-budgets!
+  "Measure the budget numbers of `budget-targets` on the open `page`.
+
+  Returns `{target {:allocation-bytes n :latency-ms n :throughput-per-second n}}`,
+  or a target key with values of `nil` where the page could not report one —
+  `nil` is *unsupported*, not zero, and a budget configured on it fails rather
+  than passes.
+
+  Two instruments, deliberately:
+
+  - **allocation** is measured from outside, through `omkamra.dsp.harness.cdp`,
+    because a page cannot read what it allocated. The measured call is the page's
+    staged render loop with *zero* blocks and then with `budget-blocks` of them;
+    the difference per block is the kernel's allocation with the instrument's
+    floor taken out of it in the same run, so the number is a statement about the
+    kernel rather than about CDP (`D134`).
+  - **timing** is measured in the page, because the page is the browser (`D116`).
+
+  Sequencing is the caller's: the whole point is that this runs *before* the
+  conformance run, since a number taken while something else is rendering is a
+  measurement of contention. `run!` says when it calls this."
+  [page session]
+  (let [call (fn [expression & args]
+               (page/evaluate page expression (to-array args)))
+        ;; The case comes from `bench`, which is where the JVM's own sensor reads
+        ;; it: one owner for the one constant the two sensors have to agree on.
+        case-name (name bench/sensor-case)
+        run! (fn [target blocks]
+               (call "(a) => window.omkamraDspTestbed.budgetRun(a[0], a[1], a[2])"
+                     (name target) case-name (int blocks)))
+        timed (fn [target blocks]
+                (call "(a) => window.omkamraDspTestbed.budgetTime(a[0], a[1], a[2])"
+                      (name target) case-name (int blocks)))
+        blocks (long budget-blocks)
+        measurement
+        (fn [target]
+          (let [floor (cdp/growth session (fn [] (run! target 0)) budget-rounds)
+                total (cdp/growth session (fn [] (run! target blocks)) budget-rounds)
+                timing (timed target blocks)]
+            {:allocation-bytes
+             (when (and (:bytes floor) (:bytes total))
+               (/ (- (long (:bytes total)) (long (:bytes floor))) (double blocks)))
+             :latency-ms (get timing "latency-ms")
+             :throughput-per-second (get timing "throughput-per-second")}))]
+    (into {} (map (fn [target] [target (measurement target)]) budget-targets))))
+
+(def adapter-precisions
+  "The precisions the adapter check runs, both of them.
+
+  A target's adapter is one module, but the artifact it is driven with is not: the
+  element type, the kernel and (for Wasm) the assembled module all follow the
+  precision, so both are measured rather than one standing for the other."
+  [:f32 :f64])
+
+(def adapter-rounds
+  "How many rounds the adapter check takes per measurement, keeping the smallest.
+
+  Five, where the budget sensor takes three, and the reason is measured rather than
+  chosen: a single CDP round at this granularity can read *hundreds of kilobytes*
+  above the floor -- V8's own bookkeeping, with the page otherwise idle -- and the
+  smallest of three still wandered by tens of bytes per block. The smallest of five
+  settled within a few bytes of the floor on every run. The control is three orders
+  of magnitude away from that noise, so nothing here is delicate except the floor."
+  5)
+
+(def adapter-allocation-fraction
+  "How much of the control's allocation an adapter may reach before the check fails.
+
+  A *fraction of the control*, not an absolute number of bytes, and that is a
+  measurement talking. This instrument resolves tens of bytes per block and not
+  single bytes: the same adapter measures 0 on one run and 4 to 9 bytes per block on
+  the next, with the page otherwise idle, and the swings are V8's own bookkeeping
+  rather than the loop's. An absolute limit in that range would fail on drift. The
+  control is one typed array per block, retained, and reads 136 to 166 bytes per
+  block; a tenth of it is therefore 14 to 17 bytes -- a boxed number's worth -- while
+  the worst ratio measured on a clean adapter is 0.07.
+
+  What that buys and what it costs are both worth stating: a view, a closure or an
+  array per block is an order of magnitude over this bound and cannot hide, and a
+  single boxed number is at the edge of what the instrument can see at all. The
+  syntactic half of the check -- `harness.worklet` scanning the emitted adapter for
+  a view, a literal, a spread or a bound function -- is the half that is
+  deterministic, and it is why a marginal runtime bound is acceptable."
+  0.1)
+
+(defn- adapter-figure
+  "One measured adapter figure for `target` at `precision`, with its guards.
+
+  The numbers, and why each is there -- the whole lesson of this arm is that a
+  zero-allocation check which cannot tell a deleted loop from a clean one reports a
+  comfortable zero either way:
+
+  - `:bytes-per-block` is the adapter's allocation, with the floor of the same
+    harness call measured in the same run taken out of it;
+  - `:control-bytes-per-block` is the *same loop with one typed array per block,
+    retained*, and it is the calibration: `:fraction` is the adapter's figure over
+    it, and `adapter-allocation-fraction` is the bound. A run that cannot see its own
+    control proves nothing about anything, so that is a failure too;
+  - `:sample` is the first output sample after the run, which is what says the loop
+    ran -- a loop V8 deleted and a kernel that threw on every call both leave it
+    untouched (a failed page call arrives as a CDP anomaly, not an exception, so
+    without this the failure would be silent);
+  - `:failures` names whichever of them did not hold."
+  [page session {:keys [target precision blocks rounds]}]
+  (let [call (fn [hook n]
+               (page/evaluate page
+                              (str "(a) => window.omkamraDspTestbed." hook
+                                   "(a[0], a[1], a[2])")
+                              (to-array [(name target) (name precision) (int n)])))
+        floor (cdp/growth session (fn [] (call "adapterRun" 0)) rounds)
+        total (cdp/growth session (fn [] (call "adapterRun" blocks)) rounds)
+        control (cdp/growth session (fn [] (call "adapterRunAllocating" blocks)) rounds)
+        sample (call "adapterRun" 100)
+        per-block (fn [measured]
+                    (when (and (:bytes floor) (:bytes measured))
+                      (/ (- (long (:bytes measured)) (long (:bytes floor)))
+                         (double blocks))))
+        adapter-bytes (per-block total)
+        control-bytes (per-block control)
+        usable-control? (and control-bytes (pos? control-bytes))
+        fraction (when (and usable-control? adapter-bytes)
+                   (/ adapter-bytes control-bytes))
+        rendered? (and (number? sample)
+                       (not (zero? (double sample)))
+                       (Double/isFinite (double sample)))]
+    {:target target
+     :precision precision
+     :bytes-per-block adapter-bytes
+     :control-bytes-per-block control-bytes
+     :fraction fraction
+     :sample (when (number? sample) sample)
+     :failures
+     (cond-> []
+       (nil? adapter-bytes)
+       (conj [target precision "the adapter's allocation could not be measured"])
+
+       (not usable-control?)
+       (conj [target precision
+              (str "the control measured " (pr-str control-bytes)
+                   " bytes per block, so this run has no scale to judge the "
+                   "adapter against and its verdict means nothing")])
+
+       (and usable-control? (or (nil? fraction)
+                                (> fraction adapter-allocation-fraction)))
+       (conj [target precision
+              (str "the adapter allocates " adapter-bytes " bytes per block, "
+                   (when fraction (str (Math/round (* 1000.0 fraction)) " thousandths"))
+                   " of the control's " control-bytes ", over "
+                   adapter-allocation-fraction)])
+
+       (not rendered?)
+       (conj [target precision
+              (str "the loop produced no sample (" (pr-str sample)
+                   "), so nothing was rendered")]))}))
+
+(defn measure-adapter-zero-alloc!
+  "`PLAN.md` §7's runtime zero-allocation check, over `budget-targets`.
+
+  Three parts, in the order they have to happen:
+
+  1. attempt the CDP attach to the worklet isolate, with a real `AudioWorklet`
+     alive so the attempt has something to see (`cdp/attachment`, and
+     `workletProbe` in the page). §7 asks for the mechanism to be confirmed rather
+     than assumed, and what it confirms here is in the result: the scope *is*
+     announced, and it is not addressable through Playwright's session -- which is
+     why the measurement below runs the adapter on the page's main thread;
+  2. measure that adapter's `process()`, per target and precision, against its
+     control (`adapter-figure`);
+  3. put the page's scope globals back (`adapter-scope-off`), whatever happened.
+
+  Returns `{:passed? :limit :figures :attachment :failures :detail}`, with
+  `:failures` as `[[target precision reason] ...]` so a verdict can report them in
+  the same shape as everything else."
+  [page session]
+  (let [read-attachment (cdp/attachment session)
+        _ (page/evaluate page "() => window.omkamraDspTestbed.workletProbe()")
+        _ (Thread/sleep 250)
+        attachment (read-attachment)]
+    (try
+      (let [figures (vec (for [target budget-targets
+                               precision adapter-precisions]
+                           (adapter-figure page session
+                                           {:target target
+                                            :precision precision
+                                            :blocks budget-blocks
+                                            :rounds adapter-rounds})))
+            failures (into [] (mapcat :failures) figures)
+            ;; The worst ratio a passing run saw, in thousandths, so the detail line
+            ;; reports the margin rather than a bare pass.
+            worst (when-let [fractions (seq (keep :fraction figures))]
+                    (Math/round (* 1000.0 (apply max fractions))))]
+        {:passed? (empty? failures)
+         :limit adapter-allocation-fraction
+         :figures figures
+         :attachment attachment
+         :failures failures
+         :detail
+         (if (empty? failures)
+           (str (count figures) " adapter render paths allocate nothing this "
+                "instrument can see (worst " worst " thousandths of the control); "
+                "every control registered, and " (count (:worklets attachment))
+                " AudioWorklet target(s) were announced and not addressable")
+           (str (count failures) " of " (count figures)
+                " adapter paths failed, or their controls did not"))})
+      (finally
+        (page/evaluate page "() => window.omkamraDspTestbed.adapterScopeOff()")))))
+
 (def ^:private views
   "The derived views `run!` can attach to a result, by the name a caller asks for."
   {:failures failures
@@ -317,6 +557,13 @@
   - `:autorun?`  let the page run on load before the programmatic call
                  (default false).  The programmatic result is returned either
                  way, but leaving this false avoids running the suite twice;
+  - `:measure?`  measure the browser targets' budget numbers before the run
+                 (default true) and attach them under `:measurements`, which is
+                 what `omkamra.dsp.harness.suites.browser/budgets` reads. Taking
+                 them first is the point: a number measured while the conformance
+                 checks render would be a measurement of contention. A run
+                 started without it reports no measurements, and a budget that
+                 needed one then fails rather than passing;
   - `:views`     attach derived views to the result, by name: `:failures`
                  (which checks failed), `:case-failures` (which cases, with the
                  target that did not match), `:coverage` (case -> precision -> the
@@ -352,10 +599,10 @@
   parity check can compare two runs, and the third says which cases failed on which
   target."
   ([] (run! {}))
-  ([{:keys [headless timeout run-timeout server? autorun? executable-path only
-            views]
+  ([{:keys [headless timeout run-timeout server? autorun? measure?
+            executable-path only views]
      :or {headless true timeout 60000 run-timeout run-timeout
-          server? true autorun? false}}]
+          server? true autorun? false measure? true}}]
    (assert (pos? (long run-timeout)))
    (let [base (if server? (ensure-server!) (server-url))
          url (str base testbed-path (when-not autorun? "?autorun=0"))
@@ -369,7 +616,16 @@
          (spel/with-page [p (spel/new-page browser)]
            (page/navigate p url)
            (page/wait-for-function p ready-hook {:timeout timeout})
-           (let [result (bounded
+           ;; Before the run, not after: the budget numbers are about the
+           ;; targets at rest, and this is the only moment the page is at rest.
+           (let [session (when measure? (cdp/session p))
+                 measurable? (and measure? (not (spel/anomaly? session)))
+                 ;; Budgets first: their numbers include a *timing*, and the
+                 ;; adapter check renders a great deal -- taking a timing after it
+                 ;; would be measuring what that left behind.
+                 measurements (when measurable? (measure-budgets! p session))
+                 zero-alloc (when measurable? (measure-adapter-zero-alloc! p session))
+                 result (bounded
                          (fn []
                            (if only
                              (page/evaluate
@@ -379,13 +635,19 @@
                              (page/evaluate
                               p "() => window.omkamraDspTestbed.runConformance()")))
                          run-timeout)]
+             (when session (cdp/detach! session))
              (cond
                (= result ::timeout) (timed-out run-timeout)
                (spel/anomaly? result) result
                ;; `:failures` is always attached, so a caller never reads a missing
                ;; key as "nothing failed".
-               :else (attach-views (decode-result result)
-                                   (into [:failures] (remove #{:failures} views)))))))))))
+               :else (let [decoded (attach-views (decode-result result)
+                                                 (into [:failures]
+                                                       (remove #{:failures}
+                                                               views)))]
+                       (cond-> decoded
+                         measurements (assoc :measurements measurements)
+                         zero-alloc (assoc :zero-alloc zero-alloc)))))))))))
 
 (defn passed?
   "True when `run!` reported that every check passed."

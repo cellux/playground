@@ -116,16 +116,51 @@
   [artifact]
   (dissoc artifact :wat))
 
-(defn- js-module!
-  "Import a generated JavaScript artifact as an ES module.
+;; ---------------------------------------------------------------------------
+;; Loading generated code, once (P16)
+;; ---------------------------------------------------------------------------
+;;
+;; A browser world loads generated JavaScript in two ways -- as a module it
+;; `import()`s and as a module it hands to an `AudioWorklet` -- and both need a
+;; blob URL that must be revoked once the load has settled, whichever way it
+;; settled. Those steps are the same four wherever they appear, and `PLAN.md` §7
+;; is about how many places used to spell them out, so they are here, once, in
+;; the world that owns them.
 
-  The source is wrapped in a blob URL and imported dynamically, then the URL is
-  revoked whichever way the import settles."
+(defn module-url
+  "A blob URL for an ES module's `source` text.
+
+  A caller that imports more than one module from URLs it makes owns the
+  revocation; `import-module!` and `import-modules!` are the ones that revoke for
+  you, and `add-module-text!` is the worklet's."
   [source]
-  (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-        url (js/URL.createObjectURL blob)]
+  (js/URL.createObjectURL
+   (js/Blob. #js [source] #js {:type "text/javascript"})))
+
+(defn import-module!
+  "Import a module's `source` text, as a `Promise` of the module.
+
+  The source is wrapped in a blob URL, imported dynamically, and the URL revoked
+  however the import settles: the module stays loaded once it has, so nothing is
+  lost by revoking as soon as it has."
+  [source]
+  (let [url (module-url source)]
     (-> (dynamic-import url)
         (.finally (fn [] (js/URL.revokeObjectURL url))))))
+
+(defn import-modules!
+  "Import several module sources at once, as a `Promise` of a JS array of the
+  modules in the order given.
+
+  Every URL is revoked once *all* the imports have settled, because one module in
+  a set is usually built over another -- a fused kernel over its base, a bus over
+  the voice -- so no URL in the set may die before the last import that reads it.
+  That is also why this is not `(map import-module! sources)`: revoking per import
+  would take a base URL away from the module still being built over it."
+  [sources]
+  (let [urls (mapv module-url sources)]
+    (-> (js/Promise.all (clj->js (mapv dynamic-import urls)))
+        (.finally (fn [] (doseq [url urls] (js/URL.revokeObjectURL url)))))))
 
 (defn- fused-mapping
   "The base -> fused control mapping a fused kernel applies (D50).
@@ -161,7 +196,7 @@
                                                  :mapping mapping}))
 
        :js
-       (-> (js-module! (:source artifact))
+       (-> (import-module! (:source artifact))
            (.then (fn [module]
                     (js-kernels/js-kernel (gobj/get module "createKernel")
                                           abi options))))
@@ -193,7 +228,7 @@
       (:ir artifact) (:abi artifact) (:precision artifact)))
 
     :js
-    (-> (js-module! (:source artifact))
+    (-> (import-module! (:source artifact))
         (.then (fn [module]
                  (js-kernels/js-bus-kernel (gobj/get module "createKernel")
                                            (:abi artifact)))))
@@ -288,8 +323,13 @@
 ;; the artifact's own ABI, so no channel count, offset, or control name is
 ;; hard-coded beside the artifact.
 
-(def ^:private base-processor-globals
-  "The global each base adapter publishes its class on, by target."
+(def base-processor-globals
+  "The global each base adapter publishes its class on, by target.
+
+  Public because a harness that loads a base adapter *outside* a worklet scope
+  still needs to know which slot to look in (`harness.testbed`'s main-thread
+  adapter runner, which `PLAN.md` §7 falls back to), and one list of names is
+  better than two."
   {:js "__omkamraDspJsProcessor"
    :wasm "__omkamraDspWasmProcessor"})
 
@@ -411,8 +451,7 @@
   per-artifact shim: its runtime is a module of its own, and the kernel it takes
   arrives as a second module (H1)."
   [context source]
-  (let [blob (js/Blob. #js [source] #js {:type "text/javascript"})
-        url (js/URL.createObjectURL blob)]
+  (let [url (module-url source)]
     (-> (.addModule (.-audioWorklet context) url)
         (.finally (fn [] (js/URL.revokeObjectURL url))))))
 

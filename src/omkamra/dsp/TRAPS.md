@@ -162,3 +162,21 @@ which is not installed here. Operationally: `pkill -f "[c]hrome-headless"` betwe
 runs (observed to clear it twice), and treat the failure as *loud but not a
 regression* — it names the check, counts the unanswered polls, and appears on the
 first worklet check of a run.
+
+## DSP-T7 — the driver hands the page strings, and the page's target maps are keywords
+
+**Symptom:** the Wasm adapter runs the JavaScript path, and the registration shim
+throws `the base worklet processor  is not loaded` — with a *blank* name where the
+`globalThis` slot should be. Both targets "work" until something checks which one
+ran.
+
+**Cause:** the page hooks take their arguments from `page/evaluate` as strings
+(`"wasm"`), while the maps that name a target's base adapter
+(`hosts.browser/base-processor-globals`) are keyed by keyword. `(get … "wasm")` is
+`nil`, so the shim was built with an empty base name — and the target `(case …)`
+fell through to the JavaScript branch, so the Wasm artifact was never assembled.
+
+**Remedy:** keywordize at the page's entry point (`adapter-stage!`) and keep one
+mapping on one side. A guard helps too: the shim's own "base not loaded" message is
+what made the blank name visible, so it is worth keeping the error text specific
+enough to show an empty string when the name is empty.
