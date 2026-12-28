@@ -436,6 +436,28 @@
    (:source (:artifact (bundle/synth-bundle fixtures/pool-split-description
                                             {:target :js :precision :f32})))))
 
+;; The pool worklet's *region delivery* fixture (C6): `worklet-controls-description`
+;; is planar and declares a per-voice lane, a shared lane, a per-channel lane, and a
+;; shared control, so one render through it exercises every region a pool runtime
+;; delivers a value along.
+
+(defn pool-controls-bundle
+  "Serve the region-delivery pool-worklet fixture's runtime, ABI, interpreter IR,
+  and, for a Wasm target, its WAT and memory layout."
+  [request]
+  (let [target (requested-target request)]
+    (bundle-response target
+                     (bundle/synth-bundle fixtures/worklet-controls-description
+                                          {:target target
+                                           :precision (requested-precision request)}))))
+
+(defn pool-controls-source
+  "Serve the region-delivery pool-worklet fixture as a JavaScript ES module."
+  [_request]
+  (javascript-response
+   (:source (:artifact (bundle/synth-bundle fixtures/worklet-controls-description
+                                            {:target :js :precision :f32})))))
+
 ;; A fused pool: `slots` handles behind one `(poly slots voice)` process (M6c).
 ;; The page renders this pool and the interpreter pool over the *base* voice side
 ;; by side -- the base artifact is the oracle, so the check is differential, and
@@ -692,6 +714,17 @@
   "Serve the post-mix-shared fixture's JavaScript modules as EDN text."
   [request]
   (bus-instrument-source request fixtures/bus-shared-instrument))
+
+(defn bus-initial-bundle
+  "Serve the post-mix chain whose stage has a non-zero state initializer, so a
+  bus kernel that skipped its initial `reset` is visible in the samples (bug 2)."
+  [request]
+  (bus-instrument-bundle request fixtures/bus-initial-instrument))
+
+(defn bus-initial-source
+  "Serve the initial-state post-mix fixture's JavaScript modules as EDN text."
+  [request]
+  (bus-instrument-source request fixtures/bus-initial-instrument))
 
 ;; ---------------------------------------------------------------------------
 ;; The fused worklet: one node, `slots` voices (F5)

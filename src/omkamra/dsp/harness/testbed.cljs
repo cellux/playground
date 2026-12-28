@@ -2392,10 +2392,17 @@
           ;; which is the rule the worklet runtime implements. A replay whose
           ;; `:values` ignores the offset models a runtime that restarts the curve
           ;; at every fragment, and is what the check uses as a control.
-           (doseq [{:keys [lane voices values]} lanes]
+           ;; A lane's *scope* is whose curve it is: a per-voice one is a curve
+           ;; per voice, a shared one is one curve every voice reads, and a
+           ;; per-channel one is the curve a voice reads for the channel it is
+           ;; on -- the same three deliveries the pool runtime publishes.
+           (doseq [{:keys [lane scope channel voices values]} lanes]
              (let [array (values (mod frame block-frames) length)]
-               (doseq [voice voices]
-                 (pool/set-voice-lane! pool voice lane array))))
+               (case scope
+                 :shared (pool/set-lane! pool lane array)
+                 :channel (pool/set-channel-lane! pool channel lane array)
+                 (doseq [voice voices]
+                   (pool/set-voice-lane! pool voice lane array)))))
          ;; Render first, then read: `block->vectors` copies, so reading before
          ;; the render would append the *previous* segment's samples.
            (pool/render! pool block length 44100.0)
@@ -3211,6 +3218,448 @@
                        ", counters and voice count agree, and the same timeline"
                        " renders identically at 32, 64, and 128 frames")}))))
 
+;; --- C6: the pool worklet's region delivery --------------------------------
+;;
+;; `pool worklet` and `pool worklet planar split` prove notes and one lane. This
+;; carries the rest of the region delivery the plan's acceptance list names: a
+;; curve in every scope the pool writes (per-voice, shared, and per-channel) and
+;; a shared *control*, published once for the whole render, on a voice that also
+;; publishes its own `:activity` -- so a released voice is freed from its own
+;; slot's readback. The differential is the interpreter replaying the same
+;; messages with the same scope dispatch.
+
+(defn- pool-region-curve
+  "A lane curve that varies inside a block, scaled so two lanes cannot be
+  confused. `scale` is the curve's magnitude in the voice's own units."
+  [scale]
+  (vec (map (clojure.core/fn [frame]
+              (* scale (+ 1.0 (* 0.25 (mod frame 8)))))
+            (range pool-split-block-frames))))
+
+(defn- pool-region-fragment
+  "The `:values` function `pool-worklet-oracle` calls for a fragment starting at
+  `offset`: the slice of `curve` that starts there, as a real array the pool reads
+  frame by frame. This is the `consume` rule a split needs, and the rule the
+  runtime implements."
+  [curve stride]
+  (clojure.core/fn [offset length]
+    (let [array (js/Float32Array. stride)]
+      (dotimes [index length]
+        (aset array index (double (nth curve (+ offset index)))))
+      array)))
+
+(def ^:private pool-region-shared-value 0.004)
+
+(defn- pool-region-lane-messages
+  "The lane and shared-control messages the region check publishes once, for the
+  whole render: a per-voice curve for each voice, a shared curve, a per-channel
+  curve, and the shared scalar."
+  [capacity]
+  (let [voice-curve (js/Float32Array. (clj->js (pool-region-curve 0.001)))
+        shared-curve (js/Float32Array. (clj->js (pool-region-curve 0.002)))
+        bend-curve (js/Float32Array. (clj->js (pool-region-curve 1.0)))]
+    (vec
+     (concat
+      (map (clojure.core/fn [voice]
+             (clj->js {:type "set-lane" :lane "voice-amount"
+                       :scope "voice" :index voice :values voice-curve}))
+           (range capacity))
+      [(clj->js {:type "set-lane" :lane "shared-amount"
+                 :values shared-curve})
+       (clj->js {:type "set-lane" :lane "bend"
+                 :scope "channel" :channel 0 :values bend-curve})
+       (clj->js {:type "set-parameter" :name "shared"
+                 :value pool-region-shared-value})]))))
+
+(defn- pool-region-lanes
+  "The oracle's replay of the published curves, one entry per lane scope."
+  [capacity stride]
+  (into
+   (vec (map (clojure.core/fn [voice]
+               {:lane "voice-amount" :scope :per-voice :voices [voice]
+                :values (pool-region-fragment (pool-region-curve 0.001) stride)})
+             (range capacity)))
+   [{:lane "shared-amount" :scope :shared
+     :values (pool-region-fragment (pool-region-curve 0.002) stride)}
+    {:lane "bend" :scope :channel :channel 0
+     :values (pool-region-fragment (pool-region-curve 1.0) stride)}]))
+
+(defn- pool-region-arm
+  "Render the region fixture inside a pool worklet for `target` and compare it
+  with the interpreter's replay of the same messages."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/pool-controls-bundle"
+                              query))
+              (if (= :js target)
+                (response-text "/omkamra/dsp/harness/testbed/pool-controls-source")
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 capacity (long (or (:capacity (:runtime bundle)) 1))
+                 stride (long (or (:lane-stride (:runtime bundle))
+                                  pool-split-block-frames))
+                 context (js/OfflineAudioContext. channels pool-worklet-total 44100)
+                 kernel-id "__omkamra_pool_region_kernel"
+                 config (pool-worklet-config target bundle kernel-id)
+                 ir (reader/read-string (:ir bundle))
+                 oracle (clojure.core/fn []
+                          (pool-worklet-oracle
+                           (:runtime bundle) abi ir channels
+                           pool-split-timeline pool-split-block-frames
+                           (clojure.core/fn [voice-pool]
+                             (pool/set-parameter! voice-pool "shared"
+                                                  pool-region-shared-value))
+                           (pool-region-lanes capacity stride)))
+                 prepared (case target
+                            :interpreter (js/Promise.resolve nil)
+                            :js (browser-host/add-module-text!
+                                 context
+                                 (browser-host/kernel-registration-module
+                                  {:kernel-id kernel-id
+                                   :kernel-source kernel-source}))
+                            :wasm (browser-host/assemble-wasm! (:wat bundle)))]
+             (-> (js/Promise.all
+                  #js [prepared
+                       (.addModule (.-audioWorklet context)
+                                   "/omkamra/dsp/pool-worklet/main.js")])
+                 (.then
+                  (clojure.core/fn [[kernel-bytes _]]
+                    (-> (pool-worklet-render!
+                         context
+                         {:config config
+                          :channel-count channels
+                          :kernel-bytes kernel-bytes
+                          :target target
+                          :events pool-split-timeline
+                          :extra-messages (pool-region-lane-messages capacity)})
+                        (.then
+                         (clojure.core/fn [{:keys [rendered failures report
+                                                   lanes dropped-lanes]}]
+                           (let [expected (oracle)
+                                 report-stats (when report
+                                                (js->clj (.-stats report)
+                                                         :keywordize-keys true))]
+                             {:target target
+                              :diff (when rendered
+                                      (worst-abs-diff rendered (:samples expected)))
+                              :counters (mapv (clojure.core/fn [k]
+                                                [k (get report-stats k)
+                                                 (get (:stats expected) k)])
+                                              (sort (keys (:stats expected))))
+                              :voices (when report (.-voices report))
+                              :oracle-voices (:voices expected)
+                              :frames (when report (.-frames report))
+                              :lanes (vec (sort lanes))
+                              :dropped-lanes dropped-lanes
+                              :failures (or failures [])})))))))))))))
+
+(defn- pool-region-test
+  "H1's region delivery: every scope a pool runtime writes, in one render.
+
+  The fixture declares a per-voice lane, a shared lane, a per-channel lane, and a
+  shared control; the check publishes a curve in each scope once, renders a
+  timeline that steals and releases, and holds the result against the
+  interpreter's replay of the same messages. `:activity` is published by the
+  voice, so the final voice count is a tail-aware freeing the differential
+  checks."
+  []
+  (-> (js/Promise.all
+       #js [(-> (pool-region-arm :js)
+                (.catch (clojure.core/fn [error]
+                          {:target :js
+                           :error (str error " | " (.-stack error))})))
+            (-> (pool-region-arm :wasm)
+                (.catch (clojure.core/fn [error]
+                          {:target :wasm
+                           :error (str error " | " (.-stack error))})))])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target error diff counters voices oracle-voices frames
+                         lanes dropped-lanes failures]} rows]
+           (require! (nil? error)
+                     (str "the " (name target) " region pool worklet threw: "
+                          error))
+           (require! (empty? failures)
+                     (str "the " (name target) " region pool worklet reported: "
+                          (pr-str failures)))
+           (require! (and diff (<= diff pool-worklet-tolerance))
+                     (str "the " (name target) " region pool worklet drifted from"
+                          " the interpreter replay by " diff
+                          " (counters " (pr-str counters) ")"))
+           (require! (= ["bend" "shared-amount" "voice-amount" "voice-amount"]
+                        lanes)
+                     (str "the " (name target) " region pool worklet owns "
+                          (pr-str lanes) " lane curves, not one per scope; "
+                          dropped-lanes " were dropped"))
+           (require! (= voices oracle-voices)
+                     (str "the " (name target) " region pool worklet has " voices
+                          " voices sounding where the interpreter has "
+                          oracle-voices))
+           (require! (= frames pool-worklet-total)
+                     (str "the " (name target) " region pool worklet rendered "
+                          frames " frames, not " pool-worklet-total)))
+         {:name "pool worklet regions"
+          :passed? true
+          :detail (str "JavaScript and Wasm pools each rendered a timeline"
+                       " through a voice reading a per-voice lane, a shared"
+                       " lane, a per-channel lane, and a shared control --"
+                       " beat-identical to the interpreter's replay, with the"
+                       " voice freed from its own :activity and the runtime"
+                       " owning one curve per scope")}))))
+
+;; --- C6: the pool worklet's lifecycle messages -----------------------------
+;;
+;; An offline render's message loop stops with the render, so `voice-snapshot`,
+;; `stats`, `reset`, and `destroy` cannot be asked for *after* it. They are asked
+;; for at a suspend frame instead: `OfflineAudioContext.suspend` stops the render
+;; at an exact frame while the scope still answers, which makes sending a message
+;; at that frame deterministic. The check then proves `reset` emptied the pool and
+;; that the remaining frames are silence, and that `destroy` was acknowledged.
+
+(def ^:private pool-lifecycle-total 2048)
+(def ^:private pool-lifecycle-frame 1280)
+
+(defn- pool-lifecycle-render!
+  "Render a pool worklet, run `action` at `suspend-frame`, and return the
+  rendered channels, the action's result, and any failures.
+
+  `action` is called with the node and an `await` function -- `(await pred label)`
+  resolves with the next port message matching `pred`, or rejects after the scope
+  deadline -- so it can post a message and wait for the reply before resuming."
+  [context {:keys [config channel-count kernel-bytes target processor-name
+                   events suspend-frame action]
+            :or {processor-name "omkamra-dsp-pool"}}]
+  (let [processor-options (clj->js (cond-> {:config config}
+                                     (= :wasm target)
+                                     (assoc :kernelBytes kernel-bytes)))
+        node (js/AudioWorkletNode.
+              context processor-name
+              #js {:numberOfInputs 0
+                   :numberOfOutputs 1
+                   :channelCount channel-count
+                   :channelCountMode "explicit"
+                   :outputChannelCount #js [channel-count]
+                   :processorOptions processor-options})
+        failures (atom [])
+        outcome (atom {})
+        waiters (atom [])
+        deliver (clojure.core/fn [message]
+                  (let [matching (filter (clojure.core/fn [{:keys [pred]}]
+                                           (pred message))
+                                         @waiters)]
+                    (swap! waiters
+                           (clojure.core/fn [ws]
+                             (remove (clojure.core/fn [{:keys [pred]}]
+                                       (pred message))
+                                     ws)))
+                    (doseq [{:keys [resolve]} matching] (resolve message))))
+        await (clojure.core/fn [pred label]
+                (js/Promise.
+                 (clojure.core/fn [resolve reject]
+                   (let [timer (js/setTimeout
+                                (clojure.core/fn []
+                                  (reject (js/Error.
+                                           (str label " did not arrive within "
+                                                scope-reply-deadline " ms"))))
+                                scope-reply-deadline)]
+                     (swap! waiters conj
+                            {:pred pred
+                             :resolve (clojure.core/fn [message]
+                                        (js/clearTimeout timer)
+                                        (resolve message))})))))
+        queued (pool-worklet-messages events)]
+    (set! (.-onmessage (.-port node))
+          (clojure.core/fn [event] (deliver (.-data event))))
+    (set! (.-onprocessorerror node)
+          (clojure.core/fn [_]
+            (swap! failures conj "the scope raised processorerror")))
+    (.connect node (.-destination context))
+    (doseq [message queued] (.postMessage (.-port node) message))
+    ;; Ask for the *actual* queue depth rather than guessing a delay: port
+    ;; messages are ordered, so a `status` posted after the timeline is answered
+    ;; only once the timeline has been enqueued.
+    (.postMessage (.-port node) #js {:type "status"})
+    (-> (await (clojure.core/fn [message]
+                 (and (= "ready" (.-type message))
+                      (= (count queued) (.-queuedEvents message))))
+               "the timeline")
+        (.then
+         (clojure.core/fn [_]
+           (let [suspension (.suspend context (/ suspend-frame (.-sampleRate context)))
+                 started (.startRendering context)]
+             (-> suspension
+                 (.then
+                  (clojure.core/fn [_]
+                    (-> (action node await)
+                        (.then
+                         (clojure.core/fn [result]
+                           (swap! outcome merge result)
+                           (.resume context))))))
+                 (.catch
+                  (clojure.core/fn [error]
+                    (swap! failures conj (str "lifecycle action: " error))
+                    (.resume context))))
+             (-> started
+                 (.then
+                  (clojure.core/fn [buffer]
+                    {:rendered (mapv (clojure.core/fn [index]
+                                       (real->vector
+                                        (.getChannelData buffer index)))
+                                     (range channel-count))
+                     :failures @failures
+                     :outcome @outcome})))))))))
+
+(defn- pool-lifecycle-action
+  "What the lifecycle check asks the scope at the suspend frame: the voices
+  sounding, the counters, `reset`, the voices after it, and `destroy`."
+  [node await]
+  (-> (do (.postMessage (.-port node) #js {:type "voice-snapshot"})
+          (await (clojure.core/fn [message]
+                   (= "voice-snapshot" (.-type message)))
+                 "voice-snapshot"))
+      (.then
+       (clojure.core/fn [snapshot]
+         (-> (do (.postMessage (.-port node) #js {:type "stats"})
+                 (await (clojure.core/fn [message] (= "stats" (.-type message)))
+                        "stats"))
+             (.then
+              (clojure.core/fn [stats]
+                (-> (do (.postMessage (.-port node) #js {:type "reset"})
+                        (await (clojure.core/fn [message] (= "reset" (.-type message)))
+                               "reset acknowledgement"))
+                    (.then
+                     (clojure.core/fn [_]
+                       (-> (do (.postMessage (.-port node)
+                                             #js {:type "voice-snapshot"})
+                               (await (clojure.core/fn [message]
+                                        (= "voice-snapshot" (.-type message)))
+                                      "voice-snapshot after reset"))
+                           (.then
+                            (clojure.core/fn [after]
+                              (-> (do (.postMessage (.-port node)
+                                                    #js {:type "destroy"})
+                                      (await (clojure.core/fn [message]
+                                               (= "destroyed" (.-type message)))
+                                             "destroy acknowledgement"))
+                                  (.then
+                                   (clojure.core/fn [_]
+                                     {:snapshot-before
+                                      (reader/read-string (.-edn snapshot))
+                                      :snapshot-after
+                                      (reader/read-string (.-edn after))
+                                      :stats (reader/read-string (.-edn stats))
+                                      :reset? true
+                                      :destroy? true}))))))))))))))))
+
+(defn- pool-lifecycle-arm
+  "Render the pool worklet for `target`, run the lifecycle action at the suspend
+  frame, and report."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/pool-worklet-bundle"
+                              query))
+              (if (= :js target)
+                (response-text "/omkamra/dsp/harness/testbed/pool-worklet-source")
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 context (js/OfflineAudioContext. channels pool-lifecycle-total 44100)
+                 kernel-id "__omkamra_pool_lifecycle_kernel"
+                 config (pool-worklet-config target bundle kernel-id)
+                 events [{:type :note-on :frame 0 :note 69 :velocity 1.0}
+                         {:type :note-on :frame 0 :note 72 :velocity 1.0}]
+                 prepared (case target
+                            :wasm (browser-host/assemble-wasm! (:wat bundle))
+                            :js (browser-host/add-module-text!
+                                 context
+                                 (browser-host/kernel-registration-module
+                                  {:kernel-id kernel-id
+                                   :kernel-source kernel-source})))]
+             (-> (js/Promise.all
+                  #js [prepared
+                       (.addModule (.-audioWorklet context)
+                                   "/omkamra/dsp/pool-worklet/main.js")])
+                 (.then
+                  (clojure.core/fn [[kernel-bytes _]]
+                    (-> (pool-lifecycle-render!
+                         context
+                         {:config config
+                          :channel-count channels
+                          :kernel-bytes kernel-bytes
+                          :target target
+                          :events events
+                          :suspend-frame pool-lifecycle-frame
+                          :action pool-lifecycle-action})
+                        (.then
+                         (clojure.core/fn [{:keys [rendered failures outcome]}]
+                           (let [channel0 (first rendered)
+                                 silent? (clojure.core/fn [from to]
+                                           (every? (clojure.core/fn [index]
+                                                     (zero? (nth channel0 index)))
+                                                   (range from to)))]
+                             {:target target
+                              :failures failures
+                              :outcome outcome
+                              :before-silent? (silent? 0 pool-lifecycle-frame)
+                              :after-silent? (silent? pool-lifecycle-frame
+                                                      pool-lifecycle-total)
+                              :frames (count channel0)})))))))))))))
+
+(defn- pool-lifecycle-test
+  "H1's lifecycle messages: `stats`, `voice-snapshot`, `reset`, and `destroy`,
+  asked at an exact frame because an offline render's message loop stops with the
+  render."
+  []
+  (-> (js/Promise.all
+       #js [(-> (pool-lifecycle-arm :js)
+                (.catch (clojure.core/fn [error]
+                          {:target :js
+                           :error (str error " | " (.-stack error))})))
+            (-> (pool-lifecycle-arm :wasm)
+                (.catch (clojure.core/fn [error]
+                          {:target :wasm
+                           :error (str error " | " (.-stack error))})))])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target error failures outcome before-silent?
+                         after-silent? frames]} rows]
+           (require! (nil? error)
+                     (str "the " (name target) " lifecycle pool worklet threw: "
+                          error))
+           (require! (empty? failures)
+                     (str "the " (name target) " lifecycle pool worklet reported: "
+                          (pr-str failures)))
+           (require! (= 2 (count (:snapshot-before outcome)))
+                     (str "the " (name target) " lifecycle pool worklet had "
+                          (count (:snapshot-before outcome))
+                          " voices sounding before reset, not 2: "
+                          (pr-str (:snapshot-before outcome))))
+           (require! (empty? (:snapshot-after outcome))
+                     (str "the " (name target) " lifecycle pool worklet still had "
+                          (pr-str (:snapshot-after outcome))
+                          " voices after reset"))
+           (require! (and (false? before-silent?) (true? after-silent?))
+                     (str "the " (name target) " lifecycle pool worklet rendered"
+                          " silence before the reset (before-silent "
+                          before-silent? ") or sound after it (after-silent "
+                          after-silent? ")"))
+           (require! (= frames pool-lifecycle-total)
+                     (str "the " (name target) " lifecycle pool worklet rendered "
+                          frames " frames, not " pool-lifecycle-total)))
+         {:name "pool worklet lifecycle"
+          :passed? true
+          :detail (str "JavaScript and Wasm pools answered voice-snapshot (2"
+                       " voices), stats, reset (0 voices), and destroy at frame "
+                       pool-lifecycle-frame ", and the frames after the reset"
+                       " were silence")}))))
+
 (defn- check-fused-reference
   "Compare a fused reference-voice pool against the *plain* pool on the same
   browser kernel.
@@ -3949,6 +4398,230 @@
 ;; The fused instrument host (F1's browser half)
 ;; ---------------------------------------------------------------------------
 
+(defn- wasm-bus-initial-state-test
+  "CURRENT_STATUS bug 2's browser half: a Wasm bus kernel must run the module's
+  `reset` export when it instantiates, or a stage whose state starts non-zero
+  begins at zero.
+
+  The fixture's stage adds a state that starts at 0.25, and its voice renders
+  exactly 1.0, so the samples are 1.25 -- for a kernel that ran `reset`."
+  []
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/bus-initial-bundle?target=wasm")
+      (.then
+       (clojure.core/fn [bundle]
+         (-> (js/Promise.all
+              #js [(browser-host/assemble-wasm! (:voice-wat bundle))
+                   (browser-host/assemble-wasm! (:bus-wat bundle))])
+             (.then
+              (clojure.core/fn [[voice-bytes bus-bytes]]
+                (let [frames 8
+                      wasm-voice (wasm-kernels/wasm-kernel
+                                  (js/WebAssembly.Module. voice-bytes)
+                                  (:voice-abi bundle) (:voice-memory bundle)
+                                  {:precision (:precision bundle)
+                                   :containment :off})
+                      wasm-bus (wasm-kernels/wasm-bus-kernel
+                                (js/WebAssembly.Module. bus-bytes)
+                                (:bus-abi bundle) (:bus-memory bundle)
+                                (:precision bundle))
+                      interp-voice (interpreter-kernels/interpreter-kernel
+                                    (reader/read-string (:voice-ir bundle))
+                                    (:voice-abi bundle) {:containment :off})
+                      interp-bus (interpreter-kernels/interpreter-bus-kernel
+                                  (reader/read-string (:bus-ir bundle))
+                                  (:bus-abi bundle) (:precision bundle))
+                      actual (render-bus-instrument bundle wasm-voice wasm-bus
+                                                    nil frames)
+                      expected (render-bus-instrument bundle interp-voice interp-bus
+                                                      nil frames)]
+                  (require! (= actual expected)
+                            (str "the Wasm bus kernel's initial state differs from"
+                                 " the interpreter's: " (pr-str actual)
+                                 " vs " (pr-str expected)))
+                  (require! (every? (clojure.core/fn [value]
+                                      (< (js/Math.abs (- value 1.25)) 1.0e-6))
+                                    (first actual))
+                            (str "the Wasm bus stage's `:init 0.25` state did not"
+                                 " seed the first block: " (pr-str actual)))
+                  {:name "Wasm bus kernel initial state"
+                   :passed? true
+                   :detail (str "a post-mix stage whose state starts at 0.25"
+                                " seeded it through the Wasm module's `reset`"
+                                " export: " frames " frames at 1.25")}))))))))
+
+(defn- javascript-worklet-status-arm
+  "Ask a JavaScript worklet node built with no processor options what its `status`
+  says.
+
+  The constructor's own error is the *first* message such a node posts, and the
+  `status` reply is the next one. Waiting for the error first, and only then
+  asking, is what makes this a check on the status *handler*: an unconditional
+  `ready` looks correct if the constructor's error is mistaken for the reply."
+  [artifact]
+  (let [context (js/OfflineAudioContext. 1 128 44100)]
+    (-> (browser-host/install-worklet!
+         context artifact
+         {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+          :processor-name "omkamra-dsp-js-status"
+          :kernel-source (:source artifact)})
+        (.then
+         (clojure.core/fn [{:keys [processor-name]}]
+           (let [node (js/AudioWorkletNode.
+                       context processor-name
+                       #js {:numberOfInputs 1
+                            :numberOfOutputs 1
+                            :channelCount 1
+                            :channelCountMode "explicit"
+                            :outputChannelCount #js [1]
+                            :processorOptions #js {}})
+                 posted (js/Promise.
+                         (clojure.core/fn [resolve reject]
+                           (let [timer (js/setTimeout
+                                        (clojure.core/fn []
+                                          (reject (js/Error.
+                                                   "the constructor posted nothing")))
+                                        scope-reply-deadline)]
+                             (set! (.-onmessage (.-port node))
+                                   (clojure.core/fn [event]
+                                     (js/clearTimeout timer)
+                                     (resolve (.-data event)))))))]
+             (.connect node (.-destination context))
+             (-> posted
+                 (.then
+                  (clojure.core/fn [constructor-message]
+                    (let [reply (js/Promise.
+                                 (clojure.core/fn [resolve reject]
+                                   (let [timer (js/setTimeout
+                                                (clojure.core/fn []
+                                                  (reject (js/Error.
+                                                           "the status reply never came")))
+                                                scope-reply-deadline)]
+                                     (set! (.-onmessage (.-port node))
+                                           (clojure.core/fn [event]
+                                             (js/clearTimeout timer)
+                                             (resolve (.-data event)))))))]
+                      (.postMessage (.-port node) #js {:type "status"})
+                      (.then reply
+                             (clojure.core/fn [message]
+                               {:posted (.-type constructor-message)
+                                :status (.-type message)
+                                :message (.-message message)}))))))))))))
+
+(defn- javascript-worklet-reset-arm
+  "Build a JavaScript worklet node whose `amount` AudioParam is 1.0 and whose
+  event sets `amount` to 0.25 at frame 0, render 256 frames, and reset at frame
+  128. Returns the sample before and after the reset."
+  [artifact]
+  (let [context (js/OfflineAudioContext. 1 256 44100)]
+    (-> (browser-host/install-worklet!
+         context artifact
+         {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+          :processor-name "omkamra-dsp-js-reset"
+          :kernel-source (:source artifact)})
+        (.then
+         (clojure.core/fn [{:keys [processor-name processor-options]}]
+           (let [node (js/AudioWorkletNode.
+                       context processor-name
+                       #js {:numberOfInputs 1
+                            :numberOfOutputs 1
+                            :channelCount 1
+                            :channelCountMode "explicit"
+                            :outputChannelCount #js [1]
+                            :processorOptions processor-options
+                            :parameterData #js {:amount 1.0}})
+                 source (.createConstantSource context)]
+             (.connect node (.-destination context))
+             (.connect source node)
+             (set! (.-value (.-offset source)) 1.0)
+             (.start source 0)
+             ;; Wait for the event to *arrive* before rendering starts: an event
+             ;; message is asynchronous, and a block rendered before it lands
+             ;; applies it late (the transport check's barrier, in miniature).
+             (-> (js/Promise.
+                  (clojure.core/fn [resolve reject]
+                    (let [timer (js/setTimeout
+                                 (clojure.core/fn []
+                                   (reject (js/Error.
+                                            "the events-ready reply never came")))
+                                 scope-reply-deadline)]
+                      (set! (.-onmessage (.-port node))
+                            (clojure.core/fn [event]
+                              (when (= "events-ready" (.-type (.-data event)))
+                                (js/clearTimeout timer)
+                                (resolve))))
+                      (.postMessage (.-port node)
+                                    #js {:frame 0 :name "amount" :value 0.25})
+                      (.postMessage (.-port node) #js {:type "events-done"}))))
+                 (.then
+                  (clojure.core/fn [_]
+                    (let [ack (js/Promise.
+                               (clojure.core/fn [resolve reject]
+                                 (let [timer
+                                       (js/setTimeout
+                                        (clojure.core/fn []
+                                          (reject (js/Error.
+                                                   "the reset reply never came")))
+                                        scope-reply-deadline)]
+                                   (set! (.-onmessage (.-port node))
+                                         (clojure.core/fn [event]
+                                           (when (= "reset" (.-type (.-data event)))
+                                             (js/clearTimeout timer)
+                                             (resolve)))))))]
+                      (-> (.suspend context (/ 128 (.-sampleRate context)))
+                          (.then
+                           (clojure.core/fn [_]
+                             (.postMessage (.-port node) #js {:type "reset"})
+                             (-> ack
+                                 (.then
+                                  (clojure.core/fn [_] (.resume context)))
+                                 (.catch
+                                  (clojure.core/fn [_] (.resume context)))))))
+                      (-> (.startRendering context)
+                          (.then
+                           (clojure.core/fn [buffer]
+                             (let [data (.getChannelData buffer 0)]
+                               {:before (aget data 64)
+                                :after (aget data 192)}))))))))))))))
+
+(defn- javascript-worklet-status-and-reset-test
+  "CURRENT_STATUS bug 3's browser half: the JavaScript adapter's `status` must
+  report the *actual* state, and `reset` must clear the event set it latched.
+
+  A node built without processor options must answer a `status` with `error`, not
+  `ready` -- the constructor's catch is otherwise invisible. A node whose
+  block-rate `amount` parameter is 1.0 and whose event sets `amount` to 0.25 must
+  render 0.25 until a `reset`, and 1.0 after it: the parameter is only read again
+  once the event set that masked it is cleared."
+  []
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/gain-worklet-artifact")
+      (.then
+       (clojure.core/fn [artifact]
+         (-> (js/Promise.all
+              #js [(javascript-worklet-status-arm artifact)
+                   (javascript-worklet-reset-arm artifact)])
+             (.then
+              (clojure.core/fn [[honest latched]]
+                (require! (= "error" (:status honest))
+                          (str "a JavaScript worklet built without processor"
+                               " options answered a status with "
+                               (pr-str (:status honest))
+                               ", not \"error\"; it reported "
+                               (pr-str (:message honest))))
+                (require! (< (js/Math.abs (- (:before latched) 0.25)) 1.0e-6)
+                          (str "the event-set control should render 0.25 before"
+                               " the reset, not " (:before latched)))
+                (require! (< (js/Math.abs (- (:after latched) 1.0)) 1.0e-6)
+                          (str "after reset the AudioParam should apply again"
+                               " (1.0), not " (:after latched)
+                               " -- the event set was not cleared"))
+                {:name "JavaScript worklet status and reset"
+                 :passed? true
+                 :detail (str "a JavaScript worklet without processor options"
+                              " answered status \"error\" (not \"ready\"); an"
+                              " event-set control rendered 0.25 before reset and"
+                              " 1.0 after it, so the latched event set was"
+                              " cleared")})))))))
+
 (defn- check-fused-instrument
   "Compare a *fused* instrument host against the plain one on the same browser
   kernel: the fused voice kernel -- built with the `:fusion` mapping the runtime
@@ -4558,6 +5231,17 @@
                    (when (selected? selection "pool worklet planar split")
                      (fn [] (-> (pool-split-test)
                                 (.then (fn [r] [r])))))
+                   ;; C6: a curve in every scope the pool delivers (per-voice,
+                   ;; shared, per-channel) and a shared control, plus tail-aware
+                   ;; freeing from the voice's own `:activity`.
+                   (when (selected? selection "pool worklet regions")
+                     (fn [] (-> (pool-region-test)
+                                (.then (fn [r] [r])))))
+                   ;; C6: the lifecycle messages, asked at an exact suspend frame
+                   ;; because an offline render's message loop stops with it.
+                   (when (selected? selection "pool worklet lifecycle")
+                     (fn [] (-> (pool-lifecycle-test)
+                                (.then (fn [r] [r])))))
 ;; A fused pool whose slots have no state at all (H4): each slot owns an empty
 ;; call partition, so it is an identity and a reset is a no-op.
 
@@ -4618,6 +5302,10 @@
                      (fn [] (javascript-bus-region-test)))
                    (when (selected? selection "Wasm post-mix")
                      (fn [] (wasm-bus-region-test)))
+                   ;; Bug 2's browser half: a Wasm bus kernel's initial `reset`.
+                   (when (selected? selection "Wasm bus kernel initial state")
+                     (fn [] (-> (wasm-bus-initial-state-test)
+                                (.then (fn [r] [r])))))
                    (when (selected? selection "WAT bounded-loop module")
                      (fn [] (-> (bounded-loop-wasm-test) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm sin lookup table")
@@ -4630,6 +5318,11 @@
                      (fn [] (schedule-invariance-tests)))
                    (when (selected? selection "worker event transport")
                      (fn [] (-> (transport-test) (.then (fn [r] [r])))))
+                   ;; Bug 3's browser half: the JavaScript adapter's `status`
+                   ;; honesty and the event set `reset` has to clear.
+                   (when (selected? selection "JavaScript worklet status")
+                     (fn [] (-> (javascript-worklet-status-and-reset-test)
+                                (.then (fn [r] [r])))))
                    (when (selected? selection "worklet event splitting with an input")
                      (fn [] (-> (gain-events-test) (.then (fn [r] [r])))))
                    ;; Name each check specifically: with one shared needle,

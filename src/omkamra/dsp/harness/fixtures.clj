@@ -571,6 +571,23 @@
   (-> (inst/instrument bus-lane-description)
       (inst/with-effect shared-post-gain [:post-amount])))
 
+(omkamra.dsp/defn initial-offset-post
+  "A post-mix stage whose output is its input plus a state that starts at 0.25.
+
+  That initial value is what the module's `reset` export seeds, so a bus kernel
+  that instantiated the module and never ran `reset` would render the state as
+  zero -- which is `CURRENT_STATUS.md` bug 2. The voice renders exactly 1.0, so the
+  samples are 1.25 for a correctly seeded stage."
+  [sample]
+  {:state [{:name base :type :float :init 0.25 :next base}]}
+  (+ sample base))
+
+(def bus-initial-instrument
+  "The post-mix chain whose stage carries a non-zero state initializer: the
+  fixture for the Wasm bus kernel's own initial `reset` (bug 2)."
+  (-> (inst/instrument bus-lane-description)
+      (inst/with-effect initial-offset-post [])))
+
 (omkamra.dsp/defn stateless-voice
   "A voice with *no state at all*: it renders the note it was started on, scaled
   by its velocity, so a fused pool of them is legible in the samples and there is
@@ -850,6 +867,52 @@
    :stealing :oldest
    :parameters {:amount {:scope :per-voice :default 10.0}}
    :voice {:definition #'pool-split-voice}})
+
+;; The pool worklet's *region delivery* fixture (H1, C6): one render through a
+;; voice that reads every path a pool runtime delivers a value along -- a
+;; per-voice lane, a shared lane, the per-channel bend lane, and a shared control
+;; -- plus a per-slot state a steal has to reset. Arithmetic throughout, so the
+;; differential against the interpreter is exact.
+
+(dsp/defn worklet-controls-voice
+  "A stereo voice reading every region scope a pool runtime writes.
+
+  `voice-amount` is a lane-only control the description declares `:per-voice`, so
+  it arrives as one curve per voice; `shared-amount` is a lane-only control
+  declared `:shared`, so it arrives as one pool-wide curve; `bend` carries the
+  per-channel lane the pool keeps beside the `:bend` source bank; `shared` is a
+  plain shared control, written once for the whole pool. `phase` is per-slot
+  state, so a steal that failed to reset the stolen slot would show up in the
+  samples."
+  [gate voice-amount shared-amount bend shared]
+  {:process {:input false
+             :controls [{:name gate}
+                        {:name voice-amount :lane true}
+                        {:name shared-amount :lane true}
+                        {:name bend :has-lane true}
+                        {:name shared :shared true}]}
+   :state [{:name phase :type :float :init 0.0
+            :next (+ phase 1.0)}]}
+  (let [gain (+ voice-amount shared-amount (* 1.0e-3 (lane bend)) shared)]
+    (do
+      ;; A released voice is freed from its *own* slot's `:activity` readback,
+      ;; which is the tail-aware path the browser kernel has to expose.
+      (store-special :activity (if (<= gate 0.0) 0 1))
+      (buffer-store :output 0 0 (* gate gain (* 0.001 phase)))
+      (buffer-store :output 1 0 (* gate gain (- 0.0 (* 0.001 phase)))))))
+
+(def worklet-controls-description
+  "A synth description over `worklet-controls-voice`: planar, with a per-voice
+  lane, a shared lane, a per-channel lane, and a shared control."
+  {:id :worklet-controls
+   :capacity 2
+   :mode :poly
+   :max-block-frames 128
+   :stealing :oldest
+   :parameters {:voice-amount {:scope :per-voice :default 0.0}
+                :shared-amount {:scope :shared :default 0.0}
+                :shared {:scope :shared :default 0.0}}
+   :voice {:definition #'worklet-controls-voice}})
 
 ;; ---------------------------------------------------------------------------
 ;; The containment fixtures (P10c)

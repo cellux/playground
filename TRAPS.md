@@ -492,3 +492,25 @@ grep -c "import_module" /tmp/served.js      # the new helper, with its emitted n
 
 If a symbol you deleted is absent and one you added is present, the served bundle is
 current, whatever the `ana` file says.
+
+## T31 — `OfflineAudioContext.suspend` is the only way to reach a worklet mid-render, and it counts seconds
+
+**Symptom:** a check that wants the scope to *answer* something at an exact frame
+either throws `InvalidStateError: cannot schedule a suspend at <n> seconds because
+it is greater than or equal to the total render duration` when it passes a frame
+number, or the message is simply never answered when it is posted after
+`startRendering` resolves; either way the page hangs until `DSP-T1`'s run timeout.
+
+**Cause:** `suspend(suspendTime)` takes **seconds** in the same units as
+`currentTime`, not frames, so frame `k` is `k / sampleRate`. And an offline
+render's message loop stops with the render: once `startRendering` resolves, a
+`postMessage` to the node's port is delivered to a scope that will never run its
+handler again, so `voice-snapshot`-style requests are unanswerable. `suspend`
+pauses the render at that time (before the block whose start is that frame, as
+`currentFrame` in the handler shows) while the scope still answers.
+
+**Remedy:** schedule `ctx.suspend(k / sampleRate)` **before** `ctx.startRendering()`,
+post the messages in the suspend's `.then`, wait for each reply, then
+`ctx.resume()`. Port messages are ordered, so a reply proves the earlier messages
+were handled; this is the transport barrier of `DSP-T1` at a chosen frame. The
+pattern is `pool-lifecycle-render!` in `harness/testbed.cljs`.

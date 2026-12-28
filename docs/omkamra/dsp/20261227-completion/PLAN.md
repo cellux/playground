@@ -600,10 +600,15 @@ Fix every defect documented in [`CURRENT_STATUS.md`](CURRENT_STATUS.md):
     consumed. Verified on the JavaScript and Wasm kernels against an interpreter
     replay that consumes the curve, with a restarting replay as the control it
     must differ from.
-  - Not yet checked, and listed in the handoff at the end of [`DIARY.md`](DIARY.md): channel lanes, shared controls,
-    `:activity` tail-aware freeing, per-slot reset, `voice-snapshot`, and
-    `reset`/`destroy` -- the last of which need `OfflineAudioContext.suspend` to
-    be sent at an exact frame.
+  - **Done**: channel lanes, shared controls, `:activity` tail-aware freeing,
+    per-slot reset, `voice-snapshot`, and `reset`/`destroy`. The check "pool
+    worklet regions" publishes a per-voice, a shared, and a per-channel curve
+    plus a shared control in one render, against a voice publishing its own
+    `:activity`, and the differential rides a timeline that steals (per-slot
+    reset). The check "pool worklet lifecycle" sends `voice-snapshot`, `stats`,
+    `reset`, and `destroy` at an exact frame through `OfflineAudioContext.suspend`
+    -- an offline render's message loop stops with the render, so suspend is the
+    only way to reach the scope at a chosen frame.
 
 **Acceptance criteria:**
 - A pool worklet renders bit-identically (or within documented Wasm

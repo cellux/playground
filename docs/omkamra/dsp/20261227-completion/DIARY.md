@@ -1629,14 +1629,83 @@ the linter's reader check stand between the script and the file.
 
 ---
 
+## 2026-12-31T05:10Z — H1's last acceptance items, and the browser halves of bugs 2 and 3
+
+This is the tail the handoff named: the six H1 acceptance items *implemented over
+the port, never compared against the pool in a browser* (channel lanes, shared
+controls, `:activity` freeing, per-slot reset, `voice-snapshot`, `reset`/`destroy`)
+and the browser halves of bugs 2 and 3. Four new page checks, one small adapter
+change, and a `PLAN.md` edit that un-asks a question.
+
+**The oracle learned to publish a curve in three scopes.** `pool-worklet-oracle`
+replayed one per-voice lane by calling `pool/set-voice-lane!` and nothing else.
+Its lane step now switches on `:scope` -- `set-lane!` for a shared curve,
+`set-channel-lane!` for a per-channel one, `set-voice-lane!` otherwise -- which is
+what the runtime's `publish-curve!` already did; matching the runtime is the point
+of an oracle. The new `worklet-controls-description` declares all three at once (a
+lane-only per-voice control, a lane-only shared control, the per-channel `bend`
+lane) plus a plain shared control, and publishes its own `:activity`. Check **"pool
+worklet regions"**: publish a curve in each scope once, render a timeline that
+steals and releases, and hold the result against the interpreter's replay of the
+same messages -- counters, final voice count (the freeing readback), and the owned
+curves by name (one per scope) all compared. Per-slot reset rides the same
+differential: the third note-on steals, and a slot the kernel failed to reset
+renders a different block.
+
+**A message that cannot be sent after the render is sent during it.** An offline
+render's message loop stops with the render, so `voice-snapshot`, `stats`,
+`reset`, and `destroy` are unavailable afterwards. `OfflineAudioContext.suspend`
+stops the render at an exact frame while the scope still answers -- and the time is
+in *seconds*, not frames, which the first attempt found with an
+`InvalidStateError`. Check **"pool worklet lifecycle"** asks all four at frame 1280
+of 2048 and proves `reset` emptied the pool, the frames after it are silence, and
+`destroy` was acknowledged. The `await` helper is the transport barrier's idea at a
+chosen frame: post, wait for the reply, then resume.
+
+**Bug 3's status fix was dead code until the handler moved.** The JavaScript
+adapter's `status` answered from the actual `error`/`ready` state -- the fix -- but
+the handler that answers it was installed at the *end* of `set-up!`, after every
+`required` that can throw. A node with bad options therefore had no handler, and
+the honesty fix could never run. The handler is now `handle-message!`, installed at
+the *top* of `set-up!`; a constructor that fails now answers `status` with `error`.
+That is what makes check **"JavaScript worklet status and reset"** a check on the
+fix: it waits for the constructor's own unsolicited error, *then* asks `status` and
+reads the reply -- a handler that answered `ready` unconditionally fails. Its
+second half drives an event-set control to 0.25 and resets; the block after reads
+the `AudioParam` (1.0) again, so a reset that did not clear the latched event set
+fails. Bug 2 -- the Wasm bus kernel's initial `reset` -- gets check **"Wasm bus
+kernel initial state"**, whose fixture stage starts at 0.25 and whose voice renders
+1.0.
+
+**Every new check was made to fail once.** `R5`, applied one probe at a time and
+reverted: bug 2's check with `create-bus`'s reset removed (interpreter 1.25 vs
+kernel 1.0); bug 3's with the status handler made unconditional (`"ready"`) and
+with the `event-set` clear removed (0.25 where 1.0 is expected); "pool worklet
+regions" with a channel curve written per-voice (the pool refuses it); and "pool
+worklet lifecycle" with `reset` no longer calling `pool/reset-pool!` (two voices
+still found). The first bug-3 probe also exposed a flaw in the *check*: waiting for
+any status-ish message mistook the constructor's error for the reply, which is why
+the check now waits for the error first.
+
+**One `PLAN.md` edit closed the list.** §5's bullet that listed the six items as
+"not yet checked" now says what checks them; no further code was owed for them.
+The gate
+with all four in: **page 73/73 checks** (was 69), js verdict **51/51**, wasm
+**54/54**, shared **1/1**, parity **341 cases, 0 gaps**, coverage **73 checks, 0
+unowned**; JVM unchanged at **382 tests / 3,377 assertions / 0 / 0** with 6
+budgets; 88s.
+
+---
+
 ## HANDOFF
 
 **Done:** every workstream of `PLAN.md` sections 1–6.
 
 - **Section 1 — bugs.** Every defect in `CURRENT_STATUS.md` §3, with the
-  regression tests named in `PHASES.md` C1. Two are fixed in the code but have no
-  browser check asserting the behaviour yet: bug 2 (the Wasm bus kernel's initial
-  `reset`) and bug 3 (the per-voice adapter's `status` and its latched event set).
+  regression tests named in `PHASES.md` C1. The two that needed a browser half now
+  have one: bug 2 (the Wasm bus kernel's initial `reset`) by "Wasm bus kernel
+  initial state", and bug 3 (the per-voice adapter's `status` and its latched
+  event set) by "JavaScript worklet status and reset".
 - **Section 2 — `:float->int`** (`D97`): `:saturating` by default, `:native`
   opt-in.
 - **Section 3 — cleanup, domain separation, and dedup**, closed by `D122`: one
@@ -1658,7 +1727,11 @@ the linter's reader check stand between the script and the file.
   to the JVM-side interpreter replay; **5b** (`D124`) the pool's own API over the
   node's port, AudioWorklet parameters through a per-artifact shim, diagnostics,
   and sample-accurate mono dispatch; **5c** (`D125`) the planar split, one
-  preallocated scratch plane per channel, and the lane rule a split needs.
+  preallocated scratch plane per channel, and the lane rule a split needs; and the
+  acceptance list's last items (`D137`) by "pool worklet regions" -- every curve
+  scope and a shared control in one render, on a voice publishing its own
+  `:activity` -- and "pool worklet lifecycle" -- `voice-snapshot`, `stats`,
+  `reset`, and `destroy` at an exact `OfflineAudioContext.suspend` frame.
 - **P16** (`D126`–`D136`), which closes `PLAN.md` §7: one comparator for both
   worlds; one swept operator vector per operator, and the four Wasm/JS bugs it
   found; the refusal table as data; the three target suites as partitions of *one*
@@ -1669,30 +1742,20 @@ the linter's reader check stand between the script and the file.
   and one for WABT.
 
 The JVM suite is **382 tests / 3,377 assertions / 0 / 0** with **6 budgets met**;
-the page is **69/69 checks**, with the js verdict at 48/48 rows, wasm at 51/51, and
+the page is **73/73 checks**, with the js verdict at 51/51 rows, wasm at 54/54, and
 shared at 1/1, three budgets met on each browser target and six on shared; `parity`
-is **341 cases, 0 gaps**; the runtime zero-allocation arm passes; lint and format are
-clean. The gate for both suites at once is `omkamra.dsp.tests.suite/run-all!` (one
-JVM suite and one page run, reported as three target verdicts), which is green.
-**Next (larger pieces, in order):**
+is **341 cases, 0 gaps**; coverage reads **73 checks, 0 unowned**; the runtime
+zero-allocation arm passes; lint and format are clean. The gate for both suites at
+once is `omkamra.dsp.tests.suite/run-all!` (one JVM suite and one page run,
+reported as three target verdicts), which is green.
 
-1. **H1's remaining acceptance items (C6).** Steps 5a-5c are done (`D123`,
-   `D124`, `D125`). What the plan's acceptance list still has *unchecked* --
-   implemented over the port, never compared against the pool in a browser -- is
-   channel lanes, shared controls, `:activity`-driven tail-aware freeing, per-slot
-   reset, `voice-snapshot`, and `reset`/`destroy`. The blocker for the last group
-   is tooling rather than code: an offline render's message loop stops with the
-   render, so a page cannot ask for anything afterwards --
-   `OfflineAudioContext.suspend(frame)` is what makes sending a message at an exact
-   frame deterministic, and a check built on it can cover the rest of the API.
-2. **The browser halves of bugs 2 and 3.** Both are fixed in the code and have a
-   JVM test; neither has a browser check asserting the behaviour yet — bug 2, the
-   Wasm bus kernel's initial `reset`, and bug 3, the per-voice adapter's `status`
-   and its latched event set.
-
-Section 3 is otherwise closed: its leftovers were worked item by item, one removed
-and one deduped, four verified stale or deliberate. There is nothing else
-outstanding.
+**Nothing is outstanding.** The two items this handoff last listed are done: H1's
+remaining acceptance items (C6) are checked by "pool worklet regions" and "pool
+worklet lifecycle" (`D137`), and bugs 2 and 3 have their browser halves. Section 3
+was already closed -- its leftovers were worked item by item, one removed and one
+deduped, four verified stale or deliberate. Every check this session added, code
+the session changed, and the `PLAN.md` §5 edit that closes the acceptance list are
+recorded in `D137` and in the diary entry above it.
 
 **Where the P15 budgets stand:** `apply-modulation!` is 48 bytes/step, of which
 the step's own share is 0 (an empty matrix costs the same as the reference one;

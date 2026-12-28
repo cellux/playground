@@ -34,8 +34,9 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   (`instrument/program.cljc`, `synth.cljc`), C1e harness/testbed, C1f docs.
 - **Verification:** per-bug regression test; the acceptance list in `PLAN.md`
   §1.
-- **Status:** **partial**. C1a (bug 1 done JVM-side; bugs 2, 3 fixed by
-  inspection, browser verification pending), C1b, C1c, C1d, C1f done; C1b
+- **Status:** **done**. C1a (bug 1 done JVM-side; bugs 2 and 3 fixed *and*
+  browser-verified by the `Wasm bus kernel initial state` and `JavaScript worklet
+  status and reset` checks), C1b, C1c, C1d, C1f done; C1b
   bug 8 done; C1e done. Bug 16 was removed by the P14 worklet redesign: there is
   no `squint-wasm-worklet`, and `worklet-artifact` compiles its case at the
   requested precision, so each width gets its own artifact and descriptors. Bug
@@ -213,7 +214,7 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
 - **Scope:** 5a spike, 5b mono pool worklet, 5c stereo/planar dispatch.
 - **Verification:** `PLAN.md` §5 acceptance; spike result recorded in
   `DECISIONS.md` (`D123`).
-- **Status:** **5a-5c done** (`D123`, `D124`, `D125`). The gate was
+- **Status:** **done** (`D123`, `D124`, `D125`, `D137`). The gate was
   answered by the spike: the pool itself runs in the scope as a Shadow `:esm`
   module, and the interpreter, JavaScript, and Wasm kernels all rendered
   bit-identically to the JVM-side interpreter replay (browser check "pool
@@ -226,11 +227,23 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   the block it was published for, so the runtime owns every published curve,
   shifts a working copy per fragment, and restores a consumed curve for the next
   block (check "pool worklet planar split", differential against a consuming
-  replay *and* a restarting one, which must differ). What the acceptance list
-  still has unchecked -- channel lanes, shared controls, `:activity` freeing,
-  per-slot reset, and post-render lifecycle messages -- is recorded in the handoff
-  at the end of [`DIARY.md`](DIARY.md), with `OfflineAudioContext.suspend` as the
-  tool the last group needs.
+  replay *and* a restarting one, which must differ). The acceptance list's last
+  items are checked too: **"pool worklet regions"** publishes a curve in every
+  scope the pool delivers -- per-voice, shared, and per-channel -- plus a shared
+  control, in one render, against a voice that publishes its own `:activity`, so
+  the final voice count is a tail-aware freeing the interpreter replay shares
+  (per-slot reset rides the same differential, whose timeline steals); and
+  **"pool worklet lifecycle"** asks `voice-snapshot`, `stats`, `reset`, and
+  `destroy` at an exact frame through `OfflineAudioContext.suspend`, proving
+  `reset` emptied the pool and the frames after it are silence. `D137` records the
+  one code change the lifetime work needed: the JavaScript adapter installs its
+  port handler *before* parsing its options, so a constructor that fails can still
+  answer `status` -- which is what bug 3's fix was for.
+  The acceptance's zero-allocation clause is design-by-construction on the pool
+  runtime (preallocated queues, one scratch plane per channel, and one master and
+  working curve per lane, so a split block allocates nothing); the *measured*
+  allocation arm is P16's, over the per-voice adapters, because a worklet
+  isolate is unaddressable from CDP (`D135`).
 
 ## C7 — P16 three-target nREPL suites and release gates (`PLAN.md` §7)
 

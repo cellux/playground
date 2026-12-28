@@ -1426,3 +1426,68 @@ and the file was restored from the index once (`git checkout -- <file>`) rather 
 patched forward. The lesson is narrow and worth keeping: for a mechanical rewrite,
 let the linter's reader check stand between the script and the file, and never
 "fix forward" from a partial rewrite.
+
+## D137 — H1's last acceptance items, and where the adapter's port handler lives (C6/C1)
+
+The handoff named six things the H1 acceptance list had *implemented over the port
+but never compared against the pool in a browser*: channel lanes, shared controls,
+`:activity` tail-aware freeing, per-slot reset, `voice-snapshot`, and
+`reset`/`destroy`. They are now two differential checks, and the checks forced one
+small code change.
+
+**The pool delivers a curve in three scopes, so the oracle dispatches on scope.**
+`pool-worklet-oracle` already modelled one per-voice lane with a fragment's slice;
+its lane replay now switches on `:scope` — `pool/set-lane!` for a shared curve,
+`pool/set-channel-lane!` for a per-channel one, `pool/set-voice-lane!` otherwise —
+because the runtime's `publish-curve!` does the same and a replay that always
+wrote per-voice would have proved nothing about the other two. The new fixture
+(`worklet-controls-description`) declares all three at once (a lane-only
+per-voice control, a lane-only shared control, the per-channel `bend` lane) plus a
+plain shared control, and publishes its own `:activity`, so one render carries
+every scope *and* the freeing readback. The check, `pool worklet regions`,
+publishes a curve in each scope once and renders a timeline that steals and
+releases; the interpreter's replay of the same messages is the differential, the
+report's counters and final voice count are compared, and the runtime's owned
+curves are checked to be exactly one per scope by name. Per-slot reset rides the
+same differential: the timeline's third note-on steals, and a slot the kernel
+failed to reset renders a different block.
+
+**A message the scope cannot be asked for after the render is asked for during
+it.** An offline render's message loop stops with the render, so `voice-snapshot`,
+`stats`, `reset`, and `destroy` cannot be read afterwards. `OfflineAudioContext.
+suspend(frame / sampleRate)` stops the render at an exact frame while the scope
+still answers, so the check posts each message at the suspend and waits for its
+reply before resuming — the same barrier idea as the transport check, at a chosen
+frame. `pool worklet lifecycle` proves `reset` empties the pool (the second
+snapshot is empty) and that the frames after it are silence, and that `destroy` is
+acknowledged. The suspend time is in seconds, not frames, which is a
+`WebAudio`/`TRAPS` fact rather than a decision.
+
+**Bug 3's `status` fix was unreachable, so the handler moved.** `worklet_adapters/
+js.cljs` answered `status` with `error`/`pending`/`ready` by the actual state —
+correct — but the handler that answers it was installed at the *end* of `set-up!`,
+after every `required` that can throw. A node whose options are bad therefore had
+no handler at all, and the honesty fix could never be observed. The handler is now
+a function (`handle-message!`) installed at the *top* of `set-up!`, so a
+constructor that fails still answers a `status` with `error`. That is what makes
+`JavaScript worklet status and reset` a check on the fix rather than on the
+constructor's unsolicited error message: it waits for the constructor's own error
+first and *then* asks, so a handler that answered `ready` unconditionally fails.
+The second half of the same check drives an event-set control (0.25) and resets:
+the block after must read the `AudioParam` (1.0) again, so a reset that did not
+clear the latched event set fails.
+
+**R5, one probe per check.** `Wasm bus kernel initial state` (bug 2) goes red when
+`wasm-bus-kernel`'s `create-bus` drops `(when reset (reset))` — reported as the
+interpreter's 1.25 against the kernel's 1.0. `JavaScript worklet status and
+reset` goes red both when the status handler is made unconditional (`"ready"`) and
+when the reset handler stops clearing `event-set` (0.25 where 1.0 is expected).
+`pool worklet regions` goes red when `publish-curve!` writes a channel curve
+per-voice (the pool refuses it), and `pool worklet lifecycle` goes red when the
+`reset` message stops calling `pool/reset-pool!` (two voices are still found).
+Each probe was applied alone, observed, and reverted before the next.
+
+**Where the gate stood when this landed:** JVM 382 tests / 3,377 assertions / 0
+failures / 0 errors with 6 budgets, page 73/73 checks (was 69; +4), js verdict
+51/51, wasm 54/54, shared 1/1, parity 341 cases 0 gaps, coverage 73 checks,
+0 unowned; 88s.

@@ -8,40 +8,40 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
 > is in, P14 and P15 are done, H1's steps 5a–5c are done, and `ir.cljc` has been
 > split into `omkamra.dsp.ir.*` (`D120`/`D121`) — so every `ir.cljc:NNNN`
 > reference below names `b0e79fc`'s file rather than today's, and the line-numbered
-> inventory no longer describes the tree. Two bugs are fixed in the code and have
-> no browser check asserting the behaviour yet: bug 2 (the Wasm bus kernel's
-> initial `reset`) and bug 3 (the per-voice adapter's `status` and its latched
-> event set). [`PHASES.md`](PHASES.md) is the live per-slice record,
-> [`DIARY.md`](DIARY.md) the narrative and the handoff, and the snapshot itself is
-> left as it was.
+> inventory no longer describes the tree. Bug 2 (the Wasm bus kernel's initial
+> `reset`) and bug 3 (the per-voice adapter's `status` and its latched event set)
+> now have browser checks, and C6's remaining acceptance items (channel lanes,
+> shared controls, `:activity` freeing, per-slot reset, and the lifecycle messages)
+> are checked by `D137`. What is left of the completion plan is nothing -- see
+> [`PHASES.md`](PHASES.md) for the live per-slice record and the handoff at the end
+> of [`DIARY.md`](DIARY.md) -- and the snapshot itself is left as it was.
 
 ---
 
 ## 1. Executive Summary
 
 - **Completion estimate:** the compiler, its four backends, and the runtime are
-  complete, and the release-gate work of `PLAN.md` §7 (P16) is done; what is left is
-  the tail of H1's acceptance list (C6) and two browser checks (bugs 2 and 3).
+  complete, the release-gate work of `PLAN.md` §7 (P16) is done, and the plan's last
+  tail -- H1's remaining acceptance items and the browser halves of bugs 2 and 3
+  (`D137`) -- is done.
 - **Where the work stands:** [`PHASES.md`](PHASES.md) is the live per-slice record
   and the last entry of [`DIARY.md`](DIARY.md) is the handoff. C1 (bug fixes), C2,
-  C3, C4, C5, C6's steps 5a–5c and **C7 (P16) are done**; what is left in the plan
-  is C6's remaining acceptance items (channel lanes, shared controls, `:activity`
-  freeing, per-slot reset, post-render lifecycle messages) and the browser halves of
-  bugs 2 and 3, both recorded in the handoff at the end of `DIARY.md`.
+  C3, C4, C5, **C6** (`D137`), and **C7 (P16) are done**; nothing in the plan is
+  open.
 - **Completed MVP workstreams** (see [`../20261023-mvp/PHASES.md`](../20261023-mvp/PHASES.md)):
   - **P0–P13:** P13a–P13d complete; P13e dropped (`D93`, error boundary moved to P15).
   - **M (M1–M5):** Instrument parameters, modulation matrix, lanes, shared controls.
   - **F (F0–F5):** Voice fusion deployed through pool, instrument, lanes, and worklets.
   - **H2–H5:** Post-mix bus lanes/shared (`D67`), per-channel lane (`D68`), stateless fused slot identity (`D70`), array fields in arrays of records (`D71`).
   - **Standard library:** 9 `.cljc` modules (`src/omkamra/dsp/library/*.cljc`, 809 lines) complete with no stubs.
-- **Last recorded test run** (2026-12-30):
+- **Last recorded test run** (2026-12-31, after `D137`):
   - JVM: **382 tests / 3,377 assertions / 0 failures / 0 errors**, over 29 test
     namespaces
-  - Browser: **69/69 checks**
+  - Browser: **73/73 checks**
   - Target verdicts (`run-all!`, the gate since `D133`): **JVM 382 tests,
-    JavaScript 48/48 rows, Wasm 51/51 rows, shared 1/1**, 341 parity cases with 0
-    gaps, and the partition reading total (69 checks: js 17, wasm 20, shared 31,
-    umbrella 1, none unowned) — 86s, against 146s for the same verdicts run as
+    JavaScript 51/51 rows, Wasm 54/54 rows, shared 1/1**, 341 parity cases with 0
+    gaps, and the partition reading total (73 checks: js 18, wasm 21, shared 33,
+    umbrella 1, none unowned) — 88s, against 146s for the same verdicts run as
     three page runs. Six JVM budgets met and three on each browser target, and the
     runtime zero-allocation arm green on four adapter render paths. `run-everything` was folded into it: with the
     browser verdicts read out of one page run the two calls cost the same, and one

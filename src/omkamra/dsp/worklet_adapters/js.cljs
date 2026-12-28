@@ -59,6 +59,52 @@
         (.postMessage (.-port this) #js {:type "events-ready"}))
     (enqueue-event! this data)))
 
+(defn handle-message!
+  "Handle one message on the node's port.
+
+  Public because the class body is opaque to clj-kondo. Installing it *before*
+  the processor options are parsed is what makes the constructor's catch
+  observable: a node whose options are bad has a handler in place and answers a
+  `status` with the *actual* state -- `error` -- rather than going silent
+  (CURRENT_STATUS bug 3)."
+  [this event]
+  (let [data (.-data event)]
+    (cond
+      ;; Report the *actual* state: a constructor that threw leaves `ready` false
+      ;; and `error` set, so an unconditional "ready" would hide the failure.
+      (= "status" (.-type data))
+      (.postMessage (.-port this)
+                    #js {:type (cond (.-error this) "error"
+                                     (.-ready this) "ready"
+                                     :else "pending")
+                         :message (when (.-error this)
+                                    (.-message (.-error this)))})
+
+      ;; Clear the latched event set and the ingress queue, and reseed the
+      ;; kernel's state, so a reset really returns the processor to its initial
+      ;; state.
+      (= "reset" (.-type data))
+      (do (set! (.-event-count this) 0)
+          (set! (.-event-pointer this) 0)
+          (when (.-event-set this)
+            (.fill (.-event-set this) 0))
+          (let [kernel (.-kernel this)
+                reset (when kernel (.-reset kernel))]
+            (when reset (.call reset kernel)))
+          (.postMessage (.-port this) #js {:type "reset"}))
+
+      ;; The page transfers one end of a MessageChannel here; the worker holds
+      ;; the other.
+      (= "connect" (.-type data))
+      (let [port (aget (.-ports event) 0)]
+        (set! (.-onmessage port)
+              (fn [message]
+                (handle-event! this (.-data message))))
+        (set! (.-event-port this) port))
+
+      :else
+      (handle-event! this data))))
+
 ;; Public because the class body is opaque to clj-kondo: it is called only from
 ;; the constructor. The parsing lives outside the class because Squint mis-names
 ;; a `let` local that a `defclass` body *calls* or interpolates into a string
@@ -68,6 +114,8 @@
   kernel. A node created without processor options must report *why* it cannot
   run rather than throw where nothing sees it; the constructor's catch posts it."
   [this options]
+  ;; Install the port handler first: see `handle-message!`.
+  (set! (.-onmessage (.-port this)) (fn [event] (handle-message! this event)))
   (let [processor-options (or (.-processorOptions options) #js {})
         control-names (required (aget processor-options "controlNames")
                                 "processorOptions.controlNames is missing")
@@ -130,45 +178,6 @@
             index))
     (set! (.-kernel this) kernel)
     (set! (.-ready this) true)
-    (set! (.-onmessage (.-port this))
-          (fn [event]
-            (let [data (.-data event)]
-              (cond
-                ;; Report the *actual* state: a constructor that threw into the
-                ;; catch below leaves `ready` false, so an unconditional "ready"
-                ;; hid the failure from the page (CURRENT_STATUS bug 3).
-                (= "status" (.-type data))
-                (.postMessage (.-port this)
-                              #js {:type (cond (.-error this) "error"
-                                               (.-ready this) "ready"
-                                               :else "pending")
-                                   :message (when (.-error this)
-                                              (.-message (.-error this)))})
-
-                ;; Clear the latched event set and the ingress queue, and reseed
-                ;; the kernel's state, so a reset really returns the processor to
-                ;; its initial state (CURRENT_STATUS bug 3).
-                (= "reset" (.-type data))
-                (do (set! (.-event-count this) 0)
-                    (set! (.-event-pointer this) 0)
-                    (when (.-event-set this)
-                      (.fill (.-event-set this) 0))
-                    (let [kernel (.-kernel this)
-                          reset (when kernel (.-reset kernel))]
-                      (when reset (.call reset kernel)))
-                    (.postMessage (.-port this) #js {:type "reset"}))
-
-                ;; The page transfers one end of a MessageChannel here; the worker
-                ;; holds the other.
-                (= "connect" (.-type data))
-                (let [port (aget (.-ports event) 0)]
-                  (set! (.-onmessage port)
-                        (fn [message]
-                          (handle-event! this (.-data message))))
-                  (set! (.-event-port this) port))
-
-                :else
-                (handle-event! this data)))))
     kernel))
 
 (defclass DSPKernelProcessor
