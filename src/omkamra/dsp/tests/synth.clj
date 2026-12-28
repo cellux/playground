@@ -47,6 +47,13 @@
   [description]
   (host/synth-pool (compiled description)))
 
+(defn- strict-pool-for
+  "A pool over `description` with the `:strict?` host policy, so steady-state
+  misuse throws a structured error again (Locked Decision #6, `D139`)."
+  [description]
+  (let [bundle (compiled description)]
+    (pool/voice-pool (assoc (:runtime bundle) :strict? true) (:kernel bundle))))
+
 (deftest a-pool-delivers-a-shared-lane-to-every-voice
   ;; A pool lane is the process's, not a voice's: one region, written once, read
   ;; by every sounding voice. The pool must hand it to the kernel and the kernel
@@ -179,10 +186,12 @@
             "a declared :shared lane-only control takes the shared setter")))
     (testing "a lane knows nothing about a voice the pool does not have"
       (let [pool (host/synth-pool (compiled description))]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no voice at that index"
-                              (pool/set-voice-lane! pool 2 'amount (float-array [1.0]))))
+        ;; A wrong *name* is still a throw; a bad *index* is the counted half of
+        ;; the non-throwing steady-state contract (Locked Decision #6).
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no such lane"
-                              (pool/set-voice-lane! pool 0 'nope (float-array [1.0]))))))))
+                              (pool/set-voice-lane! pool 0 'nope (float-array [1.0]))))
+        (is (nil? (pool/set-voice-lane! pool 2 'amount (float-array [1.0]))))
+        (is (= 1 (:invalid-indices (pool/pool-stats pool))))))))
 
 (deftest a-per-channel-lane-reaches-the-voice-on-its-channel
   ;; H3. `:bend` is the pool's global source bank indexed by *channel*, so a lane
@@ -616,13 +625,15 @@
     (is (empty? (pool/voice-snapshot pool)) "reset frees every voice")
     (is (= 0 (pool/note-on! pool 67)) "and the lowest voice is free again")
     (is (nil? (pool/destroy-pool! pool)))
-    (testing "a destroyed pool refuses to be used"
-      (doseq [[label call] [["note-on" #(pool/note-on! pool 60)]
-                            ["note-off" #(pool/note-off! pool 60)]
-                            ["render" #(pool/render! pool (float-array 8) 8 48000.0)]
-                            ["reset" #(pool/reset-pool! pool)]]]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has been destroyed" (call))
-            label)))))
+    (testing "a destroyed pool is a counted no-op, not a throw"
+      (is (= -1 (pool/note-on! pool 60)) "note-on on a destroyed pool")
+      (is (= 0 (pool/note-off! pool 60)) "note-off on a destroyed pool")
+      (is (nil? (pool/render! pool (float-array 8) 8 48000.0))
+          "render on a destroyed pool")
+      (is (nil? (pool/reset-pool! pool)) "reset on a destroyed pool")
+      (is (= 4 (:closed-calls (pool/pool-stats pool))))
+      (is (vector? (pool/voice-snapshot pool))
+          "a snapshot of a destroyed pool is readable"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Voice modes
@@ -732,15 +743,38 @@
         "two 64-frame blocks must render what one 128-frame block renders")
     (is (not (every? zero? one)) "and the comparison is over real audio")))
 
-(deftest render-refuses-a-block-larger-than-the-declared-maximum
+(deftest render-clamps-a-block-outside-the-declared-range
   (let [pool (pool-for sine-voice-description)
         output (float-array 256)]
     (is (nil? (pool/render! pool output 128 48000.0)) "exactly the maximum is allowed")
+    ;; A sentinel the maximum-length render cannot reach: an oversized block is
+    ;; *clamped*, so the frames past the maximum are left exactly as they were --
+    ;; the whole point of the clamp is that it cannot overrun the caller's buffer.
+    (dotimes [index 256] (aset output index 42.0))
+    (is (nil? (pool/render! pool output 129 48000.0)) "an oversized block is clamped")
+    (is (every? (fn [index] (== 42.0 (double (aget output index))))
+                (range 128 256))
+        "the frames past the declared maximum are untouched")
+    (is (nil? (pool/render! pool output -1 48000.0)) "a negative block is clamped")
+    (is (nil? (pool/render! pool output 0 48000.0)) "an empty block is legal")
+    (is (= 2 (:clamped-blocks (pool/pool-stats pool)))
+        "both clamps are counted, and a legal block is not")))
+
+(deftest a-strict-pool-keeps-the-throwing-contract
+  ;; The non-throwing contract is the default; `:strict?` is the host opt-in that
+  ;; restores the throw, and the counter still records the call that threw.
+  (let [live (strict-pool-for sine-voice-description)
+        output (float-array 256)]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no voice at that index"
+                          (pool/set-voice-controls! live 99 (double-array 1))))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"larger than its declared maximum"
-                          (pool/render! pool output 129 48000.0)))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"negative number of frames"
-                          (pool/render! pool output -1 48000.0)))
-    (is (nil? (pool/render! pool output 0 48000.0)) "an empty block is legal")))
+                          (pool/render! live output 129 48000.0)))
+    (is (= 1 (:invalid-indices (pool/pool-stats live))))
+    (is (= 1 (:clamped-blocks (pool/pool-stats live))))
+    (pool/destroy-pool! live)
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has been destroyed"
+                          (pool/note-on! live 60)))
+    (is (= 1 (:closed-calls (pool/pool-stats live))))))
 
 (deftest a-pool-does-not-allocate-in-the-audio-path
   ;; What this guards is the whole class of reflective and boxing mistakes that
@@ -800,11 +834,13 @@
       (pool/set-voice-controls! pool 0 values)
       (is (not= from-plan (render))
           "and a host's values reach the voice instead of them"))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no voice at that index"
-                          (pool/set-voice-controls! pool 4 values)))
+    (is (nil? (pool/set-voice-controls! pool 4 values))
+        "a bad index is a counted no-op")
     (pool/destroy-pool! pool)
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has been destroyed"
-                          (pool/set-voice-controls! pool 0 values)))))
+    (is (nil? (pool/set-voice-controls! pool 0 values))
+        "a destroyed pool is a counted no-op")
+    (is (= 1 (:invalid-indices (pool/pool-stats pool))))
+    (is (= 1 (:closed-calls (pool/pool-stats pool))))))
 
 (deftest the-demo-synth-is-an-instrument-modulation-can-shape
   (let [render (fn render
@@ -882,9 +918,9 @@
     (testing "a new note starts a voice in tune again"
       (pool/note-on! pool 64)
       (is (= 0.0 (detune 1))))
-    (testing "a bad index is a programming error"
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no voice at that index"
-                            (pool/set-detune! pool 99 1.0))))))
+    (testing "a bad index is a counted no-op"
+      (is (nil? (pool/set-detune! pool 99 1.0)))
+      (is (= 1 (:invalid-indices (pool/pool-stats pool)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The parameter layer (M2)

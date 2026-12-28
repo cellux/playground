@@ -38,121 +38,172 @@
 ;; ABI is validated to be aligned), and the views are kept, so a block allocates
 ;; nothing.
 
+(defn handle-message!
+  "Handle one message on the node's port.
+
+  Public because the class body is opaque to clj-kondo. The handler is installed
+  *before* the options are parsed, so a node whose construction fails still
+  answers a `status` -- with `error` -- rather than going silent (follow-up 1.6),
+  exactly as `worklet_adapters/js.cljs` does (`D137`)."
+  [this event]
+  (let [message (.-data event)
+        type (aget message "type")]
+    (cond
+      (= "status" type)
+      (.postMessage (.-port this)
+                    #js {:type (cond (.-error this) "error"
+                                     (.-ready this) "ready"
+                                     :else "pending")
+                         :message (when (.-error this)
+                                    (.-message (.-error this)))})
+      ;; `reset`/`init` before the module is usable are *ignored*, not refused:
+      ;; a node that is still instantiating (or whose metadata never validated)
+      ;; has no state to reset, and a page learns that from `status`, which is
+      ;; the message that answers readiness. Dropping here also matches the
+      ;; JavaScript adapter's post-`destroy` no-op (1.5).
+      (= "reset" type)
+      (when (.-ready this)
+        (.call (.-reset-fn this) nil)
+        (.postMessage (.-port this) #js {:type "reset"}))
+      (= "init" type)
+      (when (.-ready this)
+        (.call (.-init-fn this) nil)
+        (.postMessage (.-port this) #js {:type "init"})))))
+
+(defn- invalid-config!
+  "Report the adapter's own invalid-metadata error and mark the node dead.
+
+  Setting `error` is the half that matters: without it a node whose Wasm module
+  or ABI metadata never validated answers `status` with `pending` forever."
+  [this message]
+  (let [error (js/Error. message)]
+    (set! (.-error this) error)
+    (.postMessage (.-port this) #js {:type "error" :message message})
+    nil))
+
+(defn set-up!
+  "Parse the processor options, validate them, and instantiate the module.
+
+  Validation happens *before* `WebAssembly.instantiate`, so a node with metadata
+  that cannot describe a module reports it rather than instantiating bytes it
+  already knows are unusable. Public because the class body is opaque to
+  clj-kondo."
+  [this options]
+  (set! (.-onmessage (.-port this)) (fn [event] (handle-message! this event)))
+  (set! (.-ready this) false)
+  (set! (.-instance this) nil)
+  (set! (.-memory-view this) nil)
+  (set! (.-memory-buffer this) nil)
+  (let [processor-options (or (.-processorOptions options) #js {})
+        wasm-bytes (required (aget processor-options "wasmBytes")
+                             "processorOptions.wasmBytes is missing")
+        element-bytes (or (aget processor-options "elementBytes") 4)
+        element-type (or (aget processor-options "elementType") "f32")
+        channels (or (aget processor-options "channels") 1)
+        input-channels (or (aget processor-options "inputChannels") 1)
+        input-offset (or (aget processor-options "inputOffset") 0)
+        output-offset (or (aget processor-options "outputOffset") 0)
+        channel-stride (required (aget processor-options "channelStride")
+                                 "processorOptions.channelStride is missing")
+        frame-capacity (or (aget processor-options "frameCapacity") 0)
+        control-names (required (aget processor-options "controlNames")
+                                "processorOptions.controlNames is missing")
+        control-defaults (required (aget processor-options "controlDefaults")
+                                   "processorOptions.controlDefaults is missing")
+        aligned? (and (= 0 (mod input-offset element-bytes))
+                      (= 0 (mod output-offset element-bytes))
+                      (= 0 (mod channel-stride element-bytes)))
+        ;; The input region is only as wide as the kernel's *input* width. A
+        ;; generator has none (so it contributes no bytes), and a kernel with
+        ;; more inputs than outputs would be under-sized by `(dec channels)`
+        ;; (1.5).
+        required-bytes (max (+ output-offset
+                               (* (max 0 (dec channels)) channel-stride)
+                               (* frame-capacity element-bytes))
+                            (if (pos? input-channels)
+                              (+ input-offset
+                                 (* (max 0 (dec input-channels)) channel-stride)
+                                 (* frame-capacity element-bytes))
+                              0))
+        control-offset (+ 3 (if (pos? input-channels) 1 0))]
+    (set! (.-channels this) channels)
+    (set! (.-input-channels this) input-channels)
+    (set! (.-element-bytes this) element-bytes)
+    (set! (.-element-type this) element-type)
+    (set! (.-input-offset this) input-offset)
+    (set! (.-output-offset this) output-offset)
+    (set! (.-channel-stride this) channel-stride)
+    (set! (.-frame-capacity this) frame-capacity)
+    (set! (.-required-bytes this) required-bytes)
+    (set! (.-valid-config this)
+          (and (pos? channels)
+               (not (neg? input-channels))
+               (pos? element-bytes)
+               (pos? channel-stride)
+               (pos? frame-capacity)
+               aligned?
+               wasm-bytes))
+    (set! (.-control-names this) control-names)
+    (set! (.-control-defaults this) control-defaults)
+    (set! (.-control-offset this) control-offset)
+    ;; Reuse this array for the positional Wasm ABI.
+    (set! (.-process-args this)
+          (js/Array. (+ control-offset (.-length control-names))))
+    (if-not (.-valid-config this)
+      (invalid-config! this "invalid Wasm ABI metadata")
+      (-> (js/WebAssembly.instantiate wasm-bytes)
+          (.then
+           (fn [result]
+             (let [instance (.-instance result)
+                   exports (.-exports instance)
+                   memory (aget exports "memory")
+                   process-fn (aget exports "process")
+                   init-fn (aget exports "init")
+                   reset-fn (aget exports "reset")
+                   usable? (and memory process-fn init-fn reset-fn
+                                (.-valid-config this)
+                                (>= (.-byteLength (.-buffer memory))
+                                    (.-required-bytes this)))]
+               (if usable?
+                 (do
+                   (set! (.-instance this) instance)
+                   (set! (.-memory this) memory)
+                   (set! (.-memory-view this)
+                         (if (= "f64" element-type)
+                           (js/Float64Array. (.-buffer memory))
+                           (js/Float32Array. (.-buffer memory))))
+                   (set! (.-memory-buffer this) (.-buffer memory))
+                   (set! (.-process-fn this) process-fn)
+                   (set! (.-init-fn this) init-fn)
+                   (set! (.-reset-fn this) reset-fn)
+                   (.call init-fn nil)
+                   (set! (.-ready this) true)
+                   (.postMessage (.-port this) #js {:type "ready"}))
+                 (invalid-config! this "invalid Wasm memory or ABI metadata")))))
+          (.catch
+           (fn [error]
+             (set! (.-error this) error)
+             (.postMessage (.-port this)
+                           #js {:type "error"
+                                :message (.-message error)})))))))
+
 (defclass DSPWasmProcessor
   (extends AudioWorkletProcessor)
   (constructor [this options]
                (super)
-               (set! (.-ready this) false)
-               (set! (.-instance this) nil)
-               (set! (.-memory-view this) nil)
-               (set! (.-memory-buffer this) nil)
-               (set! (.-onmessage (.-port this))
-                     (fn [event]
-                       (let [message (.-data event)]
-                         (cond
-                           (= "status" (aget message "type"))
-                           (if (.-ready this)
-                             (.postMessage (.-port this) #js {:type "ready"})
-                             (.postMessage (.-port this) #js {:type "pending"}))
-                           (= "reset" (aget message "type"))
-                           (when (.-ready this)
-                             (.call (.-reset-fn this) nil)
-                             (.postMessage (.-port this) #js {:type "reset"}))
-                           (= "init" (aget message "type"))
-                           (when (.-ready this)
-                             (.call (.-init-fn this) nil)
-                             (.postMessage (.-port this) #js {:type "init"}))))))
-               ;; A node created without processor options must reach the adapter's own
-               ;; "invalid metadata" report rather than throw where nothing sees it.
-               (let [processor-options (or (.-processorOptions options) #js {})
-                     wasm-bytes (required (aget processor-options "wasmBytes")
-                                          "processorOptions.wasmBytes is missing")
-                     element-bytes (or (aget processor-options "elementBytes") 4)
-                     element-type (or (aget processor-options "elementType") "f32")
-                     channels (or (aget processor-options "channels") 1)
-                     input-channels (or (aget processor-options "inputChannels") 1)
-                     input-offset (or (aget processor-options "inputOffset") 0)
-                     output-offset (or (aget processor-options "outputOffset") 0)
-                     channel-stride (required (aget processor-options "channelStride")
-                                              "processorOptions.channelStride is missing")
-                     frame-capacity (or (aget processor-options "frameCapacity") 0)
-                     control-names (required (aget processor-options "controlNames")
-                                             "processorOptions.controlNames is missing")
-                     control-defaults (required (aget processor-options "controlDefaults")
-                                                "processorOptions.controlDefaults is missing")
-                     aligned? (and (= 0 (mod input-offset element-bytes))
-                                   (= 0 (mod output-offset element-bytes))
-                                   (= 0 (mod channel-stride element-bytes)))
-                     required-bytes (max (+ output-offset
-                                            (* (max 0 (dec channels)) channel-stride)
-                                            (* frame-capacity element-bytes))
-                                         (+ input-offset
-                                            (* (max 0 (dec channels)) channel-stride)
-                                            (* frame-capacity element-bytes)))
-                     control-offset (+ 3 (if (pos? input-channels) 1 0))]
-                 (set! (.-channels this) channels)
-                 (set! (.-input-channels this) input-channels)
-                 (set! (.-element-bytes this) element-bytes)
-                 (set! (.-element-type this) element-type)
-                 (set! (.-input-offset this) input-offset)
-                 (set! (.-output-offset this) output-offset)
-                 (set! (.-channel-stride this) channel-stride)
-                 (set! (.-frame-capacity this) frame-capacity)
-                 (set! (.-required-bytes this) required-bytes)
-                 (set! (.-valid-config this)
-                       (and (pos? channels)
-                            (not (neg? input-channels))
-                            (pos? element-bytes)
-                            (pos? channel-stride)
-                            (pos? frame-capacity)
-                            aligned?
-                            wasm-bytes))
-                 (set! (.-control-names this) control-names)
-                 (set! (.-control-defaults this) control-defaults)
-                 (set! (.-control-offset this) control-offset)
-                 ;; Reuse this array for the positional Wasm ABI.
-                 (set! (.-process-args this)
-                       (js/Array. (+ control-offset (.-length control-names))))
-                 (-> (js/WebAssembly.instantiate wasm-bytes)
-                     (.then
-                      (fn [result]
-                        (let [instance (.-instance result)
-                              exports (.-exports instance)
-                              memory (aget exports "memory")
-                              process-fn (aget exports "process")
-                              init-fn (aget exports "init")
-                              reset-fn (aget exports "reset")]
-                          (when (and memory process-fn init-fn reset-fn
-                                     (.-valid-config this)
-                                     (>= (.-byteLength (.-buffer memory))
-                                         (.-required-bytes this)))
-                            (set! (.-instance this) instance)
-                            (set! (.-memory this) memory)
-                            (set! (.-memory-view this)
-                                  (if (= "f64" element-type)
-                                    (js/Float64Array. (.-buffer memory))
-                                    (js/Float32Array. (.-buffer memory))))
-                            (set! (.-memory-buffer this) (.-buffer memory))
-                            (set! (.-process-fn this) process-fn)
-                            (set! (.-init-fn this) init-fn)
-                            (set! (.-reset-fn this) reset-fn)
-                            (.call init-fn nil)
-                            (set! (.-ready this) true)
-                            (.postMessage (.-port this) #js {:type "ready"}))
-                          (when-not (and memory process-fn init-fn reset-fn
-                                         (.-valid-config this)
-                                         (>= (.-byteLength (.-buffer memory))
-                                             (.-required-bytes this)))
-                            (.postMessage
-                             (.-port this)
-                             #js {:type "error"
-                                  :message "invalid Wasm memory or ABI metadata"})))))
-                     (.catch
-                      (fn [error]
-                        (.postMessage
-                         (.-port this)
-                         #js {:type "error"
-                              :message (.-message error)}))))))
+               ;; `set-up!` installs the handler first and parses in a boundary
+               ;; of its own; the catch here only covers a throw from before that
+               ;; boundary (or from the handler installation itself).
+               (try
+                 (set-up! this options)
+                 (catch :default error
+                   (set! (.-error this) error)
+                   (try
+                     (.postMessage (.-port this)
+                                   #js {:type "error"
+                                        :message (str "processor options: "
+                                                      (.-message error))})
+                     (catch :default _ nil)))))
   Object
   (process [this inputs outputs parameters]
            (let [input-channels (aget inputs 0)

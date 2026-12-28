@@ -22,6 +22,7 @@
   (:require [omkamra.dsp :as dsp]
             [omkamra.dsp.graph :as graph]
             [omkamra.dsp.instrument :as instrument]
+            [omkamra.dsp.kernels.mixing :as mixing]
             [omkamra.dsp.synth.bundle :as bundle]
             [omkamra.dsp.synth.pool :as pool]
             #?(:clj [omkamra.dsp.hosts.jvm :as hosts]))
@@ -241,7 +242,8 @@
   [bundle options]
   #?(:clj
      (hosts/host-kernel (:artifact bundle)
-                        {:containment (get options :containment :reset)
+                        {:containment (get options :containment
+                                           (get bundle :containment :reset))
                          :fusion (:fusion (:runtime bundle))})
      :cljs
      (throw (ex-info "an instrument pool needs an explicit :kernel in this world"
@@ -317,6 +319,16 @@
                  :bus-shared shared
                  :bus-shared-names (mapv :name bus-shared)
                  :bus-shared-index shared-index
+                 ;; The bus containment reads the same policy the voice pool
+                 ;; does; without it a runaway post-mix chain (a delay whose
+                 ;; feedback has gone non-finite) reaches the host output. An
+                 ;; explicit option wins, then the policy the bundle was compiled
+                 ;; with (`:containment` travels in the compiled bundle), then
+                 ;; the default -- so a browser host that takes no options map
+                 ;; still honours the compiled policy (2.3, 1.3).
+                 :containment (get options :containment
+                                   (get bundle :containment :reset))
+                 :f64? (= :f64 (get-in bundle [:artifact :physical-type :precision]))
                  :sample-rate 48000.0}]
        ;; The regions are seeded from the shared parameters' defaults before the
        ;; first render, exactly as the positional controls are.
@@ -388,6 +400,23 @@
                       {:control control :controls (into (vec names) shared)})))
     (set-parameter! live (keyword (clojure.core/name control)) value)))
 
+(defn- contain-bus!
+  "Apply the instrument's non-finite policy to a rendered bus channel, in place.
+
+  The voice pool contains a runaway voice by resetting it. The post-mix chain
+  owns feedback state the pool has no view of, so `:reset` zeroes the block and
+  re-seeds the bus instance instead; `:sanitize` contains each sample; `:off`
+  skips the scan entirely, as it does for a voice (D39)."
+  [live bus buffer frames]
+  (let [f64? (:f64? live)]
+    (case (:containment live)
+      :off nil
+      :sanitize (mixing/contain-channel! f64? buffer frames)
+      :reset (when (mixing/non-finite-channel? f64? buffer frames)
+               (mixing/silence-channel! f64? buffer frames)
+               ((:reset-bus! (:bus-kernel live)) bus))
+      nil)))
+
 (defn- run-bus!
   "Run one channel's bus instance over `buffer`, in place.
 
@@ -430,6 +459,8 @@
        (dotimes [channel channels]
          (let [buffer (if mono?
                         output
-                        (aget ^objects output channel))]
-           (run-bus! live (nth buses channel) buffer frames sample-rate)))))
+                        (aget ^objects output channel))
+               bus (nth buses channel)]
+           (run-bus! live bus buffer frames sample-rate)
+           (contain-bus! live bus buffer frames)))))
    nil))

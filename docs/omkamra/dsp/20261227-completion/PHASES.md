@@ -158,7 +158,7 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   modulation/sequencer/schedule.
 - **Verification:** `PLAN.md` §6 acceptance, including bitwise `:optimize true`
   differential and `ThreadMXBean` 0-bytes/step.
-- **Status:** **partial**. Done: `comb/guard` for `:void` process-shaped voices —
+- **Status:** **done**. Done: `comb/guard` for `:void` process-shaped voices —
   `guard` binds the region the callee writes with `with-buffers`, forwards its
   channels, and zeroes every channel when the slot is skipped; `synth/bundle`
   no longer lifts the gate off `:void` voices. Also done: `:strict-safety?` and
@@ -201,12 +201,13 @@ Status vocabulary: **done**, **partial**, **open**. A phase is frozen once
   down to 195 bytes). `schedule/render-block!` stays as the harness's entry with a
   note saying what it costs. Measured with the minimum over repetitions, since
   allocation depends on the JIT tier (`D119`).
-  The one thing in this slice that is *not* met as written is completion criterion
-  8's "**0 bytes**/step" and "**0 bytes**/block": the floors are 48 bytes per host
-  step (`D117` explains the residual — the pool's own `read-controls!`) and 325
-  bytes per eventless render block, 341 per segment (`D118`/`D119`, which also
-  record that the per-segment claim is stated by mechanism rather than by a byte
-  bound). Revising the criterion is a `PLAN.md` edit awaiting a decision, not code.
+  Completion criterion 8's "**0 bytes**/step" and "**0 bytes**/block" are met as
+  *amended*: the floors are 48 bytes per host step (`D117` explains the residual —
+  the pool's own `read-controls!`) and 325 bytes per eventless render block, 341
+  per segment (`D118`/`D119`, which also record that the per-segment claim is
+  stated by mechanism rather than by a byte bound). The user signed the amended
+  criterion off as it stands (`D143`), so the measured floors *are* the criterion
+  and this slice is complete.
 
 ## C6 — H1 worklet runtime owning a voice pool (`PLAN.md` §5)
 

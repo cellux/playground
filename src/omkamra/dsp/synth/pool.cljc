@@ -20,13 +20,20 @@
     fresh one and the output of a sequence does not depend on when the steal
     happened.
 
-  **Total audio path.** `note-on!`, `note-off!`, `render!`, and `all-notes-off!`
-  do not throw, allocate, lock, or log. Everything that can fail — capacities,
-  modes, policies, an unmapped control, a block longer than the declared maximum
-  — is checked when the pool is built, or is a programming error reported by
-  `render!` before it does any work. Note and velocity *ranges* are the event
-  vocabulary's producer-side check (see `omkamra.dsp.event`), so the pool trusts
-  them rather than re-validating in the audio callback.
+  **Total steady state.** `note-on!`, `note-off!`, `all-notes-off!`, `render!`,
+  and the per-voice setters do not throw, allocate, lock, or log, and
+  `pool-stats`/`voice-snapshot` read a destroyed pool rather than refusing.
+  Steady-state misuse — a call on a destroyed pool, a voice index that does not
+  exist, a block longer than the declared maximum — is a counted no-op
+  (`:closed-calls`, `:invalid-indices`, `:clamped-blocks`), and `render!` returns
+  nothing rather than overrunning a scratch buffer. A `:strict?` key on the
+  runtime config restores the structured `:dsp/error` throw for a caller that
+  wants misuse to be fatal (Locked Decision #6, `D139`). What stays throwing even
+  by default is *setup and naming*: the constructors, an unmapped control or
+  lane name, a lane written in the wrong scope, and a bad channel. Note and
+  velocity *ranges* are the event vocabulary's producer-side check (see
+  `omkamra.dsp.event`), so the pool trusts them rather than re-validating in the
+  audio callback.
 
   **Voice lifetime.** A voice is free, active, or releasing, and P10a frees a
   voice only through `reset-pool!` or by stealing it. That is not a shortcut: a
@@ -149,7 +156,13 @@
 (def ^:private stat-frames 5)
 (def ^:private stat-activations 6)
 (def ^:private stat-containment 7)
-(def ^:private stat-count 8)
+;; Steady-state misuse counters (Locked Decision #6): a destroyed pool, a voice
+;; index that does not exist, and a block clamped to the declared maximum. They
+;; are the observable half of the non-throwing contract.
+(def ^:private stat-closed-calls 8)
+(def ^:private stat-invalid-indices 9)
+(def ^:private stat-clamped-blocks 10)
+(def ^:private stat-count 11)
 
 ;; The global source bank is indexed by MIDI channel.
 (def ^:private channel-count 16)
@@ -240,7 +253,7 @@
           channel-lane-names channel-lane-banks
           shared-controls slot-owner instance-mixed
           held-notes held-channels held-depth
-          detunes bends pans bend-range special-mask activity-position special-values live?])
+          detunes bends pans bend-range special-mask activity-position special-values live? strict?])
 
 (defn- lane-scope
   "The delivery scope of one lane: `:shared` (one curve every voice reads) or
@@ -409,7 +422,10 @@
                 (make-doubles capacity) (make-doubles channel-count) (make-doubles capacity)
                 bend-range
                 special-mask activity-position special-values
-                #?(:clj (atom true) :cljs (atom true)))))
+                #?(:clj (atom true) :cljs (atom true))
+                ;; `:strict?` is a host policy on the runtime config, not a DSP
+                ;; definition property: the default is the non-throwing contract.
+                (boolean (:strict? config)))))
 
 (defn pool-capacity [^VoicePool pool] (.-capacity pool))
 (defn pool-config [^VoicePool pool] (.-config pool))
@@ -423,11 +439,61 @@
   [^VoicePool pool]
   (alength ^doubles (.-values pool)))
 
-(defn- check-live!
+(defn- ensure-live!
+  "True when `pool` is usable.
+
+  A destroyed pool is a programming error, but it can also be a late call in a
+  teardown race, so the default contract is a counted no-op (`:closed-calls`);
+  `:strict?` restores the throw. Note/velocity ranges and control names are still
+  validated elsewhere, and the constructors still throw."
   [^VoicePool pool]
-  (when-not (deref (.-live? pool))
-    (synth/fail "this voice pool has been destroyed" {}))
-  pool)
+  (if (deref (.-live? pool))
+    true
+    (do (stat-add! (.-stats pool) stat-closed-calls 1)
+        (when (.-strict? pool)
+          (synth/fail "this voice pool has been destroyed" {}))
+        false)))
+
+(defn- ensure-index!
+  "True when `index` names a voice in `pool`.
+
+  A bad index is a counted no-op (`:invalid-indices`), or a throw under
+  `:strict?`."
+  [^VoicePool pool index]
+  (if (and (>= (long index) 0) (< (long index) (.-capacity pool)))
+    true
+    (do (stat-add! (.-stats pool) stat-invalid-indices 1)
+        (when (.-strict? pool)
+          (synth/fail "a voice pool has no voice at that index"
+                      {:index index :capacity (.-capacity pool)}))
+        false)))
+
+(defn- clamp-frames!
+  "`frames`, clamped to `[0, max-block-frames]`.
+
+  A block longer than the declared maximum would overrun the pool's scratch, so
+  the default contract clamps and counts (`:clamped-blocks`); `:strict?` restores
+  the throw. A negative count clamps to `0`."
+  [^VoicePool pool frames]
+  (let [frames (long frames)
+        maximum (.-max-block-frames pool)]
+    (cond
+      (neg? frames)
+      (do (stat-add! (.-stats pool) stat-clamped-blocks 1)
+          (when (.-strict? pool)
+            (synth/fail "a voice pool cannot render a negative number of frames"
+                        {:frames frames}))
+          0)
+
+      (> frames maximum)
+      (do (stat-add! (.-stats pool) stat-clamped-blocks 1)
+          (when (.-strict? pool)
+            (synth/fail
+             "a voice pool was asked for a block larger than its declared maximum"
+             {:frames frames :max-block-frames maximum}))
+          maximum)
+
+      :else frames)))
 
 ;; ---------------------------------------------------------------------------
 ;; Allocation
@@ -602,17 +668,17 @@
   and the pool keeps no opinion about routing (see `DECISIONS.md` D34).
 
   `values` must have `control-count` entries. The pool copies what it needs, so
-  the caller allocates once and reuses the array. A bad index is a programming
-  error and is reported before any work; nothing else here allocates."
+  the caller allocates once and reuses the array. A voice index the pool does not
+  have is counted (`:invalid-indices`) and is a no-op, as is a call on a
+  destroyed pool (`:closed-calls`); `:strict?` makes either throw (Locked
+  Decision #6). Nothing else here allocates."
   [^VoicePool pool index values]
-  (check-live! pool)
-  (let [index (long index)]
-    (when-not (and (>= index 0) (< index (.-capacity pool)))
-      (synth/fail "a voice pool has no voice at that index"
-                  {:index index :capacity (.-capacity pool)}))
-    (write-voice-controls! (.-kernel pool)
-                           (aget ^objects (.-handles pool) index)
-                           values))
+  (when (ensure-live! pool)
+    (let [index (long index)]
+      (when (ensure-index! pool index)
+        (write-voice-controls! (.-kernel pool)
+                               (aget ^objects (.-handles pool) index)
+                               values))))
   nil)
 
 (defn read-controls!
@@ -623,14 +689,12 @@
   `read-controls!`, change what you mean to, `set-voice-controls!`. `target` must
   have `control-count` entries; nothing is allocated here."
   [^VoicePool pool index target]
-  (check-live! pool)
-  (let [index (long index)]
-    (when-not (and (>= index 0) (< index (.-capacity pool)))
-      (synth/fail "a voice pool has no voice at that index"
-                  {:index index :capacity (.-capacity pool)}))
-    (let [^longs states (.-states pool)
-          gate (if (= voice-active (aget states index)) 1.0 0.0)]
-      (resolve-controls! pool index gate target)))
+  (when (ensure-live! pool)
+    (let [index (long index)]
+      (when (ensure-index! pool index)
+        (let [^longs states (.-states pool)
+              gate (if (= voice-active (aget states index)) 1.0 0.0)]
+          (resolve-controls! pool index gate target)))))
   nil)
 
 (defn set-pitch-bend!
@@ -642,12 +706,12 @@
   channel the next time that voice's controls are resolved; a bad channel is a
   programming error."
   [^VoicePool pool channel value]
-  (check-live! pool)
-  (let [channel (long channel)]
-    (when-not (and (>= channel 0) (< channel channel-count))
-      (synth/fail "a voice pool has no such channel"
-                  {:channel channel :channels channel-count}))
-    (aset ^doubles (.-bends pool) channel (double value)))
+  (when (ensure-live! pool)
+    (let [channel (long channel)]
+      (when-not (and (>= channel 0) (< channel channel-count))
+        (synth/fail "a voice pool has no such channel"
+                    {:channel channel :channels channel-count}))
+      (aset ^doubles (.-bends pool) channel (double value))))
   nil)
 
 (defn set-detune!
@@ -658,16 +722,14 @@
   (`sound-voice!`), so a host sets this after `note-on!` returns the index; a
   steal resets it."
   [^VoicePool pool index value]
-  (check-live! pool)
-  (let [index (long index)]
-    (when-not (and (>= index 0) (< index (.-capacity pool)))
-      (synth/fail "a voice pool has no voice at that index"
-                  {:index index :capacity (.-capacity pool)}))
-    (aset ^doubles (.-detunes pool) index (double value))
-    (let [state (aget ^longs (.-states pool) index)]
-      (when-not (zero? state)
-        (write-controls! pool index
-                         (if (== state voice-active) 1.0 0.0)))))
+  (when (ensure-live! pool)
+    (let [index (long index)]
+      (when (ensure-index! pool index)
+        (aset ^doubles (.-detunes pool) index (double value))
+        (let [state (aget ^longs (.-states pool) index)]
+          (when-not (zero? state)
+            (write-controls! pool index
+                             (if (== state voice-active) 1.0 0.0)))))))
   nil)
 
 (defn set-pan!
@@ -682,16 +744,14 @@
   sounding, so the new pan reaches the kernel on the next render without a
   separate re-write."
   [^VoicePool pool index value]
-  (check-live! pool)
-  (let [index (long index)]
-    (when-not (and (>= index 0) (< index (.-capacity pool)))
-      (synth/fail "a voice pool has no voice at that index"
-                  {:index index :capacity (.-capacity pool)}))
-    (aset ^doubles (.-pans pool) index (double value))
-    (let [state (aget ^longs (.-states pool) index)]
-      (when-not (zero? state)
-        (write-controls! pool index
-                         (if (== state voice-active) 1.0 0.0)))))
+  (when (ensure-live! pool)
+    (let [index (long index)]
+      (when (ensure-index! pool index)
+        (aset ^doubles (.-pans pool) index (double value))
+        (let [state (aget ^longs (.-states pool) index)]
+          (when-not (zero? state)
+            (write-controls! pool index
+                             (if (== state voice-active) 1.0 0.0)))))))
   nil)
 
 ;; ---------------------------------------------------------------------------
@@ -710,7 +770,6 @@
 
 (defn- parameter-slot!
   [^VoicePool pool name]
-  (check-live! pool)
   (let [name (parameter-name name)
         slot (get (.-parameter-slots pool) name)]
     (or slot
@@ -738,22 +797,21 @@
   reaches the kernel on the next render. A `:shared` parameter belongs to
   `set-parameter!`."
   [^VoicePool pool index name value]
-  (let [slot (parameter-slot! pool name)
-        scope (:scope slot)
-        voice (long index)
-        storage (long (:index slot))]
-    (when-not (= :per-voice scope)
-      (synth/fail "this parameter is not per voice"
-                  {:parameter name :scope scope}))
-    (when-not (and (>= voice 0) (< voice (.-capacity pool)))
-      (synth/fail "a voice pool has no voice at that index"
-                  {:index voice :capacity (.-capacity pool)}))
-    (aset ^doubles (.-per-voice-params pool)
-          (+ (* voice (long (.-pv-count pool))) storage)
-          (double value))
-    (let [state (aget ^longs (.-states pool) voice)]
-      (when-not (zero? state)
-        (write-controls! pool voice (if (== state voice-active) 1.0 0.0)))))
+  (when (ensure-live! pool)
+    (let [slot (parameter-slot! pool name)
+          scope (:scope slot)
+          voice (long index)
+          storage (long (:index slot))]
+      (when-not (= :per-voice scope)
+        (synth/fail "this parameter is not per voice"
+                    {:parameter name :scope scope}))
+      (when (ensure-index! pool voice)
+        (aset ^doubles (.-per-voice-params pool)
+              (+ (* voice (long (.-pv-count pool))) storage)
+              (double value))
+        (let [state (aget ^longs (.-states pool) voice)]
+          (when-not (zero? state)
+            (write-controls! pool voice (if (== state voice-active) 1.0 0.0)))))))
   nil)
 
 (defn set-parameter!
@@ -767,21 +825,22 @@
   `shared-parameter-values`. A `:per-voice` parameter belongs to
   `set-voice-parameter!`."
   [^VoicePool pool name value]
-  (let [slot (parameter-slot! pool name)
-        scope (:scope slot)]
-    (when-not (= :shared scope)
-      (synth/fail "this parameter is not shared"
-                  {:parameter name :scope scope}))
-    (aset ^doubles (.-shared-params pool) (long (:index slot)) (double value))
-    (if-let [control (get (.-shared-controls pool) (parameter-name name))]
-      (write-shared! (.-kernel pool) control value)
-      (let [^longs states (.-states pool)
-            capacity (.-capacity pool)]
-        (dotimes [index capacity]
-          (when-not (zero? (aget states index))
-            (write-controls! pool index
-                             (if (== voice-active (aget states index)) 1.0 0.0))))))
-    nil))
+  (when (ensure-live! pool)
+    (let [slot (parameter-slot! pool name)
+          scope (:scope slot)]
+      (when-not (= :shared scope)
+        (synth/fail "this parameter is not shared"
+                    {:parameter name :scope scope}))
+      (aset ^doubles (.-shared-params pool) (long (:index slot)) (double value))
+      (if-let [control (get (.-shared-controls pool) (parameter-name name))]
+        (write-shared! (.-kernel pool) control value)
+        (let [^longs states (.-states pool)
+              capacity (.-capacity pool)]
+          (dotimes [index capacity]
+            (when-not (zero? (aget states index))
+              (write-controls! pool index
+                               (if (== voice-active (aget states index)) 1.0 0.0))))))))
+  nil)
 
 (defn voice-parameter-value
   "The current value of a `:per-voice` parameter for voice `index`."
@@ -1083,18 +1142,23 @@
   taken.
 
   Everything that can fail was checked when the pool was built, so this never
-  throws, allocates, locks, or logs."
+  throws, allocates, locks, or logs. A call on a destroyed pool is counted
+  (`:closed-calls`) and returns `-1`; `:strict?` makes it throw (Locked Decision
+  #6)."
   ([^VoicePool pool note] (note-on! pool note 1.0 0))
   ([^VoicePool pool note velocity] (note-on! pool note velocity 0))
   ([^VoicePool pool note velocity channel]
-   (check-live! pool)
-   (let [mode (.-mode pool)]
-     (cond
-       (== mode mode-poly) (poly-note-on! pool note velocity channel)
-       (== mode mode-mono) (mono-note-on! pool note velocity channel)
-       (== mode mode-legato) (stack-note-on! pool note velocity channel false)
-       (== mode mode-retrigger) (stack-note-on! pool note velocity channel true)
-       :else (poly-note-on! pool note velocity channel)))))
+   ;; A destroyed pool returns `-1` and counts the call (`:closed-calls`);
+   ;; `:strict?` restores the throw (Locked Decision #6).
+   (if-not (ensure-live! pool)
+     -1
+     (let [mode (.-mode pool)]
+       (cond
+         (== mode mode-poly) (poly-note-on! pool note velocity channel)
+         (== mode mode-mono) (mono-note-on! pool note velocity channel)
+         (== mode mode-legato) (stack-note-on! pool note velocity channel false)
+         (== mode mode-retrigger) (stack-note-on! pool note velocity channel true)
+         :else (poly-note-on! pool note velocity channel))))))
 
 (defn note-off!
   "Release `note` on `channel`. Returns how many voices began releasing.
@@ -1107,40 +1171,42 @@
   it is a legitimate race in a stream of events."
   ([^VoicePool pool note] (note-off! pool note 0))
   ([^VoicePool pool note channel]
-   (check-live! pool)
-   (let [mode (.-mode pool)]
-     (cond
-       (== mode mode-mono) (mono-note-off! pool note channel)
-       (== mode mode-legato) (stack-note-off! pool note channel)
-       (== mode mode-retrigger) (stack-note-off! pool note channel)
-       :else (poly-note-off! pool note channel)))))
+   (if-not (ensure-live! pool)
+     0
+     (let [mode (.-mode pool)]
+       (cond
+         (== mode mode-mono) (mono-note-off! pool note channel)
+         (== mode mode-legato) (stack-note-off! pool note channel)
+         (== mode mode-retrigger) (stack-note-off! pool note channel)
+         :else (poly-note-off! pool note channel))))))
 
 (defn all-notes-off!
   "Release every sounding voice. Returns how many."
   [^VoicePool pool]
-  (check-live! pool)
-  (let [^longs states (.-states pool)
-        ^longs stats (.-stats pool)
-        mode (.-mode pool)
-        capacity (.-capacity pool)]
-    (if (or (== mode mode-mono) (== mode mode-legato) (== mode mode-retrigger))
-      (do (aset ^longs (.-held-depth pool) 0 0)
-          (if (= voice-active (aget states 0))
-            (do (aset states 0 (long voice-releasing))
-                (write-controls! pool 0 0.0)
-                (stat-add! stats stat-released 1)
-                1)
-            0))
-      (loop [index 0
-             released 0]
-        (if (>= index capacity)
-          (do (stat-add! stats stat-released released)
-              released)
-          (if (= voice-active (aget states index))
-            (do (aset states index (long voice-releasing))
-                (write-controls! pool index 0.0)
-                (recur (inc index) (inc released)))
-            (recur (inc index) released)))))))
+  (if-not (ensure-live! pool)
+    0
+    (let [^longs states (.-states pool)
+          ^longs stats (.-stats pool)
+          mode (.-mode pool)
+          capacity (.-capacity pool)]
+      (if (or (== mode mode-mono) (== mode mode-legato) (== mode mode-retrigger))
+        (do (aset ^longs (.-held-depth pool) 0 0)
+            (if (= voice-active (aget states 0))
+              (do (aset states 0 (long voice-releasing))
+                  (write-controls! pool 0 0.0)
+                  (stat-add! stats stat-released 1)
+                  1)
+              0))
+        (loop [index 0
+               released 0]
+          (if (>= index capacity)
+            (do (stat-add! stats stat-released released)
+                released)
+            (if (= voice-active (aget states index))
+              (do (aset states index (long voice-releasing))
+                  (write-controls! pool index 0.0)
+                  (recur (inc index) (inc released)))
+              (recur (inc index) released))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Rendering
@@ -1173,18 +1239,18 @@
   not declare, or a `:per-voice` one, is refused here: the latter belongs to
   `set-voice-lane!`, and a per-channel one to `set-channel-lane!`."
   [^VoicePool pool lane values]
-  (check-live! pool)
-  (let [scope (lane-scope! pool lane)]
-    (when-not (= :shared scope)
-      (synth/fail (if (= :channel scope)
-                    "this lane is per channel, not shared: write it for the channel"
-                    "this lane is not shared: write it per voice")
-                  {:lane lane :scope scope}))
-    (let [kernel (.-kernel pool)
-          capacity (long (.-capacity pool))
-          ^objects handles (.-handles pool)]
-      (dotimes [index capacity]
-        (write-voice-lane! kernel (aget handles index) lane values))))
+  (when (ensure-live! pool)
+    (let [scope (lane-scope! pool lane)]
+      (when-not (= :shared scope)
+        (synth/fail (if (= :channel scope)
+                      "this lane is per channel, not shared: write it for the channel"
+                      "this lane is not shared: write it per voice")
+                    {:lane lane :scope scope}))
+      (let [kernel (.-kernel pool)
+            capacity (long (.-capacity pool))
+            ^objects handles (.-handles pool)]
+        (dotimes [index capacity]
+          (write-voice-lane! kernel (aget handles index) lane values)))))
   nil)
 
 (defn set-voice-lane!
@@ -1195,19 +1261,17 @@
   most lanes: each voice gets its own curve, and an unsounding voice keeps the
   values it was given until it sounds. A `:shared` lane belongs to `set-lane!`,
   and a per-channel one (`:bend`) to `set-channel-lane!`."  [^VoicePool pool index lane values]
-  (check-live! pool)
-  (let [scope (lane-scope! pool lane)
-        voice (long index)]
-    (when-not (= :per-voice scope)
-      (synth/fail (if (= :shared scope)
-                    "this lane is shared: write it for the whole pool"
-                    "this lane is per channel: write it for the channel")
-                  {:lane lane :scope scope}))
-    (when-not (and (>= voice 0) (< voice (long (.-capacity pool))))
-      (synth/fail "a voice pool has no voice at that index"
-                  {:index index :capacity (.-capacity pool)}))
-    (write-voice-lane! (.-kernel pool)
-                       (aget ^objects (.-handles pool) voice) lane values))
+  (when (ensure-live! pool)
+    (let [scope (lane-scope! pool lane)
+          voice (long index)]
+      (when-not (= :per-voice scope)
+        (synth/fail (if (= :shared scope)
+                      "this lane is shared: write it for the whole pool"
+                      "this lane is per channel: write it for the channel")
+                    {:lane lane :scope scope}))
+      (when (ensure-index! pool voice)
+        (write-voice-lane! (.-kernel pool)
+                           (aget ^objects (.-handles pool) voice) lane values))))
   nil)
 
 (defn set-channel-lane!
@@ -1229,24 +1293,24 @@
   `:bend` is published as (D69). A name the process does not declare, or a lane
   whose scope is not `:channel`, is refused here."
   [^VoicePool pool channel lane values]
-  (check-live! pool)
-  (let [scope (lane-scope! pool lane)
-        channel (long channel)]
-    (when-not (= :channel scope)
-      (synth/fail "this lane is not per channel: write it per voice or for the pool"
-                  {:lane lane :scope scope}))
-    (when-not (and (>= channel 0) (< channel channel-count))
-      (synth/fail "a voice pool has no such channel"
-                  {:channel channel :channels channel-count}))
-    (let [index (long (channel-lane-index pool lane))
-          bank (channel-lane-bank pool index channel)
-          ^objects handles (.-handles pool)
-          ^longs channels (.-channels pool)
-          capacity (long (.-capacity pool))]
-      (copy-values! bank values)
-      (dotimes [voice capacity]
-        (when (== channel (aget channels voice))
-          (write-voice-lane! (.-kernel pool) (aget handles voice) lane bank)))))
+  (when (ensure-live! pool)
+    (let [scope (lane-scope! pool lane)
+          channel (long channel)]
+      (when-not (= :channel scope)
+        (synth/fail "this lane is not per channel: write it per voice or for the pool"
+                    {:lane lane :scope scope}))
+      (when-not (and (>= channel 0) (< channel channel-count))
+        (synth/fail "a voice pool has no such channel"
+                    {:channel channel :channels channel-count}))
+      (let [index (long (channel-lane-index pool lane))
+            bank (channel-lane-bank pool index channel)
+            ^objects handles (.-handles pool)
+            ^longs channels (.-channels pool)
+            capacity (long (.-capacity pool))]
+        (copy-values! bank values)
+        (dotimes [voice capacity]
+          (when (== channel (aget channels voice))
+            (write-voice-lane! (.-kernel pool) (aget handles voice) lane bank))))))
   nil)
 
 (defn- instance-already-mixed?
@@ -1266,49 +1330,46 @@
 (defn render!
   "Render `frames` samples of every sounding voice, mixed, into `output`.
 
-  `output` is a preallocated mono array of at least `frames` samples. A block
-  longer than the pool's declared maximum is a programming error and is refused
-  before any voice runs, rather than silently overrunning a scratch buffer."
+  `output` is a preallocated mono array of at least the rendered frames. A block
+  longer than the pool's declared maximum is clamped to it and counted
+  (`:clamped-blocks`), so it can never overrun a scratch buffer; a negative count
+  clamps to `0`, and `:strict?` makes either a throw (Locked Decision #6)."
   [^VoicePool pool output frames sample-rate]
-  (check-live! pool)
-  (let [frames (long frames)]
-    (when (neg? frames)
-      (synth/fail "a voice pool cannot render a negative number of frames"
-                  {:frames frames}))
-    (when (> frames (.-max-block-frames pool))
-      (synth/fail "a voice pool was asked for a block larger than its declared maximum"
-                  {:frames frames :max-block-frames (.-max-block-frames pool)}))
-    (when (pos? frames)
-      (let [kernel (.-kernel pool)
-            capacity (.-capacity pool)
-            ^longs states (.-states pool)
-            ^objects handles (.-handles pool)
-            activity-position (long (.-activity-position pool))
-            ^doubles special-values (.-special-values pool)]
-        (clear-output! kernel output frames)
+  ;; A destroyed pool renders nothing; a bad frame count is clamped and counted
+  ;; (`:clamped-blocks`), or throws under `:strict?` (Locked Decision #6).
+  (when (ensure-live! pool)
+    (let [frames (clamp-frames! pool frames)]
+      (when (pos? frames)
+        (let [kernel (.-kernel pool)
+              capacity (.-capacity pool)
+              ^longs states (.-states pool)
+              ^objects handles (.-handles pool)
+              activity-position (long (.-activity-position pool))
+              ^doubles special-values (.-special-values pool)]
+          (clear-output! kernel output frames)
         ;; This block's instance marks (M6). Clearing them is what makes them per
         ;; block; with one instance per voice they never suppress a mix.
-        (let [^longs mixed (.-instance-mixed pool)]
-          (dotimes [index (alength mixed)]
-            (aset mixed index 0)))
-        (loop [index 0]
-          (when (< index capacity)
-            (when-not (zero? (aget states index))
-              (when (and (not (instance-already-mixed? pool index))
-                         (mix-voice! kernel (aget handles index) output frames
-                                     sample-rate))
-                (stat-add! (.-stats pool) stat-containment 1))
+          (let [^longs mixed (.-instance-mixed pool)]
+            (dotimes [index (alength mixed)]
+              (aset mixed index 0)))
+          (loop [index 0]
+            (when (< index capacity)
+              (when-not (zero? (aget states index))
+                (when (and (not (instance-already-mixed? pool index))
+                           (mix-voice! kernel (aget handles index) output frames
+                                       sample-rate))
+                  (stat-add! (.-stats pool) stat-containment 1))
               ;; A released voice that declares its activity is freed as soon as
               ;; the voice says it is finished (D39). No declaration keeps it
               ;; until it is stolen, which is the safe default.
-              (when (and (= voice-releasing (aget states index))
-                         (>= activity-position 0))
-                (read-specials! kernel (aget handles index) special-values)
-                (when (<= (aget special-values activity-position) 0.0)
-                  (reset-voice! kernel (aget handles index))
-                  (aset states index (long voice-free)))))
-            (recur (inc index))))
-        (stat-add! (.-stats pool) stat-frames frames))))
+                (when (and (= voice-releasing (aget states index))
+                           (>= activity-position 0))
+                  (read-specials! kernel (aget handles index) special-values)
+                  (when (<= (aget special-values activity-position) 0.0)
+                    (reset-voice! kernel (aget handles index))
+                    (aset states index (long voice-free)))))
+              (recur (inc index))))
+          (stat-add! (.-stats pool) stat-frames frames)))))
   nil)
 
 ;; ---------------------------------------------------------------------------
@@ -1318,13 +1379,13 @@
 (defn reset-pool!
   "Return every voice to its initial state and free the whole pool."
   [^VoicePool pool]
-  (check-live! pool)
-  (let [^longs states (.-states pool)
-        capacity (.-capacity pool)]
-    (dotimes [index capacity]
-      (reset-voice! (.-kernel pool) (aget ^objects (.-handles pool) index))
-      (aset states index (long voice-free)))
-    (aset ^longs (.-held-depth pool) 0 0))
+  (when (ensure-live! pool)
+    (let [^longs states (.-states pool)
+          capacity (.-capacity pool)]
+      (dotimes [index capacity]
+        (reset-voice! (.-kernel pool) (aget ^objects (.-handles pool) index))
+        (aset states index (long voice-free)))
+      (aset ^longs (.-held-depth pool) 0 0)))
   nil)
 
 (defn destroy-pool!
@@ -1340,9 +1401,9 @@
   "A diagnostic view of the pool: one map per non-free voice, in index order.
 
   This allocates and is meant for tests, tools, and the control thread — never
-  for the audio path."
+  for the audio path. It reads a destroyed pool rather than refusing, so a
+  teardown can still see the final state (Locked Decision #6)."
   [^VoicePool pool]
-  (check-live! pool)
   (let [^longs states (.-states pool)
         ^longs notes (.-notes pool)
         ^longs channels (.-channels pool)
@@ -1364,9 +1425,10 @@
           (range (.-capacity pool)))))
 
 (defn pool-stats
-  "A diagnostic view of the pool's counters. This allocates."
+  "A diagnostic view of the pool's counters. This allocates, and reads a destroyed
+  pool rather than refusing, so counters for closed-pool calls stay readable
+  (Locked Decision #6)."
   [^VoicePool pool]
-  (check-live! pool)
   (let [^longs stats (.-stats pool)]
     {:note-ons (stat-value stats stat-note-ons)
      :note-offs (stat-value stats stat-note-offs)
@@ -1374,4 +1436,7 @@
      :steals (stat-value stats stat-steals)
      :high-water (stat-value stats stat-high-water)
      :containment (stat-value stats stat-containment)
-     :frames (stat-value stats stat-frames)}))
+     :frames (stat-value stats stat-frames)
+     :closed-calls (stat-value stats stat-closed-calls)
+     :invalid-indices (stat-value stats stat-invalid-indices)
+     :clamped-blocks (stat-value stats stat-clamped-blocks)}))

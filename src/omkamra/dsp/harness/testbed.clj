@@ -80,27 +80,37 @@
              "cache-control" "no-store"}
    :body body})
 
+(defn- requested-float->int
+  "The conversion the request asks for, or nil for the saturating default.
+
+  Only the checks that exercise the opt-in fast path pass it, so its absence
+  keeps every other request on the documented contract."
+  [request]
+  (some-> (request-parameter request "float->int") keyword))
+
 (defn- js-entry
   [case]
   (if (catalog/function-case? case) :function :process))
 
 (defn- js-source
-  [case precision optimize]
+  [case precision optimize float->int]
   (let [{:keys [source]} (dsp/compile (conformance/case-definition case)
-                                      {:target :js
-                                       :entry (js-entry case)
-                                       :precision precision
-                                       :optimize optimize})]
+                                      (cond-> {:target :js
+                                               :entry (js-entry case)
+                                               :precision precision
+                                               :optimize optimize}
+                                        float->int (assoc :float->int float->int)))]
     (javascript-response source)))
 
 (defn source
   [request]
   (js-source (requested-case request) (requested-precision request)
-             (requested-optimize request)))
+             (requested-optimize request) (requested-float->int request)))
 
 (defn source-f64
   [request]
-  (js-source (requested-case request) :f64 (requested-optimize request)))
+  (js-source (requested-case request) :f64 (requested-optimize request)
+             (requested-float->int request)))
 
 (defn plan
   "Serve the target-neutral conformance plan for a case and precision.
@@ -330,6 +340,15 @@
   [_request]
   (edn-response
    (dsp/compile fixtures/follow-amount
+                {:target :js :entry :process :precision :f32})))
+
+(defn stereo-transport-artifact
+  "Serve the stereo `follow-amount` artifact the multi-channel event-splitting
+  check installs (2.4). Its two channels both carry the `amount` control, so an
+  event at a frame is visible in both planes."
+  [_request]
+  (edn-response
+   (dsp/compile fixtures/follow-amount-stereo
                 {:target :js :entry :process :precision :f32})))
 
 (defn gain-worklet-artifact

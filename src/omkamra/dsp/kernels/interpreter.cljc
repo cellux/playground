@@ -122,25 +122,20 @@
                 :cljs (dotimes [position (.-length target)]
                         (aset target position (aget values position)))))))
        (write-voice-lane! [_ voice lane values]
-         (let [key (if (string? lane) lane (clojure.core/name lane))
-               lane-offset (get lane-layout key)]
-           (when-not lane-offset
-             (throw (ex-info "this DSP voice declares no such lane"
-                             {:lane lane :lanes (vec (sort (keys lane-layout)))})))
-           ;; A fused instance holds one slice per slot, so a voice's lane is
-           ;; written into the slice its slot *is* (F4); a plain voice has no
-           ;; slot, and its kernel has one slice.
-           (let [offset (+ (long lane-offset)
-                           (* (long (or (:slot voice) 0)) lane-stride lane-count))]
-             (regions/write-region! (:lane-region voice) offset lane-stride values f64?))))
+         (let [lane-offset (regions/region-offset lane-layout lane :lane
+                                                  "this DSP voice")
+               ;; A fused instance holds one slice per slot, so a voice's lane is
+               ;; written into the slice its slot *is* (F4); a plain voice has no
+               ;; slot, and its kernel has one slice.
+               offset (+ (long lane-offset)
+                         (* (long (or (:slot voice) 0)) lane-stride lane-count))]
+           (regions/write-region! (:lane-region voice) offset lane-stride values f64?)))
        (write-shared! [_ control values]
-         (let [key (if (string? control) control (clojure.core/name control))
-               offset (get shared-layout key)]
-           (when-not offset
-             (throw (ex-info "this DSP voice declares no such shared control"
-                             {:control control
-                              :controls (vec (sort (keys shared-layout)))})))
-           (regions/write-region! shared-region offset shared-stride values f64?)))
+         (regions/write-region! shared-region
+                                (regions/region-offset shared-layout control
+                                                       "shared control"
+                                                       "this DSP voice")
+                                shared-stride values f64?))
        (read-specials! [_ voice target]
          (if fused?
            (let [state (:state voice)
@@ -210,7 +205,8 @@
      (clojure.core/fn [lane values]
        (when lane-region
          (regions/write-region! lane-region
-                                (regions/region-offset lane-layout lane :lane)
+                                (regions/region-offset lane-layout lane :lane
+                                                       "the post-mix chain")
                                 lane-stride values f64?))
        nil)
      :write-shared!
@@ -218,6 +214,7 @@
        (when shared-region
          (regions/write-region! shared-region
                                 (regions/region-offset shared-layout control
-                                                       :shared-control)
+                                                       :shared-control
+                                                       "the post-mix chain")
                                 shared-stride values f64?))
        nil)}))

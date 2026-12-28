@@ -2,14 +2,13 @@
 
 A human-readable guide to what `omkamra.dsp` does, how its pieces fit
 together, and the workflows for writing, compiling, running, and testing DSP
-code as of **2026-12-28** — the plan's slices C1–C6 are done, and what
-[`PLAN.md`](PLAN.md) §7 (P16) will still add is named where it touches what is
-described here.
+code as of **2026-12-31** — the plan's slices C1–C7 are done, including
+[`PLAN.md`](PLAN.md) §7 (P16) and H1's last acceptance items (`D137`).
 
 For the defect/gap audit this work started from, see
 [`CURRENT_STATUS.md`](CURRENT_STATUS.md); for the roadmap and the state of each
 slice, [`PLAN.md`](PLAN.md) and [`PHASES.md`](PHASES.md). For durable design
-rationale, see [`DECISIONS.md`](DECISIONS.md) (`D97`–`D125`) and
+rationale, see [`DECISIONS.md`](DECISIONS.md) (`D97`–`D143`) and
 [`../20261023-mvp/DECISIONS.md`](../20261023-mvp/DECISIONS.md) (`D1`–`D96`).
 
 ---
@@ -100,10 +99,12 @@ Since `D96`, the codebase separates three distinct axes:
 - **Combinators & fusion** (`combinators.cljc`, `fusion.cljc`, `graph.cljc`):
   `unison`, `poly` (fusing `S` voice slots into one compiled process with
   per-slot identity even when stateless, `D70`), `guard` (per-slot skipping for
-  module-shaped voices), `through` / effect chaining.
+  module-shaped *and* process-shaped `:void` voices, `D106`), `through` / effect
+  chaining.
 - **Instrument & modulation** (`instrument.cljc`, `instrument/program.cljc`,
   `modulation.cljc`): named instrument parameters, post-mix effect chain with
-  its own lane and shared regions (`D67`), and a modulation matrix lowered
+  its own lane and shared regions (`D67`) and the voice pool's non-finite
+  containment applied to the summed chain (`D141`), and a modulation matrix lowered
   either to the host (`instrument-step`, a zero-allocation in-place pass, with
   `instrument-reducer` kept as the oracle it is held against) or directly into the
   DSP kernel (`kernel-reducer` with `:delay n` shift registers).
@@ -167,7 +168,7 @@ flowchart LR
 | `src/omkamra/dsp/worklet_adapters/{js,wasm,pool_worklet}.cljs` | Squint-compiled per-voice `AudioWorkletProcessor` adapters, and the pool runtime's Shadow `:esm` module |
 | `src/omkamra/dsp/library/*.cljc`, `library/doc.clj` | Standard library and reference generator |
 | `src/omkamra/dsp/examples/{demo_synth.clj,reference_synth.cljc}` | Example synths and reference acceptance fixture |
-| `src/omkamra/dsp/harness/*`, `tests/*` | The catalog, the systematic operator vectors and the refusal table, the shared conformance plans, one comparator for both worlds, exact diff/emission/number-formatting checks, the browser runner and testbed, the worklet source generator, the benchmarks, and 28 JVM test namespaces |
+| `src/omkamra/dsp/harness/*`, `tests/*` | The catalog, the systematic operator vectors and the refusal table, the shared conformance plans, one comparator for both worlds, exact diff/emission/number-formatting checks, the browser runner and testbed, the worklet source generator, the benchmarks, and 30 JVM test namespaces |
 | `src/omkamra/dsp/wabt-fs-stub.js` | Empty CommonJS stub for `"fs"`/`"process"` required by WABT's Emscripten bundle in Shadow |
 
 ---
@@ -240,19 +241,20 @@ subprocess JVMs, see `RULES.md` `R1`/`R2`):
   and the reading of which checks each target owns. `run-jvm` and `run-browser` are
   the halves alone; `parity` is the four-target table. The JVM suite is its own half; the two browser verdicts are
   **partitions of one full page run**, not runs of their own, because the shared
-  checks are most of both (31 of 48 and of 51 rows) — one page run, three verdicts,
-  ~80s rather than 146s. Every suite carries a budget arm
-  (`omkamra.dsp.harness.bench/check-budgets!`) which reports "no budgets
-  configured" until `budgets.edn` has entries; a configured budget with no sensor
-  fails rather than passes.
+  checks are most of both (36 of 58 and of 58 rows) — one page run, three verdicts,
+  ~89s rather than 146s. Every suite carries a budget arm
+  (`omkamra.dsp.harness.bench/check-budgets!`) over `budgets.edn`'s six JVM
+  sensors and the browser targets' three each (`D134`/`D135`); a configured budget
+  with no sensor fails rather than passes.
 - **Two-world equivalence:** compares JVM vs browser-compiled JS/WAT/IR across
   the catalog and the source cases, guaranteeing the JVM and browser compilers
   agree.
 
-`PLAN.md` §7 (P16) has replaced the two-suite description above with those three
-nREPL-runnable target suites over the shared comparison and vector modules. What
-is still open there: real EDN budgets (the arm exists, the sensors do not), and
-the worklet-isolate zero-allocation check.
+`PLAN.md` §7 (P16) replaced the older two-suite description with those three
+nREPL-runnable target suites over the shared comparison and vector modules. Its
+budgets are real (`budgets.edn`, six JVM and three browser sensors), and the
+worklet-isolate zero-allocation check is the CDP runtime arm with §7's documented
+page-side fallback (`D135`), because a worklet isolate is unaddressable.
 
 Detailed test commands and troubleshooting live in
 [`../20261023-mvp/TESTING.md`](../20261023-mvp/TESTING.md).

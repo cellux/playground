@@ -24,9 +24,9 @@
 (def recorded-check-names
   "Every check a full browser run produced, in the order it produced them.
 
-  A snapshot, deliberately: it is what the page said on 2026-12-30, and a test
+  A snapshot, deliberately: it is what the page said on 2026-12-31, and a test
   that has to be updated when the page's checks change is a test that makes the
-  change visible. The count is what makes the partition checkable — 69 rows, in
+  change visible. The count is what makes the partition checkable — 81 rows, in
   the order the page runs them."
   ["shared process matrix f32"
    "shared process matrix f64"
@@ -58,6 +58,11 @@
    "pool worklet"
    "pool worklet events"
    "pool worklet planar split"
+   "pool worklet regions"
+   "pool worklet lifecycle"
+   "pool worklet connect"
+   "pool worklet status"
+   "pool worklet lane budget"
    "JavaScript stateless fused pool"
    "Wasm stateless fused pool"
    "JavaScript fused lane"
@@ -78,6 +83,7 @@
    "JavaScript post-mix shared"
    "Wasm post-mix lane"
    "Wasm post-mix shared"
+   "Wasm bus kernel initial state"
    "WAT bounded-loop module"
    "Wasm sin lookup table f32"
    "Wasm lookup table cos accuracy"
@@ -90,6 +96,12 @@
    "sample-accurate scheduling (wasm)"
    "sample-accurate scheduling (wasm)"
    "worker event transport"
+   "JavaScript worklet status and reset"
+   "JavaScript worklet parameters and lifecycle"
+   "JavaScript native float->int"
+   "JavaScript stereo event splitting"
+   "JavaScript worklet disconnected input"
+   "Wasm worklet status"
    "worklet event splitting with an input"
    "JavaScript fused worklet"
    "Wasm fused worklet"
@@ -104,10 +116,10 @@
 
 (deftest the-groups-partition-the-pages-recorded-checks
   (let [{:keys [checks groups unowned doubled stale total?]} (reading)]
-    (is (= 69 checks) "a full run is 69 checks")
-    (is (= {:js 17 :wasm 20 :shared 31 :umbrella 1} groups)
+    (is (= 81 checks) "a full run is 81 checks")
+    (is (= {:js 22 :wasm 22 :shared 36 :umbrella 1} groups)
         "the four groups, and they sum to the run")
-    (is (= 69 (reduce + (vals groups))) "the groups are a partition, not a sample")
+    (is (= 81 (reduce + (vals groups))) "the groups are a partition, not a sample")
     (is (= [] unowned) "a check no group claims is a check nobody owns")
     (is (= [] doubled) "a check two groups claim is a needle that is too broad")
     (is (= {:groups {} :suites {}} stale) "no needle is left naming nothing")
@@ -115,17 +127,17 @@
 
 (deftest every-suite-runs-its-target-and-the-shared-checks
   (let [{:keys [suites groups]} (reading)]
-    (is (= {:jvm 0 :js 48 :wasm 51} suites)
+    (is (= {:jvm 0 :js 58 :wasm 58} suites)
         "a browser suite runs its target's group plus the shared one")
-    (is (= 31 (get groups :shared)) "and the shared group is what both add")
+    (is (= 36 (get groups :shared)) "and the shared group is what both add")
     (is (= [:jvm :js :wasm] suites/suite-ids)
         "the suites a release reads, in the order it reads them")))
 
 (deftest the-two-target-groups-do-not-overlap
   (let [js (filterv #(suites/claimed-by-group? :js %) recorded-check-names)
         wasm (filterv #(suites/claimed-by-group? :wasm %) recorded-check-names)]
-    (is (= 17 (count js)))
-    (is (= 20 (count wasm)))
+    (is (= 22 (count js)))
+    (is (= 22 (count wasm)))
     (is (empty? (filter (set js) wasm)) "no check is both targets' business")))
 
 (deftest a-suite-selection-is-its-own-needles-and-nothing-else
@@ -143,11 +155,11 @@
   (let [js-run (filterv #(suites/claimed-by? :js %) recorded-check-names)
         full (suites/coverage js-run)
         own (suites/suite-coverage :js js-run)]
-    (is (= 48 (count js-run)))
+    (is (= 58 (count js-run)))
     (is (false? (:total? full)) "every group read would call the other targets stale")
     (is (seq (get-in full [:stale :groups])))
     (is (true? (:total? own)) "the suite's own reading adds up")
-    (is (= 48 (get-in own [:suites :js])))))
+    (is (= 58 (get-in own [:suites :js])))))
 
 (deftest a-check-no-group-claims-is-reported
   (let [{:keys [unowned total?]}
@@ -261,7 +273,7 @@
                                         (bench/check-budgets! [:js] browser-measurements)
                                         passing-zero-alloc)]
     (is (true? (:passed? verdict)))
-    (is (= 48 (:total (:result verdict))) "17 its own, 31 shared")
+    (is (= 58 (:total (:result verdict))) "22 its own, 36 shared")
     (is (true? (:total? (:coverage verdict))))
     (is (= [] (:failures verdict))))
   (let [failing (a-run #{"Wasm pool host"})
@@ -278,7 +290,7 @@
     ;; `run-all!`'s to report. A verdict dragged down by rows it does not own
     ;; would answer "is this target releasable?" with somebody else's answer.
     (is (true? (:passed? js)))
-    (is (= 48 (:total (:result js))))))
+    (is (= 58 (:total (:result js))))))
 
 (deftest a-zero-alloc-failure-belongs-to-the-arm-that-owns-it
   ;; The runtime arm measures both browser targets in one run, and a verdict

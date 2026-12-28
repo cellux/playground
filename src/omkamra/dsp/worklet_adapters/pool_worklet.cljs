@@ -294,8 +294,9 @@
   A lane is identified by its name, its scope, and the voice or channel that
   scope names, and a page has a handful of them. A fixed budget is what lets
   every array below be preallocated, and preallocation is what makes consuming a
-  curve allocation-free; a page that publishes past it is told so, not silently
-  dropped."
+  curve allocation-free; a page that publishes past it has the drop *counted* in
+  `status`'s `droppedLanes`, which is a counter rather than a message, because a
+  message would allocate on the audio thread."
   16)
 
 (defn- lane-slot
@@ -361,7 +362,7 @@
       (let [values (.-values data)
             stride (.-lane-stride this)
             ^js master (aget (.-lane-masters this) slot)
-            length (min stride (long (or (.-length values) 0)))]
+            length (min stride (long (or (when values (.-length values)) 0)))]
         (aset (.-lane-names this) slot lane)
         (aset (.-lane-scopes this) slot scope)
         (aset (.-lane-indices this) slot index)
@@ -377,11 +378,10 @@
         (aset (.-lane-consumed this) slot 0)
         (aset (.-lane-constant this) slot (if (varying-curve? master length) 0 1))
         (publish-curve! this slot master))
-      (do (set! (.-lane-dropped this) (inc (.-lane-dropped this)))
-          (post! this #js {:type "error"
-                           :message (str "this runtime consumes at most "
-                                         lane-capacity " lanes; curve " key
-                                         " was dropped")})))))
+      ;; Counted, not posted: a scope that publishes past its lane budget must
+      ;; not allocate a message on the audio thread. `status`'s `droppedLanes`
+      ;; is where a page learns of it.
+      (set! (.-lane-dropped this) (inc (.-lane-dropped this))))))
 
 (defn- restore-lanes!
   "Put every curve a split consumed back at its start, and rewind the shifts.
@@ -462,48 +462,78 @@
 
   Public because the class body is opaque to clj-kondo, and because the message
   table is the runtime's API rather than the class's business."
-  [^js this ^js data]
-  (let [type (.-type data)
-        kind (event-kind-code type)]
+  [^js this ^js event]
+  (let [data (.-data event)
+        type (.-type data)
+        kind (event-kind-code type)
+        ;; A `destroy` clears the pool; every message that would reach it is a
+        ;; no-op after that, so a node a page has ended cannot throw from the
+        ;; audio thread (2.1). `status` still answers, and says `destroyed`.
+        live? (some? (.-pool this))]
     (cond
       ;; A framed note is for the render loop, not for this handler: the whole
       ;; point of the frame is that it is *not* the block boundary.
       (and kind (some? (.-frame data)))
-      (enqueue-event! this kind data)
+      (when live? (enqueue-event! this kind data))
 
       ;; An unframed note is due now, which is the block boundary.
       kind
-      (apply-note! this kind data)
+      (when live? (apply-note! this kind data))
 
       :else
       (case type
-        "set-lane" (set-lane-message! this data)
-        "set-parameter" (set-parameter-message! this data)
-        "stats" (post-edn! this "stats" (pool/pool-stats (.-pool this)))
-        "voice-snapshot" (post-edn! this "voice-snapshot"
-                                    (pool/voice-snapshot (.-pool this)))
-        "report" (when (.-ready this) (report! this))
+        "set-lane" (when live? (set-lane-message! this data))
+        "set-parameter" (when live? (set-parameter-message! this data))
+        "stats" (when live?
+                  (post-edn! this "stats" (pool/pool-stats (.-pool this))))
+        "voice-snapshot" (when live?
+                           (post-edn! this "voice-snapshot"
+                                      (pool/voice-snapshot (.-pool this))))
+        "report" (when (and live? (.-ready this)) (report! this))
         ;; Return the pool to its initial state and free every voice, including
         ;; a fused kernel's per-slot partitions (the pool resets through
         ;; `:call-partitions`, so a slot's state goes back to its own start).
         "reset"
-        (do (pool/reset-pool! (.-pool this))
-            (set! (.-event-count this) 0)
-            (set! (.-event-pointer this) 0)
-            (post! this #js {:type "reset"}))
+        (when live?
+          (pool/reset-pool! (.-pool this))
+          (set! (.-event-count this) 0)
+          (set! (.-event-pointer this) 0)
+          ;; The lane bookkeeping is block state, not pool state: a curve a
+          ;; split consumed goes back to its block's start -- and
+          ;; `restore-lanes!` republishes the *master* before it clears the
+          ;; flags, so a curve shifted just before the reset is restored
+          ;; rather than skipped (2.2) -- and a value compared against an
+          ;; old parameter reading must re-apply, so the parameter memory is
+          ;; `NaN` again.
+          (when (.-lane-consumed this) (restore-lanes! this))
+          (when (.-parameter-values this)
+            (.fill (.-parameter-values this) js/NaN))
+          (post! this #js {:type "reset"}))
         ;; A page that is done with the node ends it here rather than leaving a
         ;; pool running until the context dies.
         "destroy"
-        (do (pool/destroy-pool! (.-pool this))
-            (set! (.-pool this) nil)
-            (post! this #js {:type "destroyed"}))
+        (when live?
+          (pool/destroy-pool! (.-pool this))
+          (set! (.-pool this) nil)
+          (set! (.-ready this) false)
+          (set! (.-destroyed this) true)
+          (set! (.-event-count this) 0)
+          (set! (.-event-pointer this) 0)
+          (post! this #js {:type "destroyed"}))
         ;; Report the *actual* state, not the intended one: a constructor that
-        ;; threw leaves `ready` false (P14, bug 3).
+        ;; threw leaves `ready` false (P14, bug 3), and a destroyed node is not
+        ;; `ready` either -- so `destroyed` outranks it, rather than a cleared
+        ;; pool reading as a node that never finished constructing.
         ;; `queuedEvents` is what lets a page *know* its timeline is in the scope
         ;; before it starts rendering: an offline render begins on the first
         ;; block, and a message that arrives after that has missed it.
         "status"
-        (post! this #js {:type (if (.-ready this) "ready" "pending")
+        (post! this #js {:type (cond (.-error this) "error"
+                                     (.-destroyed this) "destroyed"
+                                     (.-ready this) "ready"
+                                     :else "pending")
+                         :message (when (.-error this)
+                                    (.-message (.-error this)))
                          :processor processor-name
                          :channels (.-channels this)
                          :sampleRate (.-sample-rate this)
@@ -511,9 +541,14 @@
                          :droppedEvents (.-dropped-events this)
                          ;; The lane curves this runtime owns, by name and in
                          ;; the order they were published, plus any a budget
-                         ;; refused: a page can see what it has been given.
-                         :lanes (.slice (.-lane-names this) 0 (.-lane-count this))
-                         :droppedLanes (.-lane-dropped this)
+                         ;; refused: a page can see what it has been given. A node
+                         ;; whose constructor threw has none of this set, so the
+                         ;; *status* must not dereference it -- the error report
+                         ;; is exactly when the page needs an answer.
+                         :lanes (if (.-lane-names this)
+                                  (.slice (.-lane-names this) 0 (.-lane-count this))
+                                  #js [])
+                         :droppedLanes (or (.-lane-dropped this) 0)
                          ;; Which controls an AudioParam can drive, and in what
                          ;; scope: a control the description does not declare as a
                          ;; parameter is listed as unknown instead of being
@@ -524,8 +559,8 @@
         ;; the other, which is how a producer that is not the page itself -- a
         ;; worker tracking its own clock -- delivers events.
         "connect"
-        (let [port (aget (.-ports data) 0)]
-          (set! (.-onmessage port) (fn [message] (handle-message! this (.-data message))))
+        (let [port (aget (.-ports event) 0)]
+          (set! (.-onmessage port) (fn [message] (handle-message! this message)))
           (set! (.-event-port this) port))
 
         (post! this #js {:type "error"
@@ -536,15 +571,21 @@
 ;; ---------------------------------------------------------------------------
 
 (defn count-block!
-  "Account for one rendered block, and report on the interval.
+  "Account for one rendered block, and -- only in diagnostic mode -- report.
 
   Kept out of the render functions so the measured window is the pool's render
-  and nothing else."
+  and nothing else. The counters are primitives updated in place, so a block
+  allocates nothing; the periodic `report!` allocates a message, so it runs only
+  when the page asked for diagnostics (`debugReports`) and never on a default
+  node's audio path. Everything `report!` carries is still available on demand
+  through the `report`/`stats`/`voice-snapshot` messages, which a page sends at a
+  suspend frame ([`TRAPS.md`](../../../TRAPS.md) `T31`)."
   [^js this frames]
   (let [blocks (inc (.-blocks this))]
     (set! (.-blocks this) blocks)
     (set! (.-frames this) (+ (.-frames this) frames))
-    (when (zero? (mod blocks report-interval))
+    (when (and (.-debug-reports this)
+               (zero? (mod blocks report-interval)))
       (report! this))))
 
 (defn- apply-parameters!
@@ -670,10 +711,13 @@
             voice-pool (.-pool this)
             pool-channels (min (.-channels this) channel-count)
             base js/currentFrame]
-        (apply-parameters! this parameters)
-        ;; Only with a pool to restore *into*: a `destroy` message clears it, and
-        ;; the node's remaining blocks are silence rather than an error.
-        (when voice-pool (restore-lanes! this))
+        ;; Only with a pool: a `destroy` message clears it, and the node's
+        ;; remaining blocks are silence rather than an error -- so neither
+        ;; `apply-parameters!` (which dereferences the pool) nor a lane restore
+        ;; may run without one.
+        (when voice-pool
+          (apply-parameters! this parameters)
+          (restore-lanes! this))
         (cond
           (or (not voice-pool) (zero? pool-channels) (zero? frames))
           (do (dotimes [channel channel-count]
@@ -730,6 +774,10 @@
   Public because the class body is opaque to clj-kondo, and because writing the
   parsing out here keeps the class to what only a class can express."
   [^js this ^js options]
+  ;; Install the port handler *before* parsing: a constructor that throws must
+  ;; still answer a `status` (with "error") rather than going silent, and the
+  ;; class constructor's catch cannot install it after `set-up!` throws.
+  (set! (.-onmessage (.-port this)) (fn [event] (handle-message! this event)))
   (let [processor-options (or (.-processorOptions options) #js {})
         text (required (aget processor-options "config")
                        "processorOptions.config is missing")
@@ -801,8 +849,9 @@
     (set! (.-unknown-parameters this) @unknown)
     (set! (.-parameter-report this)
           (into {} (map (clojure.core/fn [name]
-                          [name (or (pr-str (pool/parameter-slot voice-pool name))
-                                    :unknown)])
+                          [name (if-let [slot (pool/parameter-slot voice-pool name)]
+                                  (pr-str slot)
+                                  :unknown)])
                         control-names)))
     (set! (.-event-capacity this) event-capacity)
     (set! (.-event-frames this) (js/Float64Array. event-capacity))
@@ -818,14 +867,15 @@
     ;; from when a sample lands a few frames early. It allocates, so it is not
     ;; something the audio path does by default.
     (set! (.-debug-segments this) (boolean (aget processor-options "debugSegments")))
+    ;; The periodic report allocates a message, so it is opt-in too: a default
+    ;; node's audio path updates counters only.
+    (set! (.-debug-reports this) (boolean (aget processor-options "debugReports")))
     (set! (.-segments this) (js/Array.))
     (set! (.-frame this) 0)
     (set! (.-blocks this) 0)
     (set! (.-frames this) 0)
     (set! (.-render-ms-total this) 0)
     (set! (.-ready this) true)
-    (set! (.-onmessage (.-port this))
-          (fn [event] (handle-message! this (.-data event))))
     voice-pool))
 
 (def PoolProcessor

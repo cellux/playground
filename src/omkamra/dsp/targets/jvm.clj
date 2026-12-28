@@ -930,10 +930,10 @@
                          :actual (class lanes)})))
       (let [required (* declared (long (:frame-capacity ir))
                         (long (or (:lane-slots ir) 1)))]
-        (when (< (alength lanes) required)
+        (when (< (real-array-length lanes) required)
           (throw (ex-info "DSP lane region is shorter than the lane layout"
                           {:expected required
-                           :actual (alength lanes)
+                           :actual (real-array-length lanes)
                            :lane-count declared
                            :lane-stride (:frame-capacity ir)}))))))
   lanes)
@@ -956,10 +956,10 @@
                         {:precision (:precision ir)
                          :actual (class shared)})))
       (let [required (* declared (long (:frame-capacity ir)))]
-        (when (< (alength shared) required)
+        (when (< (real-array-length shared) required)
           (throw (ex-info "DSP shared region is shorter than the shared layout"
                           {:expected required
-                           :actual (alength shared)
+                           :actual (real-array-length shared)
                            :shared-count declared
                            :shared-stride (:frame-capacity ir)}))))))
   shared)

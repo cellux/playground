@@ -165,6 +165,63 @@
          (if (js/isFinite (aget source index)) (recur (inc index)) true)
          false))))
 
+#?(:clj
+   (defn contain-channel!
+     "Contain `buffer` in place under the `:sanitize` policy (D39): each sample
+     is clamped to +/- `containment-ceiling` and a non-finite one becomes 0.
+
+     Returns true when a non-finite sample was found. The *bus* path needs this
+     rather than `mix-contained!`: there is no second array to sum into, and the
+     post-mix chain is not reset per voice."
+     [f64? buffer frames]
+     (let [frames (int frames)]
+       (if f64?
+         (let [^doubles buf buffer]
+           (loop [index 0 found? false]
+             (if (< index frames)
+               (let [value (aget buf index)]
+                 (aset-double buf index (contain value))
+                 (recur (inc index) (or found? (not (Double/isFinite value)))))
+               found?)))
+         (let [^floats buf buffer]
+           (loop [index 0 found? false]
+             (if (< index frames)
+               (let [value (double (aget buf index))]
+                 (aset-float buf index (contain value))
+                 (recur (inc index) (or found? (not (Double/isFinite value)))))
+               found?))))))
+   :cljs
+   (defn contain-channel!
+     "Contain `buffer` in place under the `:sanitize` policy (D39): each sample
+     is clamped to +/- `containment-ceiling` and a non-finite one becomes 0.
+
+     Returns true when a non-finite sample was found."
+     [_f64? buffer frames]
+     (loop [index 0 found? false]
+       (if (< index frames)
+         (let [value (aget buffer index)]
+           (aset buffer index (contain value))
+           (recur (inc index) (or found? (not (js/isFinite value)))))
+         found?))))
+
+#?(:clj
+   (defn silence-channel!
+     "Zero every sample of `buffer` in place. The bus `:reset` policy's second
+     half: the chain cannot be reset away from its own feedback, so a runaway
+     block is silenced and the bus instance re-seeded instead."
+     [f64? buffer frames]
+     (let [frames (int frames)]
+       (if f64?
+         (let [^doubles buf buffer]
+           (dotimes [index frames] (aset-double buf index 0.0)))
+         (let [^floats buf buffer]
+           (dotimes [index frames] (aset-float buf index 0.0))))))
+   :cljs
+   (defn silence-channel!
+     "Zero every sample of `buffer` in place."
+     [_f64? buffer frames]
+     (dotimes [index frames] (aset buffer index 0.0))))
+
 (defn mix-block!
   "Sum a voice's rendered scratch into the (mono or planar) `output` under the
   containment policy.

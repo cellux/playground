@@ -489,6 +489,50 @@
                     {:target :js :passed? true})))))))))
 
 ;; ---------------------------------------------------------------------------
+(defn- native-conversion-arm
+  "Run the `:native` `float->int` conversion at `precision` on the JavaScript
+  host and hold it against truncation over the in-range list."
+  [precision]
+  (-> (response-text
+       (str "/omkamra/dsp/harness/testbed/source"
+            "?case=vector-float-to-int-exact&precision=" (name precision)
+            "&float-%3Eint=native"))
+      (.then
+       (clojure.core/fn [source]
+         (-> (browser-host/import-module! source)
+             (.then
+              (clojure.core/fn [module]
+                (let [invoke (gobj/get module "invoke")
+                      inputs (get vectors/float-to-int-native-inputs precision)
+                      truncated (clojure.core/fn [x]
+                                  (let [t (js/Math.trunc x)]
+                                    (if (zero? t) 0.0 t)))
+                      expected (mapv truncated inputs)
+                      actual (mapv (clojure.core/fn [x] (invoke x)) inputs)]
+                  (require! (= expected actual)
+                            (str "the JavaScript host's :native conversion at "
+                                 (name precision) " produced " (pr-str actual)
+                                 " for " (pr-str inputs) ", not "
+                                 (pr-str expected)))
+                  precision))))))))
+
+(defn- native-conversion-js-test
+  "Follow-up 2.4: `:float->int :native` executes on the JavaScript host.
+
+  The Wasm host serves only `:process` entries (D29), so a function case cannot
+  be run there; the JVM test pins the contract and this covers the one browser
+  host that can execute it. The inputs are the in-range list `vectors` declares,
+  because outside the integer range `:native` is host-defined."
+  []
+  (-> (js/Promise.all (clj->js (mapv native-conversion-arm [:f32 :f64])))
+      (.then
+       (clojure.core/fn [rows]
+         {:name "JavaScript native float->int"
+          :passed? true
+          :detail (str "the JavaScript host's :native float->int conversion"
+                       " agreed with truncation on the in-range list at "
+                       (count rows) " precisions")}))))
+
 ;; Matrices
 ;; ---------------------------------------------------------------------------
 
@@ -655,6 +699,28 @@
                    (resolve)))))
        (.postMessage (.-port node) #js {:type "reset"})))))
 
+(defn- worklet-message!
+  "Post `message` to `node`'s port and resolve with the reply whose `type` is
+  `reply-type`.
+
+  `worklet-reset!` is the one reply this page needs too often to spell out; a
+  lifecycle check needs several, and each must wait for *its* reply rather than
+  overwrite the handler for the next."
+  [node message reply-type]
+  (js/Promise.
+   (fn [resolve reject]
+     (let [timeout (js/setTimeout
+                    (fn []
+                      (reject (js/Error. (str "no " reply-type " reply"))))
+                    scope-reply-deadline)]
+       (set! (.-onmessage (.-port node))
+             (fn [event]
+               (let [reply (.-data event)]
+                 (when (= reply-type (.-type reply))
+                   (js/clearTimeout timeout)
+                   (resolve reply)))))
+       (.postMessage (.-port node) message)))))
+
 (defn- transport-test
   "M1's browser transport: a Web Worker posts timestamped events on a
   `MessageChannel` to the AudioWorklet, which buffers them and applies each at
@@ -787,6 +853,20 @@
               :passed? true
               :detail "1.0 up to frame 17, 0.5 after, with a constant input connected"}))))))
 
+(defn- abi-parameter-data
+  "An `AudioWorkletNode`'s `parameterData` from an artifact's ABI: every control
+  at the default the compiler recorded for it.
+
+  A check drives the interface the artifact *declares* rather than a number
+  written into the page, so an artifact whose defaults move moves the check with
+  it."
+  [artifact]
+  (clj->js (into {}
+                 (map (clojure.core/fn [control]
+                        [(clojure.core/name (:name control))
+                         (double (:default control))]))
+                 (:controls (:abi artifact)))))
+
 (defn- audio-worklet-test
   ([] (audio-worklet-test :f32))
   ([precision]
@@ -814,7 +894,7 @@
                                     :channelCountMode "explicit"
                                     :outputChannelCount #js [2]
                                     :processorOptions processor-options
-                                    :parameterData #js {:coefficient 0.5}})
+                                    :parameterData (abi-parameter-data artifact)})
                          oscillator (.createOscillator context)]
                      (.connect node (.-destination context))
                      (.connect oscillator node)
@@ -860,7 +940,7 @@
                             :channelCountMode "explicit"
                             :outputChannelCount #js [2]
                             :processorOptions processor-options
-                            :parameterData #js {:coefficient 0.5}})
+                            :parameterData (abi-parameter-data artifact)})
                  oscillator (.createOscillator context)]
              (.connect node (.-destination context))
              (.connect oscillator node)
@@ -2436,7 +2516,10 @@
                    events parameter debug-segments extra-messages]
             :or {processor-name "omkamra-dsp-pool"
                  events pool-worklet-events}}]
-  (let [processor-options (clj->js (cond-> {:config config}
+  ;; `debugReports` because the check reads the scope's counters and voice count,
+  ;; which the runtime posts only in diagnostic mode: the default audio path
+  ;; allocates nothing (1.3).
+  (let [processor-options (clj->js (cond-> {:config config :debugReports true}
                                      (= :wasm target)
                                      (assoc :kernelBytes kernel-bytes)
                                      debug-segments
@@ -2704,12 +2787,12 @@
                  :processor-name (str "omkamra-dsp-pool-" (name target))
                  :kernel-id kernel-id
                  :kernel-source kernel-source
-                 ;; The description's defaults, so an untouched AudioParam starts
-                 ;; where the voice's parameter starts rather than at zero.
+                 ;; The description's declarations, so an untouched AudioParam
+                 ;; starts where the voice's parameter starts rather than at
+                 ;; zero -- and carries the range the description declared.
                  :parameter-defaults (into {}
                                            (map (clojure.core/fn [[name slot]]
-                                                  [(clojure.core/name name)
-                                                   (:default slot)]))
+                                                  [(clojure.core/name name) slot]))
                                            (:parameters runtime))})]
     (-> (.addModule (.-audioWorklet context) "/omkamra/dsp/pool-worklet/main.js")
         (.then (clojure.core/fn [_]
@@ -3411,6 +3494,112 @@
                        " voice freed from its own :activity and the runtime"
                        " owning one curve per scope")}))))
 
+;; --- Follow-up 2.2: one lane past the runtime's budget ---------------------
+
+(def ^:private pool-lane-budget-capacity 16)
+
+(defn- pool-lane-budget-messages
+  "`count` distinct per-voice lane messages; one more than the runtime's budget
+  is one message too many."
+  [count]
+  (let [curve (js/Float32Array. (clj->js (pool-region-curve 0.001)))]
+    (vec (map (clojure.core/fn [voice]
+                (clj->js {:type "set-lane" :lane "voice-amount"
+                          :scope "voice" :index voice :values curve}))
+              (range count)))))
+
+(defn- pool-lane-budget-arm
+  "Publish one lane more than the runtime consumes and report the status.
+
+  The extra lane is posted before the (empty) event barrier, and the status that
+  resolves that barrier is answered after it -- in port order -- so
+  `droppedLanes` is the runtime's answer to the overrun."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/pool-controls-bundle"
+                              query))
+              (if (= :js target)
+                (response-text "/omkamra/dsp/harness/testbed/pool-controls-source")
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 context (js/OfflineAudioContext. channels pool-worklet-total 44100)
+                 kernel-id "__omkamra_pool_lane_budget_kernel"
+                 config (pool-worklet-config target bundle kernel-id)
+                 prepared (case target
+                            :js (browser-host/add-module-text!
+                                 context
+                                 (browser-host/kernel-registration-module
+                                  {:kernel-id kernel-id
+                                   :kernel-source kernel-source}))
+                            :wasm (browser-host/assemble-wasm! (:wat bundle)))]
+             (-> (js/Promise.all
+                  #js [prepared
+                       (.addModule (.-audioWorklet context)
+                                   "/omkamra/dsp/pool-worklet/main.js")])
+                 (.then
+                  (clojure.core/fn [[kernel-bytes _]]
+                    (-> (pool-worklet-render!
+                         context
+                         {:config config
+                          :channel-count channels
+                          :kernel-bytes kernel-bytes
+                          :target target
+                          ;; Non-empty: an empty timeline makes the event
+                          ;; barrier resolve on the *first* status, before the
+                          ;; lanes have been processed.
+                          :events pool-split-timeline
+                          :extra-messages
+                          (pool-lane-budget-messages
+                           (inc pool-lane-budget-capacity))})
+                        (.then
+                         (clojure.core/fn [{:keys [failures lanes dropped-lanes]}]
+                           {:target target
+                            :failures (or failures [])
+                            :lanes (vec (sort lanes))
+                            :dropped-lanes dropped-lanes}))))))))))))
+
+(defn- pool-lane-budget-test
+  "Follow-up 2.2: publishing past the runtime's lane budget is a *counted* drop,
+  not a message posted on the audio thread."
+  []
+  (-> (js/Promise.all
+       #js [(-> (pool-lane-budget-arm :js)
+                (.catch (clojure.core/fn [error]
+                          {:target :js
+                           :error (str error " | " (.-stack error))})))
+            (-> (pool-lane-budget-arm :wasm)
+                (.catch (clojure.core/fn [error]
+                          {:target :wasm
+                           :error (str error " | " (.-stack error))})))])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target error failures lanes dropped-lanes]} rows]
+           (require! (nil? error)
+                     (str "the " (name target) " lane-budget pool worklet threw: "
+                          error))
+           (require! (empty? failures)
+                     (str "the " (name target) " pool worklet posted "
+                          (pr-str failures) " when one lane was published past"
+                          " its budget; the drop must be counted in `status`,"
+                          " not posted on the audio thread"))
+           (require! (= pool-lane-budget-capacity (count lanes))
+                     (str "the " (name target) " pool worklet owns "
+                          (count lanes) " lane curves, not "
+                          pool-lane-budget-capacity))
+           (require! (= 1 dropped-lanes)
+                     (str "the " (name target) " pool worklet dropped "
+                          dropped-lanes " lanes, not 1")))
+         {:name "pool worklet lane budget"
+          :passed? true
+          :detail (str "JavaScript and Wasm pools each owned "
+                       pool-lane-budget-capacity " lane curves and counted the"
+                       " next one as dropped, with no message posted on the"
+                       " audio thread")}))))
+
 ;; --- C6: the pool worklet's lifecycle messages -----------------------------
 ;;
 ;; An offline render's message loop stops with the render, so `voice-snapshot`,
@@ -3422,16 +3611,19 @@
 
 (def ^:private pool-lifecycle-total 2048)
 (def ^:private pool-lifecycle-frame 1280)
+(def ^:private pool-lifecycle-survival-frame 1536)
 
 (defn- pool-lifecycle-render!
-  "Render a pool worklet, run `action` at `suspend-frame`, and return the
-  rendered channels, the action's result, and any failures.
+  "Render a pool worklet, run each `:suspends` action at its frame, and return the
+  rendered channels, the actions' results, and any failures.
 
-  `action` is called with the node and an `await` function -- `(await pred label)`
-  resolves with the next port message matching `pred`, or rejects after the scope
-  deadline -- so it can post a message and wait for the reply before resuming."
+  Each entry of `:suspends` is `{:frame f :action fn}`; `action` is called with
+  the node and an `await` function -- `(await pred label)` resolves with the next
+  port message matching `pred`, or rejects after the scope deadline -- so it can
+  post a message and wait for the reply before resuming. Every suspension is
+  scheduled before rendering starts, so one render can be asked several questions."
   [context {:keys [config channel-count kernel-bytes target processor-name
-                   events suspend-frame action]
+                   events suspends]
             :or {processor-name "omkamra-dsp-pool"}}]
   (let [processor-options (clj->js (cond-> {:config config}
                                      (= :wasm target)
@@ -3489,20 +3681,22 @@
                "the timeline")
         (.then
          (clojure.core/fn [_]
-           (let [suspension (.suspend context (/ suspend-frame (.-sampleRate context)))
-                 started (.startRendering context)]
-             (-> suspension
-                 (.then
-                  (clojure.core/fn [_]
-                    (-> (action node await)
-                        (.then
-                         (clojure.core/fn [result]
-                           (swap! outcome merge result)
-                           (.resume context))))))
-                 (.catch
-                  (clojure.core/fn [error]
-                    (swap! failures conj (str "lifecycle action: " error))
-                    (.resume context))))
+           (let [started (.startRendering context)]
+             ;; Schedule every suspension before the render starts: each action
+             ;; posts its questions, waits for the replies, then resumes.
+             (doseq [{:keys [frame action]} suspends]
+               (-> (.suspend context (/ frame (.-sampleRate context)))
+                   (.then
+                    (clojure.core/fn [_]
+                      (-> (action node await)
+                          (.then
+                           (clojure.core/fn [result]
+                             (swap! outcome merge result)
+                             (.resume context)))
+                          (.catch
+                           (clojure.core/fn [error]
+                             (swap! failures conj (str "lifecycle action: " error))
+                             (.resume context))))))))
              (-> started
                  (.then
                   (clojure.core/fn [buffer]
@@ -3555,9 +3749,31 @@
                                       :reset? true
                                       :destroy? true}))))))))))))))))
 
+(defn- pool-lifecycle-survival-action
+  "After a `destroy`, exercise the messages that would reach the cleared pool and
+  ask the scope a `status`.
+
+  A node that kept serving a destroyed pool would answer `ready`; one whose
+  handler threw on the nil pool answers `error` (or, worse, goes silent). A node
+  that ended cleanly answers `destroyed`, and the `set-parameter`/`report`/`reset`
+  messages before the status -- each of which would dereference the pool -- must
+  not make it throw (follow-up 2.1). This is what makes the destroy guard
+  observable when silence alone cannot."
+  [node await]
+  (doseq [message [#js {:type "set-parameter" :name "amount" :value 1.0}
+                   #js {:type "report"}
+                   #js {:type "reset"}]]
+    (.postMessage (.-port node) message))
+  (.postMessage (.-port node) #js {:type "status"})
+  (-> (await (clojure.core/fn [message]
+               (#{"destroyed" "ready" "pending" "error"} (.-type message)))
+             "the status reply after destroy")
+      (.then (clojure.core/fn [message]
+               {:alive (.-type message)}))))
+
 (defn- pool-lifecycle-arm
   "Render the pool worklet for `target`, run the lifecycle action at the suspend
-  frame, and report."
+  frame and the survival action after it, and report."
   [target]
   (let [query (str "?target=" (name target) "&precision=f32")]
     (-> (js/Promise.all
@@ -3595,8 +3811,10 @@
                           :kernel-bytes kernel-bytes
                           :target target
                           :events events
-                          :suspend-frame pool-lifecycle-frame
-                          :action pool-lifecycle-action})
+                          :suspends [{:frame pool-lifecycle-frame
+                                      :action pool-lifecycle-action}
+                                     {:frame pool-lifecycle-survival-frame
+                                      :action pool-lifecycle-survival-action}]})
                         (.then
                          (clojure.core/fn [{:keys [rendered failures outcome]}]
                            (let [channel0 (first rendered)
@@ -3650,6 +3868,12 @@
                           " silence before the reset (before-silent "
                           before-silent? ") or sound after it (after-silent "
                           after-silent? ")"))
+           (require! (= "destroyed" (:alive outcome))
+                     (str "the " (name target) " lifecycle pool worklet did not"
+                          " answer a status with \"destroyed\" after destroy: "
+                          (pr-str (:alive outcome))
+                          " -- a crash on the cleared pool leaves the node in"
+                          " error, and an unguarded pool call leaves it crashed"))
            (require! (= frames pool-lifecycle-total)
                      (str "the " (name target) " lifecycle pool worklet rendered "
                           frames " frames, not " pool-lifecycle-total)))
@@ -3659,6 +3883,345 @@
                        " voices), stats, reset (0 voices), and destroy at frame "
                        pool-lifecycle-frame ", and the frames after the reset"
                        " were silence")}))))
+
+;; --- Follow-up 1.1 / 1.3: the pool worklet's `connect`, and no default reports --
+
+(def ^:private pool-connect-frame 128)
+(def ^:private pool-connect-total 4352)
+
+(defn- pool-connect-arm
+  "Connect a `MessageChannel` to a pool worklet node and post a note over it.
+
+  The `connect` message transfers one end of the channel; the runtime keeps the
+  other and treats what arrives on it as messages. If `connect` read the *message
+  data* instead of the event, `(.-ports data)` is `undefined` and the transferred
+  port is never wired -- so the note posted over it reaches nothing and the block
+  after the suspend is silent.
+
+  The node is built *without* `debugReports`, so the check also confirms a default
+  node posts no periodic `report` (follow-up 1.3)."
+  [target]
+  (let [query (str "?target=" (name target) "&precision=f32")]
+    (-> (js/Promise.all
+         #js [(fetch-edn (str "/omkamra/dsp/harness/testbed/pool-worklet-bundle"
+                              query))
+              (if (= :js target)
+                (response-text "/omkamra/dsp/harness/testbed/pool-worklet-source")
+                (js/Promise.resolve nil))])
+        (.then
+         (clojure.core/fn [[bundle kernel-source]]
+           (let [abi (:abi bundle)
+                 channels (or (get-in abi [:channels :count]) 1)
+                 context (js/OfflineAudioContext. channels pool-connect-total 44100)
+                 kernel-id "__omkamra_pool_connect_kernel"
+                 config (pool-worklet-config target bundle kernel-id)
+                 prepared (case target
+                            :wasm (browser-host/assemble-wasm! (:wat bundle))
+                            :js (browser-host/add-module-text!
+                                 context
+                                 (browser-host/kernel-registration-module
+                                  {:kernel-id kernel-id
+                                   :kernel-source kernel-source})))]
+             (-> (js/Promise.all
+                  #js [prepared
+                       (.addModule (.-audioWorklet context)
+                                   "/omkamra/dsp/pool-worklet/main.js")])
+                 (.then
+                  (clojure.core/fn [[kernel-bytes _]]
+                    (let [options (clj->js (cond-> {:config config}
+                                             (= :wasm target)
+                                             (assoc :kernelBytes kernel-bytes)))
+                          node (js/AudioWorkletNode.
+                                context "omkamra-dsp-pool"
+                                #js {:numberOfInputs 0
+                                     :numberOfOutputs 1
+                                     :channelCount channels
+                                     :channelCountMode "explicit"
+                                     :outputChannelCount #js [channels]
+                                     :processorOptions options})
+                          failures (atom [])
+                          reports (atom 0)
+                          channel (js/MessageChannel.)
+                          note-posted (js/Promise.
+                                       (clojure.core/fn [resolve]
+                                         (-> (.suspend
+                                              context
+                                              (/ pool-connect-frame
+                                                 (.-sampleRate context)))
+                                             (.then
+                                              (clojure.core/fn [_]
+                                                (.postMessage (.-port1 channel)
+                                                              #js {:type "note-on"
+                                                                   :note 69
+                                                                   :velocity 1.0})
+                                                (js/setTimeout
+                                                 (clojure.core/fn []
+                                                   (.resume context)
+                                                   (resolve))
+                                                 50))))))]
+                      (set! (.-onmessage (.-port node))
+                            (clojure.core/fn [event]
+                              (when (= "report" (.-type (.-data event)))
+                                (swap! reports inc))))
+                      (set! (.-onprocessorerror node)
+                            (clojure.core/fn [_]
+                              (swap! failures conj "the scope raised processorerror")))
+                      (.connect node (.-destination context))
+                      (.postMessage (.-port node) #js {:type "connect"}
+                                    #js [(.-port2 channel)])
+                      (-> (js/Promise.all
+                           #js [note-posted (.startRendering context)])
+                          (.then
+                           (clojure.core/fn [[_ buffer]]
+                             (let [data (real->vector (.getChannelData buffer 0))]
+                               {:target target
+                                :rendered data
+                                :failures @failures
+                                :reports @reports}))))))))))))))
+
+(defn- pool-connect-test
+  "Follow-up 1.1: the pool worklet's `connect` must wire the transferred port,
+  and 1.3: a default node must not post periodic reports."
+  []
+  (-> (js/Promise.all
+       #js [(-> (pool-connect-arm :js)
+                (.catch (clojure.core/fn [error]
+                          {:target :js
+                           :error (str error " | " (.-stack error))})))
+            (-> (pool-connect-arm :wasm)
+                (.catch (clojure.core/fn [error]
+                          {:target :wasm
+                           :error (str error " | " (.-stack error))})))])
+      (.then
+       (clojure.core/fn [rows]
+         (doseq [{:keys [target error rendered failures reports]} rows]
+           (require! (nil? error)
+                     (str "the " (name target) " connect pool worklet threw: " error))
+           (require! (empty? failures)
+                     (str "the " (name target) " connect pool worklet reported: "
+                          (pr-str failures)))
+           (require! (every? zero? (subvec rendered 0 pool-connect-frame))
+                     (str "the " (name target) " connect pool worklet sounded"
+                          " before the note was posted over the channel"))
+           (require! (some (clojure.core/fn [sample] (not (zero? sample)))
+                           (subvec rendered pool-connect-frame pool-connect-total))
+                     (str "the " (name target) " connect pool worklet was silent"
+                          " after a note posted over the MessageChannel -- the"
+                          " transferred port was not wired"))
+           (require! (zero? reports)
+                     (str "the " (name target) " default pool worklet posted "
+                          reports " periodic report(s); a node without"
+                          " debugReports must keep its audio path allocation-free")))
+         {:name "pool worklet connect"
+          :passed? true
+          :detail (str "JavaScript and Wasm pool nodes took a note over a"
+                       " connected MessageChannel (silent before the suspend,"
+                       " sounding after it) and posted no periodic reports")}))))
+
+;; --- Follow-up 1.4: pool worklet `status` honesty --------------------------
+
+(defn- pool-status-error-arm
+  "Build a pool worklet node with no processor options and report what its
+  `status` says.
+
+  The constructor's own error is the first message it posts and the `status`
+  reply is the next; waiting for the error first is what makes this a check on
+  the status handler, which must answer `error` -- and must exist at all, which it
+  only does because it is installed before the options are parsed (follow-up 1.4)."
+  []
+  (let [context (js/OfflineAudioContext. 1 128 44100)]
+    (-> (.addModule (.-audioWorklet context) "/omkamra/dsp/pool-worklet/main.js")
+        (.then
+         (clojure.core/fn [_]
+           (let [node (js/AudioWorkletNode.
+                       context "omkamra-dsp-pool"
+                       #js {:numberOfInputs 0
+                            :numberOfOutputs 1
+                            :channelCount 1
+                            :channelCountMode "explicit"
+                            :outputChannelCount #js [1]
+                            :processorOptions #js {}})
+                 posted (js/Promise.
+                         (clojure.core/fn [resolve reject]
+                           (let [timer (js/setTimeout
+                                        (clojure.core/fn []
+                                          (reject (js/Error.
+                                                   "the constructor posted nothing")))
+                                        scope-reply-deadline)]
+                             (set! (.-onmessage (.-port node))
+                                   (clojure.core/fn [event]
+                                     (js/clearTimeout timer)
+                                     (resolve (.-data event)))))))]
+             (.connect node (.-destination context))
+             (-> posted
+                 (.then
+                  (clojure.core/fn [constructor-message]
+                    (let [reply (js/Promise.
+                                 (clojure.core/fn [resolve reject]
+                                   (let [timer (js/setTimeout
+                                                (clojure.core/fn []
+                                                  (reject (js/Error.
+                                                           "the status reply never came")))
+                                                scope-reply-deadline)]
+                                     (set! (.-onmessage (.-port node))
+                                           (clojure.core/fn [event]
+                                             (js/clearTimeout timer)
+                                             (resolve (.-data event)))))))]
+                      (.postMessage (.-port node) #js {:type "status"})
+                      (.then reply
+                             (clojure.core/fn [message]
+                               {:posted (.-type constructor-message)
+                                :status (.-type message)}))))))))))))
+
+(defn- pool-status-error-test
+  "Follow-up 1.4: a pool worklet whose construction failed answers `status` with
+  `error`, not with silence or an unconditional `ready`."
+  []
+  (-> (pool-status-error-arm)
+      (.then
+       (clojure.core/fn [{:keys [posted status]}]
+         (require! (= "error" posted)
+                   (str "a pool worklet built without processor options reported "
+                        (pr-str posted) " from its constructor, not an error"))
+         (require! (= "error" status)
+                   (str "a pool worklet built without processor options answered"
+                        " a status with " (pr-str status) ", not \"error\""))
+         {:name "pool worklet status"
+          :passed? true
+          :detail (str "a pool worklet without processor options posted its"
+                       " constructor error and answered status \"error\"")}))))
+
+(defn- wasm-status-error-test
+  "Follow-up 1.6: a Wasm adapter whose construction failed posts an error and
+  answers `status` with `error` (not `pending` forever, and not nothing)."
+  []
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/worklet-artifact?target=wasm&precision=f32")
+      (.then
+       (clojure.core/fn [artifact]
+         (let [context (js/OfflineAudioContext. 1 128 44100)]
+           (-> (browser-host/install-worklet!
+                context artifact
+                {:base-url "/omkamra/dsp/harness/testbed/worklet-base-wasm"
+                 :processor-name "omkamra-dsp-wasm-status"})
+               (.then
+                (clojure.core/fn [{:keys [processor-name]}]
+                  (let [node (js/AudioWorkletNode.
+                              context processor-name
+                              #js {:numberOfInputs 1
+                                   :numberOfOutputs 1
+                                   :channelCount 1
+                                   :channelCountMode "explicit"
+                                   :outputChannelCount #js [1]
+                                   :processorOptions #js {}})
+                        posted (js/Promise.
+                                (clojure.core/fn [resolve reject]
+                                  (let [timer (js/setTimeout
+                                               (clojure.core/fn []
+                                                 (reject (js/Error.
+                                                          "the constructor posted nothing")))
+                                               scope-reply-deadline)]
+                                    (set! (.-onmessage (.-port node))
+                                          (clojure.core/fn [event]
+                                            (js/clearTimeout timer)
+                                            (resolve (.-data event)))))))]
+                    (.connect node (.-destination context))
+                    (-> posted
+                        (.then
+                         (clojure.core/fn [constructor-message]
+                           (let [reply (js/Promise.
+                                        (clojure.core/fn [resolve reject]
+                                          (let [timer (js/setTimeout
+                                                       (clojure.core/fn []
+                                                         (reject (js/Error.
+                                                                  "the status reply never came")))
+                                                       scope-reply-deadline)]
+                                            (set! (.-onmessage (.-port node))
+                                                  (clojure.core/fn [event]
+                                                    (js/clearTimeout timer)
+                                                    (resolve (.-data event)))))))]
+                             (.postMessage (.-port node) #js {:type "status"})
+                             (.then reply
+                                    (clojure.core/fn [message]
+                                      {:posted (.-type constructor-message)
+                                       :status (.-type message)})))))))))))))
+      (.then
+       (clojure.core/fn [{:keys [posted status]}]
+         (require! (= "error" posted)
+                   (str "a Wasm worklet built without processor options reported "
+                        (pr-str posted) " from its constructor, not an error"))
+         (require! (= "error" status)
+                   (str "a Wasm worklet built without processor options answered"
+                        " a status with " (pr-str status) ", not \"error\""))
+         {:name "Wasm worklet status"
+          :passed? true
+          :detail (str "a Wasm worklet without processor options posted its"
+                       " constructor error and answered status \"error\"")}))))
+
+;; --- Follow-up 1.5: the per-voice adapter with a disconnected input --------
+
+(defn- js-disconnected-input-test
+  "Follow-up 1.5: event splitting with `inputChannels > 0` and a *disconnected*
+  input (`inputs[0] = []`) must not throw on the audio thread.
+
+  Web Audio hands an empty `inputs[0]` once nothing is connected, and the
+  splitting path indexed it as a buffer; the fix treats the block as silent. The
+  event is queued and `events-done` sent so the next block takes the splitting
+  path."
+  []
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/gain-worklet-artifact")
+      (.then
+       (clojure.core/fn [artifact]
+         (let [context (js/OfflineAudioContext. 1 256 44100)]
+           (-> (browser-host/install-worklet!
+                context artifact
+                {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                 :processor-name "omkamra-dsp-disconnected"
+                 :kernel-source (:source artifact)})
+               (.then
+                (clojure.core/fn [{:keys [processor-name processor-options]}]
+                  (let [node (js/AudioWorkletNode.
+                              context processor-name
+                              #js {:numberOfInputs 1
+                                   :numberOfOutputs 1
+                                   :channelCount 1
+                                   :channelCountMode "explicit"
+                                   :outputChannelCount #js [1]
+                                   :processorOptions processor-options})
+                        failures (atom [])]
+                    (.connect node (.-destination context))
+                    (set! (.-onprocessorerror node)
+                          (clojure.core/fn [_]
+                            (swap! failures conj "the scope raised processorerror")))
+                    (.postMessage (.-port node)
+                                  #js {:frame 0 :name "amount" :value 0.25})
+                    (.postMessage (.-port node) #js {:type "events-done"})
+                    (-> (.startRendering context)
+                        (.then
+                         (clojure.core/fn [buffer]
+                           (let [data (real->vector (.getChannelData buffer 0))]
+                             {:silent? (every? zero? data)
+                              :failures @failures
+                              :frames (count data)})))))))))))))
+
+(defn- js-disconnected-input-check
+  "Follow-up 1.5's check."
+  []
+  (-> (js-disconnected-input-test)
+      (.then
+       (clojure.core/fn [{:keys [silent? failures frames]}]
+         (require! (empty? failures)
+                   (str "a JavaScript worklet with a disconnected input reported: "
+                        (pr-str failures)))
+         (require! silent?
+                   "a JavaScript worklet with a disconnected input did not render silence")
+         (require! (= frames 256)
+                   (str "the disconnected-input worklet rendered " frames
+                        " frames, not 256"))
+         {:name "JavaScript worklet disconnected input"
+          :passed? true
+          :detail (str "a JavaScript worklet with inputChannels 1, a disconnected"
+                       " inputs[0] and a queued event rendered 256 frames of"
+                       " silence without a processorerror")}))))
 
 (defn- check-fused-reference
   "Compare a fused reference-voice pool against the *plain* pool on the same
@@ -4622,6 +5185,169 @@
                               " 1.0 after it, so the latched event set was"
                               " cleared")})))))))
 
+;; --- Follow-up 2.2: the description's declared range, and the js lifecycle ---
+
+(defn- quiet!
+  "Post `message` and resolve true when *no* reply arrives within `ms`.
+
+  The post-destroy `init`/`reset` are no-ops, so a page that asks for them gets
+  nothing back; a node that still answered would be one that had not really
+  ended (follow-up 1.4)."
+  [node message ms]
+  (js/Promise.
+   (clojure.core/fn [resolve]
+     (let [timer (js/setTimeout (clojure.core/fn [] (resolve true)) ms)]
+       (set! (.-onmessage (.-port node))
+             (clojure.core/fn [_]
+               (js/clearTimeout timer)
+               (resolve false)))
+       (.postMessage (.-port node) message)))))
+
+(defn- javascript-worklet-parameters-and-lifecycle-test
+  "Follow-up 2.2: the shim's descriptors carry the *description's* declared
+  default and range, the adapter's control defaults agree, and the JavaScript
+  adapter's `init`/`destroy` handlers answer.
+
+  The one-pole artifact declares `coefficient`, and the page supplies a
+  declaration whose default (0.25) and range (0..1) differ from the ABI's (0.5,
+  none), so the node's own AudioParam must show the declaration. The lifecycle
+  then has to answer `init`, answer `destroy`, and report `destroyed` -- not the
+  `pending` a cleared `ready` flag alone would give -- on a status afterwards."
+  []
+  (-> (fetch-edn
+       "/omkamra/dsp/harness/testbed/worklet-artifact?target=js&precision=f32")
+      (.then
+       (clojure.core/fn [artifact]
+         (let [defaults {"coefficient" {:default 0.25 :min 0.0 :max 1.0}}
+               context (js/OfflineAudioContext. 1 128 44100)]
+           (-> (browser-host/install-worklet!
+                context artifact
+                {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                 :processor-name "omkamra-dsp-parameters"
+                 :kernel-source (:source artifact)
+                 :parameter-defaults defaults})
+               (.then
+                (clojure.core/fn [{:keys [processor-name processor-options]}]
+                  (let [node (js/AudioWorkletNode.
+                              context processor-name
+                              #js {:numberOfInputs 1
+                                   :numberOfOutputs 1
+                                   :channelCount 1
+                                   :channelCountMode "explicit"
+                                   :outputChannelCount #js [1]
+                                   :processorOptions processor-options})
+                        parameter (.get (.-parameters node) "coefficient")
+                        control-defaults (js->clj
+                                          (aget processor-options
+                                                "controlDefaults"))]
+                    (.connect node (.-destination context))
+                    (require! (= 0.25 (.-value parameter))
+                              (str "the coefficient AudioParam's default should"
+                                   " be the description's 0.25, not "
+                                   (.-value parameter)))
+                    (require! (= 0.0 (.-minValue parameter))
+                              (str "the coefficient AudioParam's minimum should"
+                                   " be the description's 0, not "
+                                   (.-minValue parameter)))
+                    (require! (= 1.0 (.-maxValue parameter))
+                              (str "the coefficient AudioParam's maximum should"
+                                   " be the description's 1, not "
+                                   (.-maxValue parameter)))
+                    (require! (= [0.25] control-defaults)
+                              (str "the adapter's control defaults should be"
+                                   " the description's [0.25], not "
+                                   (pr-str control-defaults)))
+                    (-> (worklet-ready node)
+                        (.then
+                         (clojure.core/fn [_]
+                           (worklet-message! node #js {:type "init"} "init")))
+                        (.then
+                         (clojure.core/fn [_]
+                           (worklet-message! node #js {:type "destroy"}
+                                             "destroyed")))
+                        (.then
+                         (clojure.core/fn [_]
+                           (worklet-message! node #js {:type "status"}
+                                             "destroyed")))
+                        (.then
+                         (clojure.core/fn [_]
+                           (quiet! node #js {:type "reset"} 250)))
+                        (.then
+                         (clojure.core/fn [quiet-reset]
+                           (-> (quiet! node #js {:type "init"} 250)
+                               (.then (clojure.core/fn [quiet-init]
+                                        [quiet-reset quiet-init])))))
+                        (.then
+                         (clojure.core/fn [[quiet-reset quiet-init]]
+                           (require! (and quiet-reset quiet-init)
+                                     (str "a destroyed adapter answered a"
+                                          " post-destroy reset (" quiet-reset
+                                          ") or init (" quiet-init
+                                          "); both must be no-ops"))
+                           {:name "JavaScript worklet parameters and lifecycle"
+                            :passed? true
+                            :detail (str "the coefficient AudioParam was the"
+                                         " description's 0.25 over 0..1, the"
+                                         " adapter's control default agreed, and"
+                                         " init, destroy, a status afterwards, and"
+                                         " post-destroy reset/init silence each"
+                                         " behaved as documented")}))))))))))))
+
+(defn- stereo-events-test
+  "Follow-up 2.4: event splitting stages every channel, not only a mono one.
+
+  `follow-amount-stereo` puts the `amount` control on both output planes, so an
+  event at frame 17 must step *both* planes there. The split path used to be
+  guarded to one channel, which left a stereo node applying its events at the
+  block boundary instead of at the event's frame."
+  []
+  (-> (fetch-edn "/omkamra/dsp/harness/testbed/stereo-transport-artifact")
+      (.then
+       (clojure.core/fn [artifact]
+         (let [context (js/OfflineAudioContext. 2 256 44100)]
+           (-> (browser-host/install-worklet!
+                context artifact
+                {:base-url "/omkamra/dsp/harness/testbed/worklet-base-js"
+                 :processor-name "omkamra-dsp-stereo-events"
+                 :kernel-source (:source artifact)})
+               (.then
+                (clojure.core/fn [{:keys [processor-name processor-options]}]
+                  (let [node (js/AudioWorkletNode.
+                              context processor-name
+                              #js {:numberOfInputs 0
+                                   :numberOfOutputs 1
+                                   :channelCount 2
+                                   :channelCountMode "explicit"
+                                   :outputChannelCount #js [2]
+                                   :processorOptions processor-options})]
+                    (.connect node (.-destination context))
+                    (.postMessage (.-port node)
+                                  #js {:frame 17 :name "amount" :value 0.25})
+                    (-> (worklet-message! node #js {:type "events-done"}
+                                          "events-ready")
+                        (.then (clojure.core/fn [_]
+                                 (.startRendering context)))))))))))
+      (.then
+       (clojure.core/fn [buffer]
+         (let [left (.getChannelData buffer 0)
+               right (.getChannelData buffer 1)
+               close? (clojure.core/fn [data expected index]
+                        (< (js/Math.abs (- (aget data index) expected)) 1.0e-6))
+               at (clojure.core/fn [data expected from to]
+                    (every? (clojure.core/fn [index]
+                              (close? data expected index))
+                            (range from to)))]
+           (require! (and (at left 0.0 0 17) (at left 0.25 17 256)
+                          (at right 0.0 0 17) (at right 0.25 17 256))
+                     (str "the stereo worklet did not step both channels at the"
+                          " event frame: left " (aget left 8) "/" (aget left 24)
+                          ", right " (aget right 8) "/" (aget right 24)))
+           {:name "JavaScript stereo event splitting"
+            :passed? true
+            :detail (str "a stereo node stepped both output planes from 0 to"
+                         " 0.25 at frame 17, so the split path staged every"
+                         " channel")})))))
+
 (defn- check-fused-instrument
   "Compare a *fused* instrument host against the plain one on the same browser
   kernel: the fused voice kernel -- built with the `:fusion` mapping the runtime
@@ -5242,6 +5968,20 @@
                    (when (selected? selection "pool worklet lifecycle")
                      (fn [] (-> (pool-lifecycle-test)
                                 (.then (fn [r] [r])))))
+                   ;; Follow-up 1.1/1.3: the transferred MessagePort, and no
+                   ;; periodic reports on a default node.
+                   (when (selected? selection "pool worklet connect")
+                     (fn [] (-> (pool-connect-test)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 1.4: a failed pool constructor answers `status`.
+                   (when (selected? selection "pool worklet status")
+                     (fn [] (-> (pool-status-error-test)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 2.2: a lane published past the runtime's budget
+                   ;; is a counted drop, not a message on the audio thread.
+                   (when (selected? selection "pool worklet lane budget")
+                     (fn [] (-> (pool-lane-budget-test)
+                                (.then (fn [r] [r])))))
 ;; A fused pool whose slots have no state at all (H4): each slot owns an empty
 ;; call partition, so it is an identity and a reset is a no-op.
 
@@ -5322,6 +6062,30 @@
                    ;; honesty and the event set `reset` has to clear.
                    (when (selected? selection "JavaScript worklet status")
                      (fn [] (-> (javascript-worklet-status-and-reset-test)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 2.2: the shim's declared AudioParam range and the
+                   ;; JavaScript adapter's init/destroy lifecycle.
+                   (when (selected? selection "JavaScript worklet parameters and lifecycle")
+                     (fn [] (-> (javascript-worklet-parameters-and-lifecycle-test)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 2.4: the opt-in `:native` conversion executes on
+                   ;; the JavaScript host (the Wasm host serves no function).
+                   (when (selected? selection "JavaScript native float->int")
+                     (fn [] (-> (native-conversion-js-test)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 2.4: a stereo node's events are split per
+                   ;; channel, not only on a mono node.
+                   (when (selected? selection "JavaScript stereo event splitting")
+                     (fn [] (-> (stereo-events-test)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 1.5: a disconnected input must not crash event
+                   ;; splitting.
+                   (when (selected? selection "JavaScript worklet disconnected input")
+                     (fn [] (-> (js-disconnected-input-check)
+                                (.then (fn [r] [r])))))
+                   ;; Follow-up 1.6: a failed Wasm constructor answers `status`.
+                   (when (selected? selection "Wasm worklet status")
+                     (fn [] (-> (wasm-status-error-test)
                                 (.then (fn [r] [r])))))
                    (when (selected? selection "worklet event splitting with an input")
                      (fn [] (-> (gain-events-test) (.then (fn [r] [r])))))

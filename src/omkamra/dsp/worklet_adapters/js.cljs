@@ -75,6 +75,7 @@
       (= "status" (.-type data))
       (.postMessage (.-port this)
                     #js {:type (cond (.-error this) "error"
+                                     (.-destroyed this) "destroyed"
                                      (.-ready this) "ready"
                                      :else "pending")
                          :message (when (.-error this)
@@ -83,15 +84,51 @@
       ;; Clear the latched event set and the ingress queue, and reseed the
       ;; kernel's state, so a reset really returns the processor to its initial
       ;; state.
+      ;; A reset after `destroy` has no kernel to reset and answers nothing, so a
+      ;; page that ended a node is not told it came back (1.4).
       (= "reset" (.-type data))
-      (do (set! (.-event-count this) 0)
-          (set! (.-event-pointer this) 0)
-          (when (.-event-set this)
-            (.fill (.-event-set this) 0))
-          (let [kernel (.-kernel this)
-                reset (when kernel (.-reset kernel))]
-            (when reset (.call reset kernel)))
-          (.postMessage (.-port this) #js {:type "reset"}))
+      (when (.-kernel this)
+        (set! (.-event-count this) 0)
+        (set! (.-event-pointer this) 0)
+        (when (.-event-set this)
+          (.fill (.-event-set this) 0))
+        ;; The queue is cleared and the latch is dropped, so an event-splitting
+        ;; block after a reset waits for the next `events-done` rather than
+        ;; treating stale buffered events as live (follow-up 1.5).
+        (set! (.-events-ready this) false)
+        (let [reset (.-reset (.-kernel this))]
+          (when reset (.call reset (.-kernel this))))
+        (.postMessage (.-port this) #js {:type "reset"}))
+
+      ;; Re-run the kernel's initializer, as the Wasm adapter's `"init"` does:
+      ;; the lifecycle vocabulary is `init`/`reset`/`destroy`, and a page that
+      ;; wants a voice's *initial* state -- not only its cleared state -- asks
+      ;; for it here.
+      (= "init" (.-type data))
+      (when (.-kernel this)
+        (let [init (.-init (.-kernel this))]
+          (when init (.call init (.-kernel this))))
+        (.postMessage (.-port this) #js {:type "init"}))
+
+      ;; The release half of the lifecycle: drop the kernel's state and the
+      ;; adapter's reference to it. `process` silences a destroyed node (its
+      ;; `ready` flag is cleared), and `status` says so rather than claiming
+      ;; "pending".
+      (= "destroy" (.-type data))
+      (let [kernel (.-kernel this)
+            destroy (when kernel (.-destroy kernel))]
+        (when destroy (.call destroy kernel))
+        (set! (.-kernel this) nil)
+        (set! (.-event-count this) 0)
+        (set! (.-event-pointer this) 0)
+        ;; A destroyed node keeps no event state either: the latch and the set
+        ;; are dropped, so nothing a page sent before the destroy can be applied
+        ;; if the node is somehow asked to process again (1.4).
+        (when (.-event-set this) (.fill (.-event-set this) 0))
+        (set! (.-events-ready this) false)
+        (set! (.-ready this) false)
+        (set! (.-destroyed this) true)
+        (.postMessage (.-port this) #js {:type "destroyed"}))
 
       ;; The page transfers one end of a MessageChannel here; the worker holds
       ;; the other.
@@ -137,6 +174,9 @@
         control-offset (+ 3 (if (pos? input-channels) 1 0))]
     (set! (.-input-channels this) input-channels)
     (set! (.-channels this) channels)
+    ;; Kept so `process` can refuse to split a callback longer than the scratch
+    ;; planes it allocated (1.4).
+    (set! (.-max-block-frames this) max-block-frames)
     (set! (.-control-offset this) control-offset)
     (set! (.-control-names this) control-names)
     (set! (.-control-defaults this) control-defaults)
@@ -177,6 +217,7 @@
               (aset index (aget control-names control) control))
             index))
     (set! (.-kernel this) kernel)
+    (set! (.-destroyed this) false)
     (set! (.-ready this) true)
     kernel))
 
@@ -206,14 +247,21 @@
                      frames (if (pos? output-count)
                               (.-length (aget output-channels 0))
                               0)
+                     kernel-channels (.-channels this)
                      input-channels-wanted (.-input-channels this)
                      ;; A kernel writes its own width, and never more channels
                      ;; than the callback has.
-                     channels (min (.-channels this) output-count)]
-                 (if (or (not (.-ready this))
-                         (zero? channels)
-                         (and (pos? input-channels-wanted)
-                              (not input-channels)))
+                     channels (min kernel-channels output-count)
+                     ;; An empty `inputs[0]` is a *disconnected* input (Web Audio
+                     ;; hands `[]` once nothing is connected), and a callback that
+                     ;; hands fewer planes than the kernel asks for is the same
+                     ;; thing to the kernel: the missing planes are zeros. That is
+                     ;; not a reason to silence the block -- the kernel still has
+                     ;; effects to drain and events to apply (1.4).
+                     missing-inputs (and (pos? input-channels-wanted)
+                                         (< (or (.-length input-channels) 0)
+                                            input-channels-wanted))]
+                 (if (or (not (.-ready this)) (zero? channels))
                    (do
                      (dotimes [channel output-count]
                        (.fill (aget output-channels channel) 0))
@@ -231,24 +279,47 @@
                                          (aget parameter 0)
                                          (aget control-defaults control))]
                              (aset process-args (+ control-offset control) value)))))
-                     (if (and (= 1 channels)
-                              (.-events-ready this)
-                              (pos? (.-event-count this)))
+                     (when missing-inputs
+                       ;; Zero the scratch input planes once: a missing plane
+                       ;; must read as silence, not as the previous block's data.
+                       ;; The kernel only reads the input, so once per block
+                       ;; covers every sub-block (1.4).
+                       (let [scratch-in (.-scratch-in this)]
+                         (dotimes [channel input-channels-wanted]
+                           (.fill (aget scratch-in channel) 0))))
+                     (if (and (.-events-ready this)
+                              (pos? (.-event-count this))
+                              ;; The split renders into one `maxBlockFrames`-long
+                              ;; scratch plane, so a callback longer than that
+                              ;; cannot be split. The whole-block path below is
+                              ;; safe because it writes the callback's own arrays
+                              ;; (1.4).
+                              (<= frames (.-max-block-frames this)))
                        ;; Split the block at the buffered event frames and apply
                        ;; each control value at its exact frame. The sub-block is
-                       ;; rendered at offset 0 of a preallocated scratch buffer
+                       ;; rendered at offset 0 of preallocated scratch buffers
                        ;; and copied into the callback's own output at its
                        ;; intra-block offset, so no view is allocated per
-                       ;; sub-block (P14).
+                       ;; sub-block (P14). Every channel is staged, and a
+                       ;; multi-channel kernel is handed the planar scratch
+                       ;; exactly as the whole-block path hands it the
+                       ;; callback's own planes -- the split is not a mono-only
+                       ;; path (2.4).
                        (let [base currentFrame
-                             out (aget output-channels 0)
                              input-wanted (pos? input-channels-wanted)
-                             input-buffer (when input-wanted
-                                            (aget input-channels 0))
                              end (+ base frames)
-                             scratch-out (aget (.-scratch-out this) 0)
-                             scratch-in (when input-wanted
-                                          (aget (.-scratch-in this) 0))
+                             ^js scratch-out (.-scratch-out this)
+                             ^js scratch-in (.-scratch-in this)
+                             ;; Branch on the *kernel's* width, not the clamped
+                             ;; one: a 2-channel kernel given a 1-channel callback
+                             ;; still reads a plane per channel (1.4).
+                             planar-out (if (= 1 kernel-channels)
+                                          (aget scratch-out 0)
+                                          scratch-out)
+                             planar-in (when input-wanted
+                                         (if (= 1 input-channels-wanted)
+                                           (aget scratch-in 0)
+                                           scratch-in))
                              event-frames (.-event-frames this)
                              event-controls (.-event-controls this)
                              event-values (.-event-values this)
@@ -277,39 +348,55 @@
                                           end)
                                    length (- next frame)
                                    offset (- frame base)]
-                               ;; Stage the input sub-block at the scratch's base,
-                               ;; so the kernel renders it as the whole block.
+                               ;; Stage every input channel of the sub-block at
+                               ;; the scratch's base, so the kernel renders it as
+                               ;; the whole block.
                                (when input-wanted
-                                 (dotimes [index length]
-                                   (aset scratch-in index
-                                         (aget input-buffer (+ offset index)))))
-                               ;; The kernel's ABI: the input buffer (when it has
-                               ;; one), then the output, the frame count, and the
-                               ;; sample rate.
+                                 (dotimes [channel (min input-channels-wanted
+                                                        (.-length input-channels))]
+                                   (let [source (aget input-channels channel)
+                                         target (aget scratch-in channel)]
+                                     (dotimes [index length]
+                                       (aset target index
+                                             (aget source (+ offset index)))))))
+                               ;; The kernel's ABI: the input buffers (when it has
+                               ;; any), then the output buffers, the frame count,
+                               ;; and the sample rate.
                                (if input-wanted
-                                 (do (aset process-args 0 scratch-in)
-                                     (aset process-args 1 scratch-out)
+                                 (do (aset process-args 0 planar-in)
+                                     (aset process-args 1 planar-out)
                                      (aset process-args 2 length)
                                      (aset process-args 3 sampleRate))
-                                 (do (aset process-args 0 scratch-out)
+                                 (do (aset process-args 0 planar-out)
                                      (aset process-args 1 length)
                                      (aset process-args 2 sampleRate)))
                                (.apply (.-process kernel) kernel process-args)
-                               ;; ...and copy the rendered sub-block back into the
+                               ;; ...and copy every rendered channel back into the
                                ;; callback's own output at its offset.
-                               (dotimes [index length]
-                                 (aset out (+ offset index) (aget scratch-out index)))
+                               (dotimes [channel channels]
+                                 (let [target (aget output-channels channel)
+                                       source (aget scratch-out channel)]
+                                   (dotimes [index length]
+                                     (aset target (+ offset index)
+                                           (aget source index)))))
                                (recur next pointer)))))
                        ;; No events: one kernel call for the whole block.
-                       (let [output (if (= 1 channels)
+                       (let [output (if (= 1 kernel-channels)
                                       (aget output-channels 0)
-                                      output-channels)]
-                         (if (pos? input-channels-wanted)
+                                      output-channels)
+                             input (when (pos? input-channels-wanted)
+                                     (cond
+                                       missing-inputs
+                                       (let [scratch-in (.-scratch-in this)]
+                                         (if (= 1 input-channels-wanted)
+                                           (aget scratch-in 0)
+                                           scratch-in))
+                                       (= 1 input-channels-wanted)
+                                       (aget input-channels 0)
+                                       :else input-channels))]
+                         (if (some? input)
                            (do
-                             (aset process-args 0
-                                   (if (= 1 input-channels-wanted)
-                                     (aget input-channels 0)
-                                     input-channels))
+                             (aset process-args 0 input)
                              (aset process-args 1 output)
                              (aset process-args 2 frames)
                              (aset process-args 3 sampleRate))

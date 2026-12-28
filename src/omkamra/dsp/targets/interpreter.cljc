@@ -344,27 +344,27 @@
     (if (= 1 (:channels ir))
       (do
         (check-real-buffer! value name)
-        (when (< (alength value) required-length)
+        (when (< (buffer-length value) required-length)
           (throw (ex-info "DSP buffer is shorter than the frame-access requirement"
                           {:argument name :frames frames :required-length required-length
-                           :length (alength value)}))))
+                           :length (buffer-length value)}))))
       (do
         (when-not (buffer-array? value)
           (throw (ex-info (if (f64?) "DSP multi-channel process expects double[][] buffers"
                               "DSP multi-channel process expects float[][] buffers")
                           {:argument name :value value})))
-        (when-not (= (:channels ir) (alength value))
+        (when-not (= (:channels ir) (alength ^objects value))
           (throw (ex-info "DSP buffer has the wrong channel count"
                           {:argument name :expected (:channels ir)
-                           :actual (alength value)})))
+                           :actual (alength ^objects value)})))
         (dotimes [channel (:channels ir)]
           (let [buffer (aget value channel)]
             (check-real-buffer! buffer [name channel])
-            (when (< (alength buffer) required-length)
+            (when (< (buffer-length buffer) required-length)
               (throw (ex-info "DSP buffer channel is shorter than the frame-access requirement"
                               {:argument [name channel]
                                :frames frames :required-length required-length
-                               :length (alength buffer)})))))))))
+                               :length (buffer-length buffer)})))))))))
 
 (defn- state-size
   [state]
@@ -398,19 +398,19 @@
       (when-not (real-buffer? state)
         (throw (ex-info "DSP process state has the wrong representation"
                         {:expected :float-array :value state :name (:name ir)})))
-      (when-not (= (arena-length ir) (alength state))
+      (when-not (= (arena-length ir) (buffer-length state))
         (throw (ex-info "DSP process state has the wrong size"
                         {:expected (arena-length ir)
-                         :actual (alength state)
+                         :actual (buffer-length state)
                          :name (:name ir)}))))
     (do
       (when-not (object-buffer? state)
         (throw (ex-info "DSP process state has the wrong representation"
                         {:expected :object-array :value state :name (:name ir)})))
-      (when-not (= (arena-length ir) (alength state))
+      (when-not (= (arena-length ir) (alength ^objects state))
         (throw (ex-info "DSP process state has the wrong size"
                         {:expected (arena-length ir)
-                         :actual (alength state)
+                         :actual (alength ^objects state)
                          :name (:name ir)})))))
   state)
 
@@ -653,7 +653,7 @@
                (or (neg? index) (>= index (buffer-length buffer))))
       (throw (ex-info "DSP buffer index is out of bounds"
                       {:buffer-id (:buffer-id operation) :index index
-                       :length (alength buffer) :frame (:frame context)})))
+                       :length (buffer-length buffer) :frame (:frame context)})))
     [buffer index]))
 
 (defn- evaluate-call

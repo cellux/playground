@@ -18,13 +18,19 @@
         controls))
 
 (defn region-offset
-  "One named control's offset in a region, or a refusal naming what is declared."
-  [layout control kind]
+  "One named entry's offset in a region, or a refusal naming what is declared.
+
+  `owner` labels who declares the region -- `\"the post-mix chain\"` for a bus,
+  `\"this DSP voice\"` for a voice -- so one lookup serves both without either
+  borrowing the other's wording. `kind` is the entry's kind, as a keyword or as
+  the spelled string the refusal should use."
+  [layout control kind owner]
   (let [key (if (string? control) control (clojure.core/name control))
+        kind (if (keyword? kind) (clojure.core/name kind) kind)
         offset (get layout key)]
     (if offset
       (long offset)
-      (throw (ex-info (str "the post-mix chain declares no such " (clojure.core/name kind))
+      (throw (ex-info (str owner " declares no such " kind)
                       {:control control
                        :declared (vec (sort (keys layout)))})))))
 
@@ -42,21 +48,37 @@
   ;; element-type blind.
   #_{:clj-kondo/ignore [:unused-binding]}
   [region offset stride values f64?]
-  (let [;; A shared control is usually one value, so a bare number is broadcast
-        ;; across the slice — the same rule `dsp/process!` applies to a shared
-        ;; region.
-        values (if (number? values) (repeat (long stride) values) values)
-        offset (long offset)
-        length (min (numbers/value-length values) (long stride))]
-    #?(:clj (if f64?
-              (let [^doubles target region]
-                (dotimes [index length]
-                  (aset target (int (+ offset index))
-                        (double (numbers/value-at values index)))))
-              (let [^floats target region]
-                (dotimes [index length]
-                  (aset target (int (+ offset index))
-                        (float (numbers/value-at values index))))))
-       :cljs (dotimes [index length]
-               (aset region (+ offset index) (js/Number (numbers/value-at values index)))))
+  (let [offset (long offset)
+        stride (long stride)]
+    (if (number? values)
+      ;; A shared control is usually one value, so a bare number is broadcast
+      ;; across the slice — the same rule `dsp/process!` applies to a shared
+      ;; region. It is written directly rather than as a `(repeat stride values)`
+      ;; indexed with `nth`, which allocated a lazy seq and was O(stride²) on the
+      ;; JVM.
+      #?(:clj (if f64?
+                (let [^doubles target region
+                      value (double values)]
+                  (dotimes [index stride]
+                    (aset target (int (+ offset index)) value)))
+                (let [^floats target region
+                      value (float values)]
+                  (dotimes [index stride]
+                    (aset target (int (+ offset index)) value))))
+         :cljs (let [value (js/Number values)]
+                 (dotimes [index stride]
+                   (aset region (+ offset index) value))))
+      (let [length (min (numbers/value-length values) stride)]
+        #?(:clj (if f64?
+                  (let [^doubles target region]
+                    (dotimes [index length]
+                      (aset target (int (+ offset index))
+                            (double (numbers/value-at values index)))))
+                  (let [^floats target region]
+                    (dotimes [index length]
+                      (aset target (int (+ offset index))
+                            (float (numbers/value-at values index))))))
+           :cljs (dotimes [index length]
+                   (aset region (+ offset index)
+                         (js/Number (numbers/value-at values index)))))))
     region))

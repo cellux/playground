@@ -20,7 +20,7 @@
 
   Rises linearly from 0 at phase 0 to 1 at 0.5 and back to 0 at 1, extending
   linearly outside [0, 1].  A raised-cosine (Hann) window is deliberately not
-  provided yet: it needs `cos`, which belongs to P3.
+  provided here; `cos` is a builtin on every target, so a caller can build one.
 "
   [phase]
   (- 1.0 (abs (- (* 2.0 phase) 1.0))))

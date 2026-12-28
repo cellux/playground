@@ -390,3 +390,37 @@
                                                            :optimize optimize})))))]
     (is (= 2 (loads false)) "the plain kernel computes the expression twice")
     (is (= 1 (loads true)) "the optimized kernel computes it once")))
+
+(defn- logical-node
+  "A `:logical` node, the shape the lowering builds for `and`/`or`."
+  [operator a b]
+  {:op :logical :operator operator :args [a b] :type :boolean})
+
+(deftest a-short-circuit-fold-keeps-an-effectful-operand
+  ;; `fold-logical` may drop an operand only when it is pure: the unoptimized IR
+  ;; evaluates both, and a dropped `:call` leaves its call partition unused,
+  ;; which breaks the fused kernels' slot/partition invariant (follow-up 1.8).
+  (let [false-const {:op :const :type :boolean :value false}
+        true-const {:op :const :type :boolean :value true}
+        and-optimized (optimize/optimize-block
+                       (block-of {:op :return
+                                  :value (logical-node :and false-const (call-node))})
+                       :f32)
+        or-optimized (optimize/optimize-block
+                      (block-of {:op :return
+                                 :value (logical-node :or true-const (call-node))})
+                      :f32)]
+    (is (= 1 (nodes-with :call and-optimized))
+        "`(and false (f))` keeps the call rather than folding the whole form to false")
+    (is (= 1 (nodes-with :call or-optimized))
+        "`(or true (f))` keeps the call rather than folding the whole form to true")))
+
+(deftest a-short-circuit-fold-still-drops-a-pure-operand
+  (let [false-const {:op :const :type :boolean :value false}
+        true-const {:op :const :type :boolean :value true}
+        and-optimized (optimize/optimize-block
+                       (block-of {:op :return
+                                  :value (logical-node :and false-const true-const)})
+                       :f32)]
+    (is (zero? (nodes-with :logical and-optimized))
+        "with both operands pure the identity still folds, so the pass is not disabled")))

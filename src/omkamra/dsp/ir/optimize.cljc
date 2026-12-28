@@ -263,16 +263,16 @@
       :and (let [[a b] args]
              (cond
                (and (const? a) (true? (:value a)) (pure? b)) b
-               (and (const? a) (false? (:value a))) {:op :const :type :boolean :value false}
+               (and (const? a) (false? (:value a)) (pure? b)) {:op :const :type :boolean :value false}
                (and (const? b) (true? (:value b)) (pure? a)) a
-               (and (const? b) (false? (:value b))) {:op :const :type :boolean :value false}
+               (and (const? b) (false? (:value b)) (pure? a)) {:op :const :type :boolean :value false}
                :else node))
       :or (let [[a b] args]
             (cond
               (and (const? a) (false? (:value a)) (pure? b)) b
-              (and (const? a) (true? (:value a))) {:op :const :type :boolean :value true}
+              (and (const? a) (true? (:value a)) (pure? b)) {:op :const :type :boolean :value true}
               (and (const? b) (false? (:value b)) (pure? a)) a
-              (and (const? b) (true? (:value b))) {:op :const :type :boolean :value true}
+              (and (const? b) (true? (:value b)) (pure? a)) {:op :const :type :boolean :value true}
               :else node))
       node)))
 
@@ -756,6 +756,17 @@
                (first (dedup-statements statements available assigned)))))))
 
 (defn- dedup-declarations
+  "Deduplicate a block's *declarations*: a second `:declare` whose initializer is
+  identical to an earlier one's (and large enough to be worth a name) reads the
+  earlier local instead of recomputing it.
+
+  The boundary is deliberate: only a plain `:declare` is a candidate, and only
+  when its initializer is invariant across the block. An *inlined callee body* is
+  not a declaration — two calls that inlined to the same statement sequence are
+  not merged, because that would be common-subexpression elimination over
+  arbitrary statements, which a conservative optimizer may not do without a
+  purity proof. So this removes repeated *declarations*, not repeated
+  *computation*."
   [block]
   (dedup-block block))
 

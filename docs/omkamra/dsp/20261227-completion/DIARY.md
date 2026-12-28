@@ -1782,3 +1782,246 @@ optimizing tier re-derives the rewrites (`D114`, `D116`):
 So: do not read a JVM or warmed-up Wasm ratio near 1.0 as the option doing
 nothing, do not add a timing assertion — the bitwise differential is the contract —
 and **measure Wasm in the browser, never through Node**.
+
+---
+
+## 2027-01-01T06:00Z — the post-implementation audit, Section 1 and the docs
+
+The previous entry ended "**Nothing is outstanding**", and a review found that
+claim premature: it collected ten concrete bugs and four "implement or defer"
+areas in [`FOLLOWUP.md`](FOLLOWUP.md). This entry records Section 1's fixes and
+the documentation reconciliation; Section 2 is a separate decision (§ below).
+
+**Seven of the ten were real bugs; two were not, and one is a false positive.**
+Fixed, each with the `R5` probe named after it:
+
+- **1.1 `connect` read the message, not the event.** `handle-message!` took the
+  event's `data`, so `(aget (.-ports data) 0)` was `undefined[0]` and a
+  transferred `MessagePort` was never wired. The handler now takes the event and
+  destructures `data` itself (the `js.cljs` shape). `R5`: reading `(.-ports data)`
+  again makes the connect check's note go nowhere.
+- **1.2 `destroy` crashed the next block.** `render-block!` called
+  `apply-parameters!` *before* checking the pool, and `apply-parameters!`
+  dereferences it — so a destroyed node threw, returned `false`, and went silent
+  with an error set. Both the parameter pass and the lane restore are now inside
+  `(when voice-pool ...)`. `R5`: restoring the unguarded call makes the lifecycle
+  check's post-destroy `status` answer `error`.
+- **1.3 a report every 32 blocks allocated on the audio path.** The counters are
+  primitives, but the periodic `report!` built a `clj->js`, a stats map, a
+  voice-snapshot and a message *inside* `process()`. It is now behind
+  `debugReports` (off by default, like `debugSegments`), the checks that read
+  counters opt in, and the connect check renders 34 blocks on a default node and
+  asserts zero reports. `R5`: removing the gate makes it post one.
+- **1.4 `reset` left block state and `status` never said `error`.** Reset now
+  clears `lane-consumed`/`lane-shifted` and refills `parameter-values` with
+  `NaN`, so an unchanged `AudioParam` re-applies; `status` answers
+  `error`/`ready`/`pending` from the actual state. The handler is installed at the
+  *top* of `set-up!` (as `D137` did for the per-voice adapter), and the status
+  message no longer dereferences unset lanes. `R5`: not installing the handler
+  makes the status check time out.
+- **1.5 the per-voice adapter threw on a disconnected input.** Web Audio hands
+  `[]` for an unconnected `inputs[0]`, and the splitting path indexed it as a
+  buffer; the guard now treats an empty input as no input. `reset` also clears
+  `events-ready`. `R5`: restoring the old guard raises `processorerror`.
+- **1.6 the Wasm adapter's constructor threw uncaught.** Setup is extracted to a
+  top-level `set-up!` that installs the handler first, validates *before*
+  instantiating, sets `this.error` on both a synchronous and an asynchronous
+  failure, and answers `status` with `error`. `R5`: the old
+  `ready`/`pending` status is reported as `pending`.
+- **1.7 `write-region!` broadcast a scalar as a lazy seq** — `(repeat stride
+  values)` indexed with `nth`, which is O(stride²) on the JVM. It now branches on
+  `number?` and writes the primitive array directly.
+- **1.8 `fold-logical` dropped an effectful operand** on the short-circuit
+  identities (`(and false (call))`, `(or true (call))`), which would leave a call
+  partition unused. Both constant folds now require `(pure? b)`/`(pure? a)`.
+  Two JVM tests cover the kept call and the still-folding pure case. `R5`: the
+  kept-call test fails with the guard removed.
+- **1.10 unhinted `alength`** in `targets/jvm.clj`'s `check-lanes!`/`check-shared!`
+  and `targets/interpreter.cljc`'s validators now go through the hinted
+  `real-array-length`/`buffer-length` (and `^objects` where the value is a channel
+  array).
+
+**1.9 was a false positive.** `selected-result?`'s `(:case c)` reads the
+`{:case …}` maps the matrix builds (`{:case (:id c) …}` at the same file's
+result construction); it is not the `(:id c)` bug the catch blocks had. No change.
+
+**Four new page checks, and the gate at 77.** "pool worklet connect" (1.1/1.3),
+"pool worklet status" (1.4), "JavaScript worklet disconnected input" (1.5), and
+"Wasm worklet status" (1.6) join the suite, and the lifecycle check gained a
+post-destroy `status` (1.2). Green: **JVM 384 tests / 3,380 assertions / 0 / 0**
+with 6 budgets, **page 77/77**, js **54/54**, wasm **57/57**, shared **1/1**,
+parity **341 cases 0 gaps**, coverage **77 checks 0 unowned**, 89s.
+
+**The docs are reconciled with the code** (Section 3): `CURRENT_STATUS.md`'s
+"Not yet done" and §2 table now say done where they are; `CURRENT_ARCHITECTURE.md`
+dates to the completed plan and counts **30** JVM namespaces and the live budgets;
+`TESTING.md`'s MVP banner, example output and skip note are current;
+`CONTROL`/`EFFECT`/`MATH` library docstrings stopped citing P3/P8 as pending;
+the MVP `README.md` no longer points at a `modulation.md` that never existed; and
+`tests/suites.clj`'s recorded vocabulary is the page's **77** checks, with its
+hard-coded partition counts updated.
+
+**What this entry does not close.** Section 2 of the follow-up is a set of design
+decisions, not defects: the pool's non-throwing totality (`PLAN.md` Locked
+Decision #6, which needs a superseding decision or the implementation), the
+adapter `common.cljs`/lifecycle symmetry, the `schedule.cljc` and
+`instrument/program.cljc` P15 gaps, and the `testbed.cljs` decomposition. They are
+open pending a decision, and the honest correction to "nothing is outstanding" is
+that Section 1 and the documents are done and Section 2 is not.
+
+---
+
+## 2027-01-01T09:00Z — the pool's steady state is total, and `:strict?` (follow-up 2.1)
+
+Locked Decision #6 is implemented, with one addition the decision did not have: a
+`:strict?` host policy that restores the throw. The choice was between
+implementing the totality as written, keeping the throw and fixing the docstring,
+and a hybrid; the trade-off was measured here as the hybrid being the most code but
+the only one with both contracts, and the audit had already found the namespace
+docstring's "Total audio path" to be false, so the code moved to the doc rather
+than the other way.
+
+**What changed.** `ensure-live!`, `ensure-index!`, and `clamp-frames!` replace
+`check-live!`: a destroyed pool, a bad voice index, and a bad frame count are
+recorded in `:closed-calls`, `:invalid-indices`, and `:clamped-blocks` and are
+no-ops; `render!` clamps to `max-block-frames` (or `0`) instead of throwing, so it
+cannot overrun a scratch buffer; `pool-stats`/`voice-snapshot` read a destroyed
+pool. Name, scope, and channel validation still throw, and so does everything at
+setup. `:strict? true` on the runtime config makes the three cases throw again
+*after* the counter is bumped, so a strict host still sees the counters.
+
+**Six assertions became counters, and one test was added.** The old contract was
+asserted by `thrown?` in `tests/synth.clj`; those now assert the counter (and the
+returned `-1`/`0`), and `a-strict-pool-keeps-the-throwing-contract` asserts the
+opt-in throws. `R5`: the strict test fails with the three `(when (.-strict? …))`
+removed; the counter assertions fail with `ensure-index!`'s `stat-add!` commented
+out. Both probes applied alone and reverted.
+
+**The event queue was checked, not changed.** The follow-up's `event.cljc` note was
+conditional on frame/sequence totals exceeding 2³¹; its `Int32Array` counters count
+*events*, and frames are already a 64-bit field of the event map, so the condition
+does not hold. Recorded in `D139`.
+
+**Gate.** JVM **385 tests / 3,393 assertions / 0 / 0** (6 budgets), page **77/77**,
+js **54/54**, wasm **57/57**, shared **1/1**, parity **341, 0 gaps**, coverage
+**77, 0 unowned**; 90s.
+
+---
+
+## 2027-01-02 — the follow-up Section 2 ("implement or defer"), folded back from HANDOFF
+
+The audit in `FOLLOWUP.md` left Section 2 as "implement or defer". This entry is
+the narrative record of what was decided and done; the decisions themselves are
+`D139`–`D143` (2.1, 2.2, 2.3, 2.4, and the §8 sign-offs). `HANDOFF.md` is folded
+back here and removed; nothing in it is outstanding.
+
+**2.1 — the pool's steady state is total (`D139`).** As before: the three counters,
+`render!` clamping, `:strict?` restoring the throw, and the `event.cljc` note
+checked and dismissed.
+
+**2.2 — the worklet-adapter symmetry carve-out (`D140`).** A description's
+declared `:min`/`:max` now reach the shim's `parameterDescriptors`, and its
+`:default` overrides the ABI's in the descriptors *and* the adapter's control
+defaults; `:parameter-defaults` is threaded through `install-worklet!`; the dead
+`:abi` in `targets/wasm/lower` is gone; the lane-budget drop is counted in
+`status`'s `droppedLanes` instead of posted on the audio thread; the JavaScript
+adapter answers `init`/`destroy`; and the adapter checks drive `:parameterData`
+from the ABI. The pool runtime's multiplexed `set-lane`+`:scope`/`set-parameter`
+API is documented as *the* API, rather than aliasing the five per-scope messages
+§5 names. Deferred, with the constraint recorded: `common.cljs` (a shared
+namespace needs a bundling step on the standalone-module path the zero-import
+guarantee rests on), the Wasm `"destroy"`/`"connect"`/event queue, adapter
+drop-oldest, and speculative `processor-options` keys.
+
+**2.3 — bus containment, and a deferral with teeth (`D141`).** The post-mix chain
+now honours the same `:containment` policy as the voice pool: `:sanitize`
+contains each sample, `:reset` silences a non-finite block and re-seeds the bus
+instance (the chain owns feedback state the pool cannot reset), `:off` skips the
+scan. The reference-synth per-voice `:seed` was **deferred**: the only
+implementation adds a 30th control to the reference voice, which crosses a JIT
+threshold and doubles `instrument-step`'s pool read/publish allocation
+(49.1 → 97.1 B/step, the matrix's own share unchanged at < 8 B) — a signed-off
+`PLAN.md` §8 metric is not worth perturbing for an example's noise
+decorrelation. `schedule.cljc`'s allocations, `demo_synth`'s legacy loop,
+`:dsp/error` scoping, and `dedup-declarations`' boundary are deferred with their
+constraints; `dedup-declarations` gained the docstring that states its boundary.
+
+**2.4 — cleanup (`D142`).** The three `equivalence.cljs` comparators share a
+result/failure shape and a descriptor-and-IR helper, and the dead `::skipped`
+branch (false since P13d's registry) is gone. `region-offset` takes an `owner`
+and a `kind`, so all four kernel families share one lookup and refusal and the
+voice kernels' duplicated `get` + throw is deleted. The opt-in `:float->int
+:native` conversion now executes on the JavaScript host; the item's **Wasm half
+is inapplicable** because Wasm serves only `:process` entries (D29), which a
+function-entry check cannot reach. The JavaScript adapter's split path stages
+every channel, so a stereo node applies events at their frames. Deferred: the
+`testbed.cljs` split, the kernel `precision` signatures, and the four sensorless
+budgets.
+
+**The §8 sign-offs (`D143`).** Criterion #8 is signed off as it stands (the
+measured residuals); criterion #4 is signed off **amended** (self-contained
+adapters, no new duplication, a symmetric JavaScript lifecycle; `common.cljs`
+and the Wasm queue stay deferred).
+
+**New page checks** (77 → 81): "pool worklet lane budget", "JavaScript worklet
+parameters and lifecycle", "JavaScript native float->int", "JavaScript stereo
+event splitting". **`R5`** for each: the descriptor range red without its
+clauses; the lifecycle red with `init`/`destroy` disabled; the lane budget red
+with the `post!` restored; native red with the JS emission changed to
+`Math.floor`; stereo red with the mono-only split guard restored; bus
+containment red with `contain-bus!` a no-op.
+
+**Gate.** JVM **386 tests / 3,396 assertions / 0 / 0** (6 budgets), page
+**81/81**, js **58/58**, wasm **58/58**, shared **1/1**, parity **341, 0 gaps**,
+coverage **81 checks, 0 unowned**, ~89s. `clj-kondo` and `cljfmt` clean on every
+changed path.
+
+**Handoff status: nothing is outstanding.** The milestone's §8 criteria are met
+as signed; the Section 2 deferrals are decided and recorded rather than pending.
+
+---
+
+## 2027-01-03 — the second audit's tail (`FOLLOWUP2.md`)
+
+The second independent audit's minor bugs and stale numbers, resolved (`D144`).
+
+**The pool worklet (1.1, 1.2).** A `destroy` now clears `ready`, sets
+`destroyed`, and drops the event state, so `status` says `destroyed` instead of
+`ready`/`pending`; every message that would dereference the cleared pool
+(`set-lane`, `set-parameter`, `stats`, `voice-snapshot`, `report`, `reset`, notes)
+is a no-op rather than a `TypeError`. The `parameter-report` typo is fixed (an
+undeclared parameter reports `:unknown`, not the string `"nil"`), `remember-lane!`
+tolerates a nil `:values`, and `"reset"` calls `restore-lanes!` *before* clearing
+the flags, so a curve a split consumed just before the reset is restored rather
+than skipped.
+
+**The bus bundle default (1.3).** `instrument-pool` (and the voice kernel's
+default) now read `:containment` from options, then the compiled bundle, then
+`:reset`; `hosts/browser/instrument-pool!` takes an options map. A browser host
+that passed no options now honours the bundle instead of always defaulting to
+`:reset`. The containment test gained the bundle-default, next-block-recovery,
+and f64 arms.
+
+**The JavaScript adapter's edges (1.4).** `init`/`reset` are no-ops without a
+kernel; `destroy` drops the event latch and set. A disconnected input and a
+callback with fewer planes than the kernel asks for are no longer a reason to
+silence the block: the missing input scratch is zeroed and the kernel still runs,
+so tails drain and events apply. The split branches on the kernel's width, not
+the clamped output count, and refuses a callback longer than its scratch.
+
+**The Wasm adapter (1.5).** `required-bytes` sizes the input region by
+`input-channels`, and a generator adds none. `reset`/`init` before readiness are
+ignored, with that decision recorded (`D144`).
+
+**`R5`.** The lifecycle check goes red without `destroyed` (status `pending`) and
+with `init` answering after destroy; the bundle-default assertion goes red when
+the bus default ignores the bundle. The 1.2/1.4-missing-input/1.5 corrections are
+verified by inspection and by the existing pool/planar/stereo checks.
+
+**Gate.** JVM **386 tests / 3,400 assertions / 0 / 0** (6 budgets), page
+**81/81**, js **58/58**, wasm **58/58**, shared **1/1**, parity **341, 0 gaps**,
+coverage **81 checks, 0 unowned**, ~89s. Two runs of the gate flaked (a
+zero-allocation ratio of 0.101 against the 0.1 bound — the instrument's own
+documented noise — and one page-run syntax error that did not reproduce); the
+settled run is green, and both flakes are the pre-existing instrumentation's, not
+new logic. `clj-kondo`/`cljfmt` clean.

@@ -4,15 +4,12 @@ How to run the `omkamra.dsp` tests on the JVM/interpreter and in the browser
 (JavaScript and WebAssembly). For design and roadmap context see `PLAN.md`,
 `PHASES.md`, and `DECISIONS.md`.
 
-> **This guide describes the MVP-era harness** (2026-10-23): the check names, the
-> testbed endpoints, and the counts below are that baseline's, and the endpoint
-> catalogue has since been rebuilt around `hosts/browser.cljs` (P14) and extended
-> with the pool worklet (H1, steps 5a–5c). The entrypoints that matter today are
+> **This guide is current as of the completion milestone** (2026-12-31). The
+> endpoint catalogue was rebuilt around `hosts/browser.cljs` (P14) and extended
+> with the pool worklet (H1); the entrypoints are
 > `omkamra.dsp.tests.suite/{run-all!,run-jvm,run-browser,parity}`, with the
-> browser suite behind `omkamra.dsp.harness.browser/run!`. Reconciling this file is
-> part of `PLAN.md` §7 (P16); until then, treat
-> [`../20261227-completion/PHASES.md`](../20261227-completion/PHASES.md) as the live
-> record of what runs.
+> browser suite behind `omkamra.dsp.harness.browser/run!`. The live per-slice
+> record is [`../20261227-completion/PHASES.md`](../20261227-completion/PHASES.md).
 
 **Run everything through the project's running nREPL** — the `clojure_eval`
 tool, a CIDER REPL, or any connected nREPL client. Do not start a fresh
@@ -79,21 +76,27 @@ the page runs in this thread, and the two are reported as three target verdicts:
 ```clojure
 (require '[omkamra.dsp.tests.suite :as suite])
 (suite/run-all!)
-;;   === jvm suite: 382 tests, 3377 assertions, 0 failures, 0 errors, 6 budgets met (81.1s total) ===
-;;   === page: 69/69 checks passed (85.5s) ===
-;;   === js verdict: 48/48 rows passed, 3 budgets met ===
-;;   === wasm verdict: 51/51 rows passed, 3 budgets met ===
+;;   === jvm suite: 386 tests, 3400 assertions, 0 failures, 0 errors, 6 budgets met (84.0s total) ===
+;;   === page: 81/81 checks passed (79.4s) ===
+;;   === js verdict: 58/58 rows passed, 3 budgets met ===
+;;   === wasm verdict: 58/58 rows passed, 3 budgets met ===
 ;;   === shared: 1/1 rows passed, 6 budgets met ===
 ;;   === parity: 341 cases, 0 gaps (complete) ===
-;;   === suite coverage: 69 checks, js 17, wasm 20, shared 31, umbrella 1, 0 unowned ===
-;;   === all three targets green (85.8s) ===
+;;   === suite coverage: 81 checks, js 22, wasm 22, shared 36, umbrella 1, 0 unowned ===
+;;   === all three targets green (88.7s) ===
 ;; => {:suites {:jvm {...} :js {...} :wasm {...}} :shared {...} :browser {...}
-;;     :parity {...} :coverage {...} :passed? true :seconds 80.2 :failures []}
+;;     :parity {...} :coverage {...} :passed? true :seconds 88.7 :failures []}
 ```
+
+> The example outputs elsewhere in this document were written when their section
+> was and are kept as illustrative snapshots; where a count disagrees with the
+> block above, the block above (and
+> [`../20261227-completion/CURRENT_STATUS.md`](../20261227-completion/CURRENT_STATUS.md))
+> is the current one.
 
 The two browser verdicts are partitions of **one** page run, not two runs:
 `omkamra.dsp.harness.suites` says which checks each target owns, the shared checks
-belong to both, and running each arm's own selection would run 100 rows to cover 69
+belong to both, and running each arm's own selection would run 116 rows to cover 81
 checks in three browsers — for verdicts the one result already contains. Each
 verdict is four things: the rows it owns (`suites/arm-result`), a coverage reading
 (a check no target owns, a check claimed twice, or a needle that names nothing
@@ -112,7 +115,7 @@ finishes is reported as a failure, not hung on.
 The halves are still there, and worth reaching for on their own:
 
 ```clojure
-(suite/run-jvm)                 ; => {:test 382, :pass 3377, :fail 0, :error 0, :passed? true}
+(suite/run-jvm)                 ; => {:test 386, :pass 3400, :fail 0, :error 0, :passed? true}
 (suite/run-browser)             ; the page alone
 (suite/run-browser {:only ["call-int-led"]})   ; narrowing lives here, not in the gate:
                                 ; a narrowed page run has no whole partition to read
@@ -120,7 +123,7 @@ The halves are still there, and worth reaching for on their own:
 ;; One target on its own, narrowed to its own checks — what to run while iterating
 ;; on that target:
 ((get suite/suite-entrypoints :js))
-;;   === js suite: 48/48 checks passed, 3 budgets met (64.4s total) ===
+;;   === js suite: 58/58 checks passed, 3 budgets met (64.4s total) ===
 ```
 
 The tooling suite (`omkamra.dev.tools-test`) is deliberately *not* part of this: it
@@ -140,7 +143,7 @@ Evaluate in the dev nREPL:
 ```clojure
 (require 'omkamra.dsp.tests.suite)
 (omkamra.dsp.tests.suite/run-jvm)
-;; => {:test 275, :pass 2532, :fail 0, :error 0, :passed? true}
+;; => {:test 386, :pass 3400, :fail 0, :error 0, :passed? true}
 ```
 
 With `clojure_eval`, send that whole form as one expression.
@@ -214,11 +217,11 @@ emitter's halves: option resolution, the capability check and the ABI included.
 
 Two properties are deliberate and worth knowing when reading it:
 
-- a case whose linked unit reaches a *library* definition is **skipped**, not
-  failed, and counted in the check's `:detail` and `:skipped`: the page has not
-  been given those definitions yet. That is P13d's browser definition registry,
-  and the check says how much of the catalog is waiting for it rather than
-  failing on something it was never told how to do;
+- a case whose linked unit reaches a definition the page's registry was not
+  seeded with is **skipped**, not failed, and counted in the check's `:detail`
+  and `:skipped`. The registry now carries the library and the call fixtures
+  (`harness/equivalence.cljs`), so this is a guard for something genuinely
+  unknown rather than the catalog's library cases waiting on P13d;
 - the check reports cases but declares no `:targets`, because no kernel ran. Only
   a check that declares targets contributes rows to `case-rows`, so the parity
   table is untouched by it — while `case-failures` still reports its failures,
@@ -248,7 +251,7 @@ separately from `compiler equivalence` because it is a different question: that
 one compares what the emitters emit for the catalog, this one asks whether the
 one function they both spell constants with agrees at all.
 
-Expected baseline: **277 tests, 2 541 assertions, 0 failures**, and **52 browser
+Expected baseline: **386 tests, 3 400 assertions, 0 failures**, and **81 browser
 checks**.
 
 ---
@@ -265,7 +268,7 @@ Evaluate in the dev nREPL:
 ```clojure
 (require '[omkamra.dsp.harness.browser :as browser])
 (browser/run!)
-;; => {:passed? true, :passed 51, :total 51, :results [...]}
+;; => {:passed? true, :passed 81, :total 81, :results [...]}
 
 ;; or through the suite, which is the same call
 (require '[omkamra.dsp.tests.suite :as suite])
@@ -344,7 +347,7 @@ a key that has to be asked for by name is a key that a reader will miss and read
 ;;    the vocabulary `:only` selects from
 
 (browser/run! {:views [:parity]})
-;; => {:passed? true :failures [] :parity {:cases 211 :gaps []} ...}
+;; => {:passed? true :failures [] :parity {:cases 341 :gaps []} ...}
 
 (browser/check-results result "post-mix")
 ;; => the checks whose name contains the needle, the way `:only` selects them
@@ -358,7 +361,7 @@ a key that has to be asked for by name is a key that a reader will miss and read
 ;;    each precision maps to the targets that ran the case *and* matched
 
 (browser/parity result)
-;; => {:cases 211 :gaps []}
+;; => {:cases 341 :gaps []}
 ;;    the case/precision/target triples that missed a target their check declares
 ```
 
@@ -394,7 +397,7 @@ all four targets:
 ```clojure
 (suite/parity)
 ;; => {:passed? true
-;;     :cases 211   ; process and function cases, f32 and f64, across four targets
+;;     :cases 341   ; process and function cases, f32 and f64, across four targets
 ;;     :gaps []
 ;;     :coverage {:stereo-region-buffers {:f32 #{:interpreter :jvm :js :wasm}
 ;;                                        :f64 #{:interpreter :jvm :js :wasm}}

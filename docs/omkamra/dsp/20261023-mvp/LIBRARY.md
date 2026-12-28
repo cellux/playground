@@ -51,7 +51,7 @@ Linear interpolation between two samples at fractional position `frac` in [0, 1)
 
 ### `omkamra.dsp.library.math/triangular-window`
 
-Bartlett (triangular) window over the normalised phase `phase`. Rises linearly from 0 at phase 0 to 1 at 0.5 and back to 0 at 1, extending linearly outside [0, 1]. A raised-cosine (Hann) window is deliberately not provided yet: it needs `cos`, which belongs to P3.
+Bartlett (triangular) window over the normalised phase `phase`. Rises linearly from 0 at phase 0 to 1 at 0.5 and back to 0 at 1, extending linearly outside [0, 1]. A raised-cosine (Hann) window is deliberately not provided here; `cos` is a builtin on every target, so a caller can build one.
 
 - **Parameters:** `phase` float
 - **Controls:** none (not a process entry)
@@ -403,7 +403,7 @@ Feedback delay with a wet/dry mix: the library's musical-length line. `delay-lin
 
 ## `omkamra.dsp.library.control`
 
-Control-rate helpers: smooth a value, or limit how fast it may change. Both are stateful, so on the first frame the value starts from zero rather than from the target: a compile-time state initialiser cannot depend on a control, and per-instance initialisation belongs to the sequencing layer (P8).
+Control-rate helpers: smooth a value, or limit how fast it may change. Both are stateful, so on the first frame the value starts from zero rather than from the target: a compile-time state initialiser cannot depend on a control, so per-instance initialisation is the host's business.
 
 ### `omkamra.dsp.library.control/slew-limit`
 
@@ -465,7 +465,7 @@ Equal-power pan of a mono `sample` to a stereo pair. `position` runs -1 (hard le
 
 ### `omkamra.dsp.library.effect/stereo-spread`
 
-Haas-style stereo spreading: a delayed copy becomes the side signal, which widens a mono input without decorrelating it. `width` 0 is mono and 1 is fully spread. Both outputs share one delay line, so they stay consistent; note that this returns a record, so it is a module rather than a process entry — writing two channels needs a multi-channel process (P8).
+Haas-style stereo spreading: a delayed copy becomes the side signal, which widens a mono input without decorrelating it. `width` 0 is mono and 1 is fully spread. Both outputs share one delay line, so they stay consistent; note that this returns a record, so it is a module rather than a process entry — writing two channels needs a multi-channel process (`:process {:channels 2}`).
 
 - **Parameters:** `sample` float, `width` float, `delay` float
 - **Controls:** none (not a process entry)

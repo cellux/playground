@@ -457,3 +457,72 @@
             (str (name target) ": and the block is audible"))))
     (is (= (render :interpreter {:slots 2}) (render :jvm {:slots 2}))
         "the interpreter is the oracle for the JVM's fused instrument")))
+
+(defn- block-samples
+  "Every sample of a planar block, channel by channel."
+  [block]
+  (mapcat (fn [channel] (vec (aget ^objects block channel))) [0 1]))
+
+(defn- all-finite?
+  [samples]
+  (every? (fn [sample] (Double/isFinite (double sample))) samples))
+
+(deftest the-post-mix-chain-contains-a-non-finite-runaway
+  ;; 2.3: the voice pool contains a runaway *voice*, but the post-mix chain had
+  ;; no such rail, so a bus whose own state went non-finite reached the host
+  ;; output. `:post-drive` is a bus control, so forcing it non-finite drives the
+  ;; chain's distortion non-finite and the policy decides what the host hears.
+  ;; The `:off` arm is the check's teeth: without the rail the samples really do
+  ;; arrive non-finite.
+  (let [runaway (fn [containment precision]
+                  (let [instrument (ref/reference-synth {:target :jvm
+                                                         :containment containment
+                                                         :precision precision})
+                        block (if (= :f64 precision)
+                                (into-array (Class/forName "[D")
+                                            [(double-array 128) (double-array 128)])
+                                (planar-output 128))]
+                    (ref/set-effect-control! instrument :post-drive Double/NaN)
+                    (ref/note-on! instrument 60 1.0)
+                    (inst-program/render! instrument block 128)
+                    block))]
+    (is (false? (all-finite? (block-samples (runaway :off :f32))))
+        "with containment off a non-finite bus block reaches the host")
+    (is (true? (all-finite? (block-samples (runaway :sanitize :f32))))
+        "the sanitize policy contains every sample of a runaway bus block")
+    (is (true? (all-finite? (block-samples (runaway :reset :f32))))
+        "the reset policy contains a runaway bus block")
+    (is (true? (all-finite? (block-samples (runaway :reset :f64))))
+        "the f64 bus path contains a runaway bus block too"))
+  ;; 1.3: the *compiled bundle's* policy is the default, so a host that passes no
+  ;; `:containment` option -- a browser host is the one that does not -- still
+  ;; honours what the bundle was compiled with.
+  (testing "the compiled bundle's containment is the default"
+    (let [program (inst-program/compile-instrument ref/reference-instrument
+                                                   {:target :jvm
+                                                    :containment :off})
+          live (inst-program/instrument-pool program {})
+          block (planar-output 128)]
+      (ref/set-effect-control! live :post-drive Double/NaN)
+      (ref/note-on! live 60 1.0)
+      (inst-program/render! live block 128)
+      (is (some (fn [sample] (not (Double/isFinite (double sample))))
+                (block-samples block))
+          "a bundle compiled with :off must not be contained by a default :reset")))
+  ;; 1.3: `:reset` re-seeds the chain, so the *next* block recovers rather than
+  ;; inheriting the runaway's state.
+  (testing "the reset policy recovers the chain for the next block"
+    (let [live (inst-program/instrument-pool
+                (inst-program/compile-instrument ref/reference-instrument
+                                                 {:target :jvm
+                                                  :containment :reset})
+                {})
+          block (planar-output 128)]
+      (ref/set-effect-control! live :post-drive Double/NaN)
+      (ref/note-on! live 60 1.0)
+      (inst-program/render! live block 128)
+      (ref/set-effect-control! live :post-drive 1.5)
+      (ref/note-on! live 64 1.0)
+      (inst-program/render! live block 128)
+      (is (all-finite? (block-samples block))
+          "the block after a contained runaway must be finite: the bus was re-seeded"))))

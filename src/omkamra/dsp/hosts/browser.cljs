@@ -305,10 +305,12 @@
   `Kernel` and bus kernel; this is
   `omkamra.dsp.instrument.program/instrument-pool` with those handed in, so the
   live host is the same portable code the JVM runs."
-  [program]
-  (instrument-program/instrument-pool
-   program {:kernel (get-in program [:bundle :kernel])
-            :bus-kernel (:bus-kernel program)}))
+  ([program] (instrument-pool! program {}))
+  ([program options]
+   (instrument-program/instrument-pool
+    program (merge {:kernel (get-in program [:bundle :kernel])
+                    :bus-kernel (:bus-kernel program)}
+                   options))))
 
 ;; ---------------------------------------------------------------------------
 ;; AudioWorklet installation (P14)
@@ -333,6 +335,23 @@
   {:js "__omkamraDspJsProcessor"
    :wasm "__omkamraDspWasmProcessor"})
 
+(defn- parameter-declaration
+  "The description's entry for control `name` out of a `:parameter-defaults`
+  map, or nil.
+
+  An entry is either the declared default itself or the parameter's declaration
+  map (`{:default … :min … :max …}`). The map form is what lets a descriptor
+  carry the declared AudioParam range: the description is the only place a
+  `:min`/`:max` exists, because an artifact's ABI carries no such keys."
+  [defaults name]
+  (or (get defaults name) (get defaults (keyword name))))
+
+(defn- declared-value
+  "The `key` out of a `:parameter-defaults` entry when it is a declaration map,
+  otherwise nil (`:default` of a bare number is the number itself)."
+  [entry key]
+  (if (map? entry) (get entry key) nil))
+
 (defn parameter-descriptors
   "AudioWorklet `parameterDescriptors` for an artifact's controls, in ABI order.
 
@@ -342,28 +361,47 @@
   with parameters of its own (F5).
 
   `defaults` -- usually the runtime configuration's `:parameters`, keyed by name
-  or keyword -- supplies the *description's* default for a control that is a
-  declared parameter. An artifact's ABI carries no defaults, so without this a
-  node would start an untouched parameter at zero, and a pool runtime that reads
-  parameters per block would write that zero over the description's default."
+  or keyword -- supplies the *description's* default, and its declared `:min` and
+  `:max`, for a control that is a declared parameter. An artifact's ABI carries
+  no defaults or ranges, so without this a node would start an untouched
+  parameter at zero, and a pool runtime that reads parameters per block would
+  write that zero over the description's default; an undeclared range stays
+  open, as an unchecked AudioParam's always is."
   ([artifact] (parameter-descriptors artifact nil))
   ([artifact defaults]
    (mapv (fn [control]
-           (let [name (name (:name control))]
-             {:name name
-              :defaultValue (double (or (get defaults name)
-                                        (get defaults (keyword name))
-                                        (:default control)
-                                        0.0))
-              :automationRate "k-rate"}))
+           (let [name (name (:name control))
+                 declaration (parameter-declaration defaults name)
+                 value (if (map? declaration) (:default declaration) declaration)
+                 minimum (declared-value declaration :min)
+                 maximum (declared-value declaration :max)]
+             (cond-> {:name name
+                      :defaultValue (double (or value (:default control) 0.0))
+                      :automationRate "k-rate"}
+               (some? minimum) (assoc :minValue (double minimum))
+               (some? maximum) (assoc :maxValue (double maximum)))))
          (:controls (:abi artifact)))))
 
 (defn- control-arrays
-  [artifact]
-  (let [controls (:controls (:abi artifact))]
-    {:names (clj->js (mapv (comp name :name) controls))
-     :defaults (clj->js (mapv (fn [control] (double (or (:default control) 0.0)))
-                              controls))}))
+  "The adapter's ordered control names and their initial values for `artifact`.
+
+  A description default overrides the ABI's, for the same reason the descriptor
+  does: the pool runtime writes the adapter's defaults into its control array, so
+  a default left at the artifact's would be what an untouched parameter played
+  until its first AudioParam read."
+  ([artifact] (control-arrays artifact nil))
+  ([artifact defaults]
+   (let [controls (:controls (:abi artifact))]
+     {:names (clj->js (mapv (comp name :name) controls))
+      :defaults (clj->js
+                 (mapv (fn [control]
+                         (let [name (name (:name control))
+                               declaration (parameter-declaration defaults name)
+                               value (if (map? declaration)
+                                       (:default declaration)
+                                       declaration)]
+                           (double (or value (:default control) 0.0))))
+                       controls))})))
 
 (defn processor-options
   "The `processorOptions` a browser worklet node needs, from its artifact ABI.
@@ -371,10 +409,11 @@
   For `:js`, `:kernel-id` names the `globalThis` slot the shim published the
   kernel's `createKernel` under. For `:wasm`, `:wasm-bytes` is the assembled
   module and the memory layout is read from the artifact's canonical `:regions`."
-  [artifact {:keys [kernel-id wasm-bytes event-capacity max-block-frames]
+  [artifact {:keys [kernel-id wasm-bytes event-capacity max-block-frames
+                    parameter-defaults]
              :or {event-capacity 1024 max-block-frames 128}}]
   (let [abi (:abi artifact)
-        {:keys [names defaults]} (control-arrays artifact)
+        {:keys [names defaults]} (control-arrays artifact parameter-defaults)
         common {:channels (long (or (get-in abi [:channels :count]) 1))
                 :inputChannels (count (:inputs abi))
                 :controlNames names
@@ -463,15 +502,19 @@
       (.then (fn [_] result))))
 
 (defn- install-js-worklet!
-  [context artifact base-url base-name processor-name kernel-id kernel-source]
+  [context artifact base-url base-name processor-name kernel-id kernel-source
+   parameter-defaults]
   (add-base-and-shim!
    context base-url
    (registration-module artifact {:base-name base-name
                                   :processor-name processor-name
                                   :kernel-id kernel-id
-                                  :kernel-source (or kernel-source (:source artifact))})
+                                  :kernel-source (or kernel-source (:source artifact))
+                                  :parameter-defaults parameter-defaults})
    {:processor-name processor-name
-    :processor-options (processor-options artifact {:kernel-id kernel-id})}))
+    :processor-options (processor-options artifact
+                                          {:kernel-id kernel-id
+                                           :parameter-defaults parameter-defaults})}))
 
 (defn install-worklet!
   "Install a processor for `artifact` on `context`'s AudioWorklet.
@@ -490,7 +533,8 @@
   a pool runtime publishes `__omkamraDspPoolProcessor` rather than a per-target
   adapter -- and `:base-url` the module that defines it."
   ([context artifact] (install-worklet! context artifact {}))
-  ([context artifact {:keys [base-url base-name processor-name kernel-id kernel-source]
+  ([context artifact {:keys [base-url base-name processor-name kernel-id kernel-source
+                             parameter-defaults]
                       :or {processor-name "omkamra-dsp-kernel"}}]
    (let [target (:target artifact)
          ;; A target's own base adapter is the default, but a pool runtime is a
@@ -502,7 +546,7 @@
      (case target
        :js
        (install-js-worklet! context artifact base-url base-name processor-name
-                            kernel-id kernel-source)
+                            kernel-id kernel-source parameter-defaults)
 
        :wasm
        (-> (assemble-wasm! (:wat artifact))
@@ -511,8 +555,12 @@
               (add-base-and-shim!
                context base-url
                (registration-module artifact {:base-name base-name
-                                              :processor-name processor-name})
+                                              :processor-name processor-name
+                                              :parameter-defaults parameter-defaults})
                {:processor-name processor-name
-                :processor-options (processor-options artifact {:wasm-bytes bytes})}))))
+                :processor-options (processor-options
+                                    artifact
+                                    {:wasm-bytes bytes
+                                     :parameter-defaults parameter-defaults})}))))
 
        (synth/fail "this DSP target has no worklet adapter" {:target target})))))

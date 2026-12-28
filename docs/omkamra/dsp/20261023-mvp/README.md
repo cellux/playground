@@ -53,10 +53,9 @@ the idea file `MODULATION.md` grew from, kept as the record of where the design 
   decision, `R` a working rule, `T` a trap, `P` a phase, and `M`, `F` and `H` are
   lettered workstreams that sit off the P spine because nothing in the spine depends
   on them.
-- **A design note is not a decision yet.** `MODULATION.md`, and the idea file it
-  grew from (`src/omkamra/dsp/docs/modulation.md`, outside this directory), record a
-  design while it is still moving; an item becomes durable by graduating into
-  `DECISIONS.md`, and until then the note says so and marks what is open.
+- **A design note is not a decision yet.** `MODULATION.md` records a design while
+  it is still moving; an item becomes durable by graduating into `DECISIONS.md`,
+  and until then the note says so and marks what is open.
 - **The handoff** is the last entry of `DIARY.md` and the only diary entry that is
   rewritten in place. It holds where we are, what is next, and what shapes the next
   decision — pointers, not copies, because anything durable belongs to the file that

@@ -13,11 +13,11 @@
   implementation in two worlds, and the check is what says so, per definition,
   every time the suite runs.
 
-  Two things are deliberately not failures here. A definition whose unit reaches
-  for a library definition cannot be linked in the page, because the page has not
-  been given those definitions — that is P13d's browser definition registry, and
-  the count is reported as `:skipped` so the gap stays visible instead of being a
-  green nothing. Everything else that goes wrong is a failure, including an
+  One thing is deliberately not a failure here: a definition the *JVM* could not
+  compile cannot be compared, and the count is reported as `:uncompilable` so the
+  gap stays visible instead of being a green nothing. (A definition that calls a
+  library one is not a gap: P13d's browser definition registry is what lets the
+  page link it.) Everything else that goes wrong is a failure, including an
   exception: a compiler that throws is exactly what this check exists to catch."
   (:require [cljs.reader :as reader]
             [omkamra.dsp :as dsp]
@@ -118,6 +118,32 @@
               :detail (str "compiling to an artifact threw: " error)}]))))
     emission/precisions)))
 
+(defn- comparison-result
+  "One case's suite shape: its differences, each rendered as its own `:detail`."
+  [id differences]
+  {:case id
+   :passed? (empty? differences)
+   :failures (mapv #(assoc % :detail (pr-str %)) differences)})
+
+(defn- comparison-failure
+  "The shape a case takes when compiling it threw."
+  [id label error]
+  {:case id
+   :passed? false
+   :failures [{:detail (str label " threw: " error)}]})
+
+(defn- descriptor-and-ir-differences
+  "The descriptor and canonical-IR comparisons a linked definition's own
+  differences start with, shared by the source and served-definition checks."
+  [definition ir-value entry]
+  (concat
+   (when-let [d (diff/first-difference (descriptor/normalize definition)
+                                       (:normalized entry))]
+     [(assoc d :detail (str "descriptor differs: " (pr-str d)))])
+   (when-let [d (diff/text-difference (ir/canonical-text ir-value)
+                                      (:canonical entry))]
+     [(assoc d :detail (str "canonical IR differs: " (pr-str d)))])))
+
 (defn- compare-case
   [[id entry]]
   (try
@@ -143,13 +169,9 @@
           artifacts (artifact-differences entry (:emissions entry) unit)
           differences (concat compiled (when serialized [serialized])
                               emitted artifacts)]
-      {:case id
-       :passed? (empty? differences)
-       :failures (mapv #(assoc % :detail (pr-str %)) differences)})
+      (comparison-result id differences))
     (catch :default error
-      {:case id
-       :passed? false
-       :failures [{:detail (str "compiling threw: " error)}]})))
+      (comparison-failure id "compiling" error))))
 
 (defn check!
   "Fetch the payload, compile it here, and return one check in the suite's shape."
@@ -159,30 +181,22 @@
        (fn [text]
          (let [{:keys [cases uncompilable]} (reader/read-string text)
                rows (mapv compare-case cases)
-               failed (filterv (fn [row] (and (not (::skipped row))
-                                              (not (:passed? row))))
-                               rows)
-               not-compiled (filterv ::skipped rows)
+               failed (filterv (complement :passed?) rows)
                uncompilable (or uncompilable [])]
            {:name "compiler equivalence"
             :passed? (and (empty? failed) (empty? uncompilable))
             :case-count (count rows)
             :case-failures (count failed)
-            :skipped (mapv ::skipped not-compiled)
             :detail (str "compiled " (count rows) " catalog definitions in the page"
                          " and compared each with the JVM's own normalization,"
                          " linked unit, IR, canonical IR text, emitted JS forms and"
                          " module, and Wasm module"
-                         (when (seq not-compiled)
-                           (str "; skipped " (count not-compiled)
-                                " that call library definitions the page has not"
-                                " been given (P13d's registry)"))
                          (when (seq uncompilable)
                            (str "; " (count uncompilable) " the JVM could not compile"))
                          (when-let [row (first failed)]
                            (str "; first failure: " (:case row) " — "
                                 (:detail (first (:failures row))))))
-            :cases (into [] (comp (remove ::skipped)) rows)})))))
+            :cases rows})))))
 
 ;; ---------------------------------------------------------------------------
 ;; Source equivalence (P13d)
@@ -241,23 +255,14 @@
                      (ir/lower-unit unit)
                      (ir/lower-process unit {:channels (:channels entry)}))
           differences (concat
-                       (when-let [d (diff/first-difference (descriptor/normalize captured)
-                                                           (:normalized entry))]
-                         [(assoc d :detail (str "descriptor differs: " (pr-str d)))])
-                       (when-let [d (diff/text-difference (ir/canonical-text ir-value)
-                                                          (:canonical entry))]
-                         [(assoc d :detail (str "canonical IR differs: " (pr-str d)))])
+                       (descriptor-and-ir-differences captured ir-value entry)
                        (emission/differences unit {:entry (:entry entry)
                                                    :channels (:channels entry)}
                                              (:emissions entry))
                        (source-artifact-differences entry))]
-      {:case id
-       :passed? (empty? differences)
-       :failures (mapv #(assoc % :detail (pr-str %)) differences)})
+      (comparison-result id differences))
     (catch :default error
-      {:case id
-       :passed? false
-       :failures [{:detail (str "compiling source threw: " error)}]})))
+      (comparison-failure id "compiling source" error))))
 
 ;; ---------------------------------------------------------------------------
 ;; Compiling given definitions here (P13d)
@@ -277,21 +282,12 @@
                      (ir/lower-unit unit)
                      (ir/lower-process unit {:channels (:channels entry)}))
           differences (concat
-                       (when-let [d (diff/first-difference (descriptor/normalize definition)
-                                                           (:normalized entry))]
-                         [(assoc d :detail (str "descriptor differs: " (pr-str d)))])
-                       (when-let [d (diff/text-difference (ir/canonical-text ir-value)
-                                                          (:canonical entry))]
-                         [(assoc d :detail (str "canonical IR differs: " (pr-str d)))])
+                       (descriptor-and-ir-differences definition ir-value entry)
                        (emission/differences unit entry (:emissions entry))
                        (artifact-differences entry (:emissions entry) unit))]
-      {:case id
-       :passed? (empty? differences)
-       :failures (mapv #(assoc % :detail (pr-str %)) differences)})
+      (comparison-result id differences))
     (catch :default error
-      {:case id
-       :passed? false
-       :failures [{:detail (str "compiling " id " threw: " error)}]})))
+      (comparison-failure id (str "compiling " id) error))))
 
 (defn check-definitions!
   "Fetch a payload of compiled definitions from `url` and compile each here.

@@ -3,7 +3,7 @@
 
   Both are stateful, so on the first frame the value starts from zero rather than
   from the target: a compile-time state initialiser cannot depend on a control,
-  and per-instance initialisation belongs to the sequencing layer (P8)."
+  so per-instance initialisation is the host's business."
   #?(:clj (:require [omkamra.dsp :as dsp]
                     ;; Resolved by the linker from the quoted DSP bodies, which
                     ;; clj-kondo cannot see as uses.

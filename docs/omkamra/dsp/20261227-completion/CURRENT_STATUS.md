@@ -34,14 +34,14 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
   - **F (F0–F5):** Voice fusion deployed through pool, instrument, lanes, and worklets.
   - **H2–H5:** Post-mix bus lanes/shared (`D67`), per-channel lane (`D68`), stateless fused slot identity (`D70`), array fields in arrays of records (`D71`).
   - **Standard library:** 9 `.cljc` modules (`src/omkamra/dsp/library/*.cljc`, 809 lines) complete with no stubs.
-- **Last recorded test run** (2026-12-31, after `D137`):
-  - JVM: **382 tests / 3,377 assertions / 0 failures / 0 errors**, over 29 test
+- **Last recorded test run** (after the follow-up work, `D139`–`D143`):
+  - JVM: **386 tests / 3,400 assertions / 0 failures / 0 errors**, over 30 test
     namespaces
-  - Browser: **73/73 checks**
-  - Target verdicts (`run-all!`, the gate since `D133`): **JVM 382 tests,
-    JavaScript 51/51 rows, Wasm 54/54 rows, shared 1/1**, 341 parity cases with 0
-    gaps, and the partition reading total (73 checks: js 18, wasm 21, shared 33,
-    umbrella 1, none unowned) — 88s, against 146s for the same verdicts run as
+  - Browser: **81/81 checks**
+  - Target verdicts (`run-all!`, the gate since `D133`): **JVM 386 tests,
+    JavaScript 58/58 rows, Wasm 58/58 rows, shared 1/1**, 341 parity cases with 0
+    gaps, and the partition reading total (81 checks: js 22, wasm 22, shared 36,
+    umbrella 1, none unowned) — 89s, against 146s for the same verdicts run as
     three page runs. Six JVM budgets met and three on each browser target, and the
     runtime zero-allocation arm green on four adapter render paths. `run-everything` was folded into it: with the
     browser verdicts read out of one page run the two calls cost the same, and one
@@ -51,10 +51,11 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
     checks, so adding one cannot quietly change what the quoted 341 means)
   - `clj-kondo` and `cljfmt` clean across the sources
 - **What has closed since:** the note above the table, and [`PHASES.md`](PHASES.md)
-  per slice. What H1's acceptance list still has unchecked is in the handoff at
-  the end of [`DIARY.md`](DIARY.md).
-- **Not yet done:**
-  - **P16** — in, except three items:
+  per slice. H1's acceptance list has nothing unchecked: the last items
+  (channel lanes, shared controls, `:activity` freeing, per-slot reset, and the
+  lifecycle messages) and the browser halves of bugs 2 and 3 are in (`D137`).
+- **Not yet done:** nothing. What had been listed here is all closed:
+  - **P16** — in:
     - the shared `.cljc` modules (**done**): one comparator, the systematic
       operator vectors and the refusal table;
     - the three nREPL target suites (**done**, `run-all!` as the gate) and the
@@ -93,13 +94,13 @@ Read this before starting implementation under [`PLAN.md`](PLAN.md).
 | Core language, IR, linking, 4 targets | Done | Bugs in `lower-call`, `inline-value`, `:array-id`, `check-function-entry!` for `:jvm`, `f64-sin-cos`, operand re-emission |
 | Browser compilation (SCI + Squint + WAT) | Done | `compiler equivalence` 60/60, `source equivalence` 8 cases + reference synth |
 | Wasm ABI & memory layout (`P12`) | Done | Redundant metadata keys (`:memory` flat offsets omit `:shared-offset`; repeated `:abi`/`:module`/`:metadata`/`:wasm-abi`) |
-| WABT assembly (`D73`) | Browser-side | Pinned to `"wabt": "1.0.39"` in `package.json`; `:bytes nil` from `dsp/compile`; currently only invoked inside `harness/testbed.cljs` |
+| WABT assembly (`D73`) | Done | Pinned to `"wabt": "1.0.39"` in `package.json`; the browser host assembles (`hosts/browser.cljs`), and the page's own WABT loader is gone (`D136`) |
 | Standard library (`P7`) | Done | `library/doc.clj` writes to stale nonexistent path; minor stale docstrings |
 | Voice pool, fusion, bus, modulation | Done | `fused-jvm-kernel` missing `:reset!` NPE; `wasm-bus-kernel` skips initial `reset`; host modulation & sequencer allocate |
-| P14 — Worklet installation | **Done** | `testbed.clj` runs `squint/compile-string` + `str/replace` per request; `testbed.cljs` hardcodes `processorOptions`; JS/Wasm adapters asymmetric |
-| H1 — Worklet pool runtime | **5a–5c done** | In the scope now: the pool's own port API, lanes, AudioWorklet parameters, and sample-accurate mono and planar note dispatch (`D123`–`D125`). Implemented but not yet differentially checked: channel lanes, shared controls, `:activity` freeing, per-slot reset, and post-render lifecycle messages |
-| P15 — Safety, diagnostics, optimization | **Done** | Only P15a capability table exists; no static safety checks, no unified `:dsp/error`, no debug dumps, `:optimize` never read |
-| P16 — Conformance & release gates | **Open** | Automated JVM + browser suites exist, but fragmented/duplicated; no NaN/`-0.0` diff reports; no shared malformed/conversion vectors; no EDN budgets (CI dropped per 2026-12-27 plan) |
+| P14 — Worklet installation | **Done** | Artifact-driven installation through `hosts/browser.cljs`; symmetric standalone JS/Wasm adapters with no `squint_core` import; canonical Wasm `:regions` metadata; a zero-allocation audio callback (`D102`/`D103`) |
+| H1 — Worklet pool runtime | **Done** | The pool's own port API, lanes, AudioWorklet parameters, and sample-accurate mono and planar note dispatch (`D123`–`D125`), and the last acceptance items (`D137`): channel lanes, shared controls, `:activity` freeing, per-slot reset, and the lifecycle messages |
+| P15 — Safety, diagnostics, optimization | **Done** | The `:dsp/error` envelope, static diagnostics, debug dumps, conservative `:optimize true`, and the zero-allocation host paths (`D106`–`D119`) |
+| P16 — Conformance & release gates | **Done** | One comparator, the operator vectors, the refusal table, three target suites behind one gate, the budget sensors, and the testbed dedup (`D126`–`D136`) |
 
 Every defect named in the Notes column of this table has since been fixed, and the
 row's Status says which workstream owned it.
@@ -111,8 +112,10 @@ row's Status says which workstream owned it.
 *The audit as written on 2026-12-27, kept as the input the work was planned from —
 its line numbers are that baseline's, as the note above says. Every bug below has
 since been fixed, and [`PHASES.md`](PHASES.md) C1 names each one's regression
-test; the two that have no browser check asserting their behaviour yet are named
-in that same note.*
+test. Where a bug's behaviour is only observable in the page it has a browser
+check too — including the two named in the note at the top of this file (the
+per-voice adapter's `status` and its latched event set, and the pool worklet's
+constructor error).*
 
 *No `TODO`, `FIXME`, `HACK`, `XXX`, `not yet`, or `unimplemented` markers exist under `src/omkamra/dsp*`.* The following are real code defects discovered by audit:
 

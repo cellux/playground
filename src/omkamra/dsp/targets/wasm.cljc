@@ -1679,12 +1679,9 @@
        :exports exports
        ;; The layout is authoritative through `:regions`; there are no flat
        ;; `:input-offset`/`:output-offset`/`:lanes-offset` copies beside it (P14).
-       :memory memory
-       :abi {:kind :wasm-process
-             :exports exports
-             :memory memory
-             :state-storage :linear-memory
-             :control-storage :parameters}})))
+       ;; The ABI is `compile-artifact`'s, from `artifact-base`; a copy here would
+       ;; be a second one, so there is none.
+       :memory memory})))
 
 ;; ---------------------------------------------------------------------------
 ;; Artifact construction

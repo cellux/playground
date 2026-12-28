@@ -34,6 +34,17 @@
   {:process {:input false :controls [{:name amount}]}}
   amount)
 
+(omkamra.dsp/defn follow-amount-stereo
+  "Output the `amount` control on both channels, every frame.
+
+  The stereo twin of `follow-amount`: it is the kernel a multi-channel
+  event-splitting check renders, so an event that changes `amount` at frame `k`
+  is visible in *both* output planes at exactly `k`."
+  [amount]
+  {:process {:input false :channels 2 :controls [{:name amount}]}}
+  (do (buffer-store :output 0 0 amount)
+      (buffer-store :output 1 0 amount)))
+
 (def one-pole (:definition (omkamra.dsp.harness.catalog/case-by-id :one-pole)))
 
 ;; A named state-record shape and a definition that uses it, so the linker's
