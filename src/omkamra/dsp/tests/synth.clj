@@ -439,7 +439,8 @@
       (is (= normalized (synth/normalize-description normalized)))
       (is (= 4 (:capacity normalized)))
       (is (= :poly (:mode normalized)))
-      (is (= synth/default-held-notes (:held-notes normalized)))
+      (is (= 0 (:held-notes normalized)))
+      (is (true? (:retrigger? normalized)))
       (is (= :oldest (:stealing normalized)))
       (is (= synth/default-tuning (:tuning normalized)))
       (is (= [:attack :decay :release :sustain] (sort (keys (:parameters normalized)))))
@@ -458,6 +459,9 @@
                 {:mode :mono}]
                ["absurd held-note capacity" #"held-note capacity"
                 {:held-notes (inc synth/max-held-notes)}]
+               ["a polyphonic synth with a held-note stack"
+                #"polyphonic synth cannot keep a held-note stack"
+                {:mode :poly :held-notes 2}]
                ["unsupported stealing" #"stealing policy is not supported"
                 {:stealing :loudest}]
                ["unsupported channel count" #"output channels must be 1 or 2"
@@ -661,7 +665,10 @@
   (mapv #(select-keys % [:index :note :state]) (pool/voice-snapshot pool)))
 
 (deftest mono-keeps-one-voice-and-has-no-fallback
-  (let [pool (pool-for (assoc sine-voice-description :mode :mono :capacity 1))]
+  ;; `:mono` with no held-note stack: every note-on retriggers, and a release of
+  ;; any note but the sounding one is ignored (N17).
+  (let [pool (pool-for (assoc sine-voice-description :mode :mono :held-notes 0
+                              :capacity 1))]
     (is (= [0 0 0] (mapv #(pool/note-on! pool %) [60 64 67]))
         "every note-on retriggers the one voice")
     (is (= [{:index 0 :note 67 :state :active}] (modes pool)))
@@ -677,8 +684,10 @@
 
 (deftest legato-falls-back-without-retriggering
   ;; The stack is [60 64 67] with 67 sounding; releasing a note *under* the
-  ;; sounding one changes nothing, and the sounding one falls back to 60.
-  (let [pool (pool-for (assoc sine-voice-description :mode :legato :capacity 1))]
+  ;; sounding one changes nothing, and the sounding one falls back to 60. `:mono`
+  ;; keeps the stack by default; `:retrigger? false` is legato (N17).
+  (let [pool (pool-for (assoc sine-voice-description :mode :mono :retrigger? false
+                              :capacity 1))]
     (doseq [note [60 64 67]] (pool/note-on! pool note))
     (testing "a release underneath the sounding note changes nothing"
       (is (= 0 (pool/note-off! pool 64)))
@@ -694,31 +703,37 @@
       (is (= [:releasing] (mapv :state (modes pool)))))))
 
 (deftest legato-holds-the-envelope-where-retrigger-restarts-it
-  (let [render (fn [mode]
-                 (render-bits (compiled (assoc sine-voice-description :mode mode :capacity 1))
+  (let [render (fn [retrigger?]
+                 (render-bits (compiled (assoc sine-voice-description :mode :mono
+                                               :retrigger? retrigger? :capacity 1))
                               [[:on {:note 60}] [:render] [:on {:note 64}] [:render]] 64))
-        legato (render :legato)
-        retrigger (render :retrigger)
+        legato (render false)
+        retrigger (render true)
         sample (fn [block index] (Float/intBitsToFloat (int (nth block index))))]
-    (is (not= legato retrigger) "the two modes really do differ")
+    (is (not= legato retrigger) "the two bindings really do differ")
     (testing "a retrigger restarts the envelope from zero"
       (is (< (Math/abs (double (sample retrigger 64))) 1.0e-3)))
     (testing "legato keeps its level, so the note change is audible only in pitch"
       (is (> (Math/abs (double (sample legato 64))) 1.0e-3)))
-    (testing "and `:retrigger` keeps the same note stack as `:legato`"
-      (let [pool (pool-for (assoc sine-voice-description :mode :retrigger :capacity 1))]
+    (testing "and `:retrigger? true` keeps the same note stack as legato"
+      (let [pool (pool-for (assoc sine-voice-description :mode :mono
+                                  :retrigger? true :capacity 1))]
         (doseq [note [60 64 67]] (pool/note-on! pool note))
         (pool/note-off! pool 67)
         (is (= [{:index 0 :note 64 :state :active}] (modes pool)))))))
 
 (deftest every-mode-renders-what-the-interpreter-renders
-  (doseq [mode [:mono :legato :retrigger]]
+  (doseq [[label options] [["mono without a stack" {:held-notes 0}]
+                           ["legato" {:retrigger? false}]
+                           ["retrigger" {:retrigger? true}]]]
     (let [events [[:on {:note 60}] [:render] [:on {:note 64}] [:render]
                   [:off {:note 64}] [:render] [:off {:note 60}] [:render]]
-          description (assoc sine-voice-description :mode mode :capacity 1)]
+          description (assoc sine-voice-description :mode :mono :capacity 1
+                             :held-notes (get options :held-notes synth/default-held-notes)
+                             :retrigger? (get options :retrigger? true))]
       (is (= (render-bits (compiled description) events 64)
              (render-bits (compiled description {:target :interpreter}) events 64))
-          (str mode " renders the same on the JVM and the interpreter")))))
+          (str label " renders the same on the JVM and the interpreter")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Rendering

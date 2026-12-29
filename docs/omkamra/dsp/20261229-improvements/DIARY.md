@@ -138,26 +138,47 @@ keep working while the canonical value downstream is orthogonal.
 Verification: full gate green — JVM **413 tests / 0 failures**, page **77/77**,
 JS **54/54**, Wasm **54/54**, shared **1/1**, parity **353 cases / 0 gaps**.
 
+## 2026-12-29 — P4 part 2 (N17) and P5 (docs & gate)
+
+Voice allocation is now `:mode` `#{:poly :mono}` plus two orthogonal options:
+`:held-notes` (0 disables the fallback stack; default 0 for `:poly`, 8 for
+`:mono`; non-zero with `:poly` refused) and `:retrigger?` (default true). The old
+four-mode enum is gone; the mappings are `:legato` =
+`{:mode :mono :retrigger? false}`, `:retrigger` =
+`{:mode :mono :retrigger? true}`, and the old no-fallback `:mono` =
+`{:mode :mono :held-notes 0}`.
+
+- `synth.cljc`'s vocabulary drops `:legato`/`:retrigger`/`monophonic-modes`;
+  `mode-codes` is `{:poly 0 :mono 1}`; `normalize-description` validates the two
+  modes, the held-note range, and the `:poly`-with-stack refusal, and the
+  normalized description and runtime config carry `:retrigger?`.
+- `synth/pool.cljc` carries `stack?` (from a positive `:held-notes`) and
+  `retrigger?` on the `VoicePool`; note-on/off dispatch on `:mode` and the stack
+  flag, with `:retrigger?` supplying the boolean the old codes did.
+- The mode tests in `tests/synth.clj` moved to the options; the pool's
+  dispatch docstrings now describe the stack as a `:held-notes` capacity.
+
+**P5.** `LIBRARY.md` regenerated (byte-identical — N5/N7/N17 do not change the
+library). All three Shadow builds compile with 0 warnings. `clj-kondo` and
+`cljfmt` are clean.
+
+**Final gate: all 19 items done and every target green.** JVM **413 tests / 0
+failures**, page **77/77**, JS **54/54**, Wasm **54/54**, shared **1/1**, parity
+**353 cases / 0 gaps**, coverage 77 checks / 0 unowned.
+
 ## HANDOFF
 
-**State.** P1–P4/N5 (N1–N5, N6–N16, N18, N19) are done; the full gate
-(`omkamra.dsp.tests.suite/run-all!`) is green: JVM 413 tests / 0 failures, page
-77/77, JS 54/54, Wasm 54/54, parity 353 cases / 0 gaps, coverage total. All three
-Shadow builds compile warning-free. P1+P2 are committed at **`2c32c6c`**, N7 at
-its own commit, N5 follows.
+**State.** Every item is done — P1 (N4, N8, N15, N13, N10, N16, N18, N19), P2
+(N6, N9, N11, N12, N14), P3 (N1, N2, N3, N7), P4 (N5, N17), and P5 (docs and the
+full gate). The gate (`omkamra.dsp.tests.suite/run-all!`) is green: JVM **413
+tests / 0 failures**, page **77/77**, JS **54/54**, Wasm **54/54**, shared
+**1/1**, parity **353 cases / 0 gaps**, coverage 77 checks / 0 unowned. All three
+Shadow builds compile warning-free; `clj-kondo` and `cljfmt` are clean.
 
-**Open: N17** — the last item, voice modes.
+**Commits.** P1+P2 at `2c32c6c`, N7 at its own commit, N5 at its own, N17
+following.
 
-- **N17 (voice modes).** `synth.cljc` exposes `:mode` `#{:poly :mono}` plus
-  `:held-notes` (0 disables the stack; default 0 for `:poly`, 8 for `:mono`) and
-  `:retrigger?`; map `:legato`/`:retrigger` as the plan says. `synth/pool.cljc`
-  reads `synth/mode-codes` and dispatches on `mode-poly`/`mode-mono`; the stack
-  dispatch (`stack-note-on!`/`stack-note-off!`) becomes `stack?`-gated, with
-  `retrigger?` supplying the boolean the old `:legato`/`:retrigger` codes did.
-  Update `normalize-description`, `runtime-config`, and the tests in
-  `tests/synth.clj`.
-
-**Checks in use.** `clj-kondo --lint src/omkamra/dsp --cache false` and
+**Checks.** `clj-kondo --lint src/omkamra/dsp --cache false` and
 `cljfmt check src/omkamra/dsp`; the dev JVM's `omkamra.dev.tools/reload`,
 `shadow.cljs.devtools.server/start!` + `shadow.cljs.devtools.api/compile`, and
 `omkamra.dsp.tests.suite/run-all!`.

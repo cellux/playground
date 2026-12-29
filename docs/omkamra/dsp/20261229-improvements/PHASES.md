@@ -54,16 +54,15 @@ edits a smaller tree.
 - N7 — standardize defining forms so the options map precedes params/fields;
   update `capture.cljc`, `sci.cljc`, the clj-kondo hook, and all callers. *(done)*
 
-### P4 — Orthogonalization *(N5 done; N17 open)*
+### P4 — Orthogonalization *(done)*
 
 - N5 — factor `:control-bindings` into `{:scope :rate :combine}`. *(done)*
-- N17 — factor voice mode into `:mode` / `:held-notes` / `:retrigger?`.
+- N17 — factor voice mode into `:mode` / `:held-notes` / `:retrigger?`. *(done)*
 
-### P5 — Docs & full gate *(partly done)*
+### P5 — Docs & full gate *(done)*
 
-- `LIBRARY.md` regenerated after each library change; regenerate again if N5/N7/N17
-  touch the library.
-- The three Shadow builds were compiled after P3 and are warning-free; recompile
-  after any further change.
-- `omkamra.dsp.tests.suite/run-all!` was green after P3 (JVM 411/0, page 77/77,
-  JS 54/54, Wasm 54/54, parity 353/0); run it again after N5/N7/N17.
+- `LIBRARY.md` is regenerated and byte-identical (N5/N7/N17 do not change the
+  library).
+- All three Shadow builds compile with 0 warnings.
+- `omkamra.dsp.tests.suite/run-all!` is green: JVM 413/0, page 77/77, JS 54/54,
+  Wasm 54/54, shared 1/1, parity 353/0, coverage 77 checks / 0 unowned.

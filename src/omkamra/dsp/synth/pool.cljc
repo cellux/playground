@@ -131,8 +131,6 @@
 ;; keyword once, at construction, and the audio path compares numbers.
 (def ^:private mode-poly 0)
 (def ^:private mode-mono 1)
-(def ^:private mode-legato 2)
-(def ^:private mode-retrigger 3)
 
 ;; Storage kinds, mirroring `omkamra.dsp.synth/storage-kinds`. The pool reads a
 ;; plan once, at construction, and the audio path compares numbers.
@@ -250,6 +248,7 @@
 (deftype VoicePool
          [config kernel capacity max-block-frames handles states notes channels ages
           velocities frequencies kinds indices values stats mode
+          stack? retrigger?
           per-voice-params pv-count shared-params parameter-slots lane-scopes
           channel-lane-names channel-lane-banks
           shared-controls slot-owner instance-mixed
@@ -303,7 +302,11 @@
             (synth/fail "a synth runtime configuration has no encodable voice mode"
                         {:mode (:mode config)
                          :supported (vec (sort (keys synth/mode-codes)))}))
-        held-capacity (long (or (:held-notes config) 1))
+        ;; `:held-notes` 0 disables the fallback stack (N17); a positive value is
+        ;; its capacity. `:retrigger?` only matters when the stack exists.
+        held-capacity (long (or (:held-notes config) 0))
+        stack? (pos? held-capacity)
+        retrigger? (not (false? (:retrigger? config)))
         bend-range (double (or (:bend-range config) synth/default-bend-range))
         plan (vec (:control-plan config))
         ;; Every voice has its own lane region, so a lane's *scope* decides how a
@@ -414,6 +417,7 @@
                 (make-doubles capacity) (make-doubles capacity)
                 kinds indices values (make-longs stat-count)
                 (long mode)
+                stack? retrigger?
                 per-voice-params pv-count shared-params parameter-slots lane-scopes
                 channel-lane-names channel-lane-banks
                 shared-controls slot-owner
@@ -995,13 +999,14 @@
                (if (zero? (aget states index)) active (inc active)))))))
 
 ;; ---------------------------------------------------------------------------
-;; The held-note stack (`:legato` and `:retrigger`)
+;; The held-note stack (`:mono` with a positive `:held-notes`)
 ;; ---------------------------------------------------------------------------
 ;;
-;; A monophonic mode that falls back to the previously held note needs to
+;; A monophonic synth that falls back to the previously held note needs to
 ;; remember which notes are down, in order. The stack is bounded by the
 ;; description's `:held-notes` capacity and lives in primitive arrays, so
-;; pushing, removing, and reading the top allocate nothing.
+;; pushing, removing, and reading the top allocate nothing. A zero capacity means
+;; no stack: `:mono` is then plain last-note wins (N17).
 
 (defn- stack-depth
   [^VoicePool pool]
@@ -1116,9 +1121,9 @@
     0))
 
 (defn- stack-note-on!
-  "A note-on in `:legato` or `:retrigger`. Both remember held notes so a release
-  falls back to the previous one; they differ only in whether an *overlapping*
-  note-on retriggers the voice."
+  "A note-on in `:mono` with a held-note stack. The stack remembers held notes so
+  a release falls back to the previous one; `retrigger?` says whether an
+  *overlapping* note-on restarts the voice, or takes over the pitch legato."
   [^VoicePool pool note velocity channel retrigger?]
   (let [^longs states (.-states pool)
         ^longs stats (.-stats pool)
@@ -1184,7 +1189,7 @@
       0)))
 
 (defn- stack-note-off!
-  "Release `note` in `:legato` or `:retrigger`. A release of the sounding note
+  "Release `note` when a held-note stack is kept. A release of the sounding note
   falls back to the previously held one, changing pitch without retriggering the
   envelope; releasing the last held note releases the voice."
   [^VoicePool pool note channel]
@@ -1212,10 +1217,10 @@
 
   `velocity` is the note-on velocity (0..1) and `channel` defaults to 0. What
   the call means depends on the pool's declared mode: `:poly` takes the lowest
-  free voice (or the stolen one), and `:mono`/`:legato`/`:retrigger` use the one
-  voice and consult the held-note stack. Whichever it is, a voice that was not
-  free is reset first, so the result never depends on which voice happened to be
-  taken.
+  free voice (or the stolen one), and `:mono` uses the one voice, consulting the
+  held-note stack and `:retrigger?` when one is kept (N17). Whichever it is, a
+  voice that was not free is reset first, so the result never depends on which
+  voice happened to be taken.
 
   Everything that can fail was checked when the pool was built, so this never
   throws, allocates, locks, or logs. A call on a destroyed pool is counted
@@ -1231,19 +1236,21 @@
      (let [mode (.-mode pool)]
        (cond
          (== mode mode-poly) (poly-note-on! pool note velocity channel)
-         (== mode mode-mono) (mono-note-on! pool note velocity channel)
-         (== mode mode-legato) (stack-note-on! pool note velocity channel false)
-         (== mode mode-retrigger) (stack-note-on! pool note velocity channel true)
-         :else (poly-note-on! pool note velocity channel))))))
+         ;; `:mono` with a held-note stack falls back on release and consults
+         ;; `:retrigger?` on an overlap; without the stack it is plain last-note
+         ;; wins (N17).
+         (.-stack? pool) (stack-note-on! pool note velocity channel (.-retrigger? pool))
+         :else (mono-note-on! pool note velocity channel))))))
 
 (defn note-off!
   "Release `note` on `channel`. Returns how many voices began releasing.
 
   In `:poly` every voice sounding the note releases, which is what makes a
   repeated note-on followed by one note-off behave as a player expects.
-  In `:legato` and `:retrigger` the release may instead fall back to a previously
-  held note, and in `:mono` it releases only when the sounding note is the one
-  released. A note-off for a note no voice is playing is ignored, not an error:
+  In `:mono` with a held-note stack the release may instead fall back to a
+  previously held note; without one it releases only when the sounding note is
+  the one released. A note-off for a note no voice is playing is ignored, not an
+  error:
   it is a legitimate race in a stream of events."
   ([^VoicePool pool note] (note-off! pool note 0))
   ([^VoicePool pool note channel]
@@ -1251,10 +1258,9 @@
      0
      (let [mode (.-mode pool)]
        (cond
-         (== mode mode-mono) (mono-note-off! pool note channel)
-         (== mode mode-legato) (stack-note-off! pool note channel)
-         (== mode mode-retrigger) (stack-note-off! pool note channel)
-         :else (poly-note-off! pool note channel))))))
+         (== mode mode-poly) (poly-note-off! pool note channel)
+         (.-stack? pool) (stack-note-off! pool note channel)
+         :else (mono-note-off! pool note channel))))))
 
 (defn all-notes-off!
   "Release every sounding voice. Returns how many."
@@ -1265,7 +1271,7 @@
           ^longs stats (.-stats pool)
           mode (.-mode pool)
           capacity (.-capacity pool)]
-      (if (or (== mode mode-mono) (== mode mode-legato) (== mode mode-retrigger))
+      (if (== mode mode-mono)
         (do (aset ^longs (.-held-depth pool) 0 0)
             (if (= voice-active (aget states 0))
               (do (aset states 0 (long voice-releasing))

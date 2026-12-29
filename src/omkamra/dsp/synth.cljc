@@ -33,33 +33,28 @@
 ;; ---------------------------------------------------------------------------
 
 (def voice-modes
-  "The voice allocation modes this description may declare.
+  "The voice allocation modes this description may declare (N17).
 
-  `:poly` gives every note its own voice. `:mono`, `:legato`, and `:retrigger`
-  are single-voice modes — their `:capacity` must be 1 — and differ only in how a
-  new note relates to a held one, so the mode is a declared allocation policy
-  rather than a different voice.
+  `:poly` gives every note its own voice. `:mono` keeps one voice — its
+  `:capacity` must be 1 — and how it relates a new note to a held one is *not* a
+  mode but the orthogonal `:held-notes` (0 disables the fallback stack) and
+  `:retrigger?` (whether an overlapping note-on restarts the envelope).
 
   Unison is deliberately **not** a mode: it changes how many copies of one voice
   sound, not how notes map to voices over time, so it is a voice *transform*
   (`DECISIONS.md` D36), not an allocation policy."
-  #{:poly :mono :legato :retrigger})
-
-(def monophonic-modes
-  "The single-voice modes. Each keeps one voice, so its `:capacity` must be 1;
-  `:legato` and `:retrigger` additionally remember which notes are held."
-  #{:mono :legato :retrigger})
+  #{:poly :mono})
 
 (def mode-codes
   "The primitive encoding of a voice mode, in the order the pool's dispatch
   expects. `omkamra.dsp.synth.pool` reads this once, at construction, so the
   audio path never compares keywords."
-  {:poly 0 :mono 1 :legato 2 :retrigger 3})
+  {:poly 0 :mono 1})
 
 (def default-held-notes
-  "The default held-note stack capacity for the monophonic modes that keep one
-  (`:legato`, `:retrigger`). A note stack is bounded work like every other
-  capacity here, so it is declared rather than grown."
+  "The default held-note stack capacity for `:mono` (N17): a note stack is
+  bounded work like every other capacity here, so it is declared rather than
+  grown. `:poly` defaults to `0`, no stack at all."
   8)
 
 (def max-held-notes
@@ -358,8 +353,8 @@
   [description]
   (closed-keys! description
                 #{:id :capacity :mode :stealing :tuning :max-block-frames
-                  :channels :held-notes :bend-range :parameters :runtime-lanes
-                  :voice}
+                  :channels :held-notes :retrigger? :bend-range :parameters
+                  :runtime-lanes :voice}
                 {})
   (let [capacity (or (:capacity description) 8)
         _ (when-not (and (positive-integer? capacity) (<= capacity max-capacity))
@@ -369,13 +364,23 @@
         _ (when-not (contains? voice-modes mode)
             (fail "synth voice mode is not supported"
                   {:mode mode :supported (vec (sort voice-modes))}))
-        _ (when (and (contains? monophonic-modes mode) (not= 1 capacity))
+        _ (when (and (= :mono mode) (not= 1 capacity))
             (fail "a monophonic synth mode requires exactly one voice"
                   {:mode mode :capacity capacity}))
-        held-notes (or (:held-notes description) default-held-notes)
-        _ (when-not (and (positive-integer? held-notes) (<= held-notes max-held-notes))
-            (fail "synth held-note capacity must be a positive integer, at most the maximum"
+        held-notes (if (contains? description :held-notes)
+                     (:held-notes description)
+                     (if (= :mono mode) default-held-notes 0))
+        _ (when-not (and (integer? held-notes)
+                         (<= 0 (long held-notes))
+                         (<= (long held-notes) max-held-notes))
+            (fail "synth held-note capacity must be an integer from zero to the maximum"
                   {:held-notes held-notes :maximum max-held-notes}))
+        _ (when (and (= :poly mode) (pos? (long held-notes)))
+            (fail "a polyphonic synth cannot keep a held-note stack"
+                  {:mode mode :held-notes held-notes}))
+        retrigger? (if (contains? description :retrigger?)
+                     (boolean (:retrigger? description))
+                     true)
         bend-range (or (:bend-range description) default-bend-range)
         _ (when-not (and (number? bend-range) (<= 0.0 (double bend-range)))
             (fail "synth pitch-bend range must be a non-negative number of cents"
@@ -434,6 +439,7 @@
      :capacity capacity
      :mode mode
      :held-notes held-notes
+     :retrigger? retrigger?
      :bend-range (double bend-range)
      :stealing stealing
      :tuning (normalize-tuning (:tuning description) {:path [:tuning]})
@@ -629,6 +635,7 @@
       :capacity (:capacity description)
       :mode (:mode description)
       :held-notes (:held-notes description)
+      :retrigger? (:retrigger? description)
       :bend-range (:bend-range description)
       :stealing (:stealing description)
       :tuning (:tuning description)
