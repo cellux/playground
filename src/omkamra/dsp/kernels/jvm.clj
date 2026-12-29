@@ -13,9 +13,9 @@
             [omkamra.dsp.kernels.pool-support :as support]
             [omkamra.dsp.kernels.regions :as regions]
             [omkamra.dsp.instance :as instance]
-            [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.numbers :as numbers]
-            [omkamra.dsp.synth.pool :as pool]))
+            [omkamra.dsp.synth.pool :as pool]
+            [omkamra.dsp.targets.jvm :as jvm]))
 
 (defn- control-slots
   "Per ABI position, where its value lives in the physical control arrays.
@@ -244,10 +244,11 @@
       (clear-output! [_ output frames]
         (mixing/clear-channels! f64? channels output frames))
       (mix-voice! [_ voice output frames sample-rate]
-        (instance-jvm/process-unchecked! (:instance voice) nil (:scratch voice) frames
-                                         sample-rate (:float-controls voice)
-                                         (:int-controls voice) (:lane-region voice)
-                                         shared-region)
+        (instance/check-live! (:instance voice))
+        (jvm/process-unchecked! (:instance voice) nil (:scratch voice) frames
+                                sample-rate (:float-controls voice)
+                                (:int-controls voice) (:lane-region voice)
+                                shared-region)
         (mixing/mix-block! containment f64? channels voice output frames)))))
 
 (defn jvm-kernel
@@ -336,10 +337,11 @@
                (aset-int ^ints (:int-controls bus)
                          (int (aget int-slot position))
                          (long (aget values position)))))))
-       (instance-jvm/process-unchecked! (:instance bus) input output frames
-                                        (double sample-rate)
-                                        (:float-controls bus) (:int-controls bus)
-                                        lane-region shared-region))
+       (instance/check-live! (:instance bus))
+       (jvm/process-unchecked! (:instance bus) input output frames
+                               (double sample-rate)
+                               (:float-controls bus) (:int-controls bus)
+                               lane-region shared-region))
      :reset-bus!
      (fn [bus] (instance/reset! (:instance bus)))
      :write-lane!

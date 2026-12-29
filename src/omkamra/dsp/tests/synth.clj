@@ -13,7 +13,7 @@
             [omkamra.dsp.examples.demo-synth :as demo]
             [omkamra.dsp.instrument.program :as instrument-program]
             [omkamra.dsp.instrument :as inst]
-            [omkamra.dsp.library.filter :as filter]
+            [omkamra.dsp.harness.library-fixtures :as library-fixtures]
             [omkamra.dsp.synth :as synth]
             [omkamra.dsp.hosts.jvm :as host]
             [omkamra.dsp.synth.bundle :as bundle]
@@ -64,7 +64,7 @@
                  (let [pool (host/synth-pool (compiled lane-voice-description
                                                        {:target target}))
                        output (float-array 4)]
-                   (pool/set-lane! pool 'amount (float-array [1.0 2.0 3.0 4.0]))
+                   (pool/set-shared-lane! pool 'amount (float-array [1.0 2.0 3.0 4.0]))
                    (pool/note-on! pool 60 1.0)
                    (pool/render! pool output 4 48000.0)
                    (vec output)))]
@@ -85,7 +85,7 @@
       ;; when it does.
       (let [pool (host/synth-pool bundle)
             output (float-array 4)]
-        (pool/set-lane! pool 'amount (float-array [1.0 1.0 1.0 1.0]))
+        (pool/set-shared-lane! pool 'amount (float-array [1.0 1.0 1.0 1.0]))
         (pool/note-on! pool 60 1.0)
         (pool/note-on! pool 64 1.0)
         (pool/render! pool output 4 48000.0)
@@ -94,20 +94,20 @@
     (testing "the lane is addressed by name, however it is spelled"
       (let [pool (host/synth-pool bundle)
             output (float-array 4)]
-        (pool/set-lane! pool "amount" (float-array [0.5 0.5 0.5 0.5]))
+        (pool/set-shared-lane! pool "amount" (float-array [0.5 0.5 0.5 0.5]))
         (pool/note-on! pool 60 1.0)
         (pool/render! pool output 4 48000.0)
         (is (= [10.5 10.5 10.5 10.5] (vec output)))))
     (testing "a name the voice does not declare is refused"
       (let [pool (host/synth-pool bundle)]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no such lane"
-                              (pool/set-lane! pool 'nope (float-array [1.0]))))))
+                              (pool/set-shared-lane! pool 'nope (float-array [1.0]))))))
     (testing "a per-voice lane wants the per-voice setter"
       (let [per-voice (host/synth-pool
                        (compiled (assoc-in lane-voice-description
                                            [:parameters :amount :scope] :per-voice)))]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not shared"
-                              (pool/set-lane! per-voice 'amount (float-array [1.0]))))
+                              (pool/set-shared-lane! per-voice 'amount (float-array [1.0]))))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"is shared"
                               (pool/set-voice-lane! (host/synth-pool bundle) 0 'amount
                                                     (float-array [1.0]))))))))
@@ -147,7 +147,7 @@
       (let [pool (host/synth-pool (compiled lane-frequency-description))
             output (float-array 4)]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not shared"
-                              (pool/set-lane! pool 'frequency (float-array [1.0]))))
+                              (pool/set-shared-lane! pool 'frequency (float-array [1.0]))))
         (pool/set-voice-lane! pool 0 'frequency (float-array [1.0 2.0 3.0 4.0]))
         (pool/note-on! pool 60 1.0)
         (pool/render! pool output 4 48000.0)
@@ -161,7 +161,7 @@
       ;; right one. The delivery is checked by the test right after this one.
       (let [channel-pool (host/synth-pool (compiled lane-bend-description))]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not shared"
-                              (pool/set-lane! channel-pool 'bend (float-array [1.0]))))
+                              (pool/set-shared-lane! channel-pool 'bend (float-array [1.0]))))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"per channel"
                               (pool/set-voice-lane! channel-pool 0 'bend
                                                     (float-array [1.0]))))
@@ -180,7 +180,7 @@
                     (compiled (assoc-in lane-only-description
                                         [:parameters] {:amount {:scope :shared}})))
             output (float-array 4)]
-        (pool/set-lane! shared 'amount (float-array [0.5 0.5 0.5 0.5]))
+        (pool/set-shared-lane! shared 'amount (float-array [0.5 0.5 0.5 0.5]))
         (pool/note-on! shared 60 1.0)
         (pool/render! shared output 4 48000.0)
         (is (every? #(not (zero? %)) (vec output))
@@ -275,7 +275,7 @@
   ;; cannot be reset on its own", which is not even true of a voice that has
   ;; nothing to reset. Every call site now owns a partition, empty when the callee
   ;; has no state, so the ordinal stays the call-site ordinal.
-  (let [fused {:fusion {:slots 2 :guard false}}
+  (let [fused {:fusion {:slots 2 :gate-latch false}}
         render (fn [target options description write]
                  (let [pool (host/synth-pool (compiled description
                                                        (assoc options :target target)))
@@ -289,8 +289,8 @@
     (doseq [target [:jvm :interpreter]]
       (testing (name target)
         (testing "a stateless voice fuses, and its slots render what plain ones do"
-          ;; `:guard` is what usually supplies a per-call-site latch; with it off
-          ;; this voice has no state at all, so a slot is only an identity.
+          ;; `:gate-latch` is what usually supplies a per-call-site latch; with
+          ;; it off this voice has no state at all, so a slot is only an identity.
           (is (= [92.0 92.0 92.0 92.0]
                  (render target {} stateless-voice-description nothing))
               "the plain pool is the oracle, and it is not silence (60 + 64*0.5)")
@@ -472,9 +472,9 @@
                 #"must be a Var, a qualified symbol, or a descriptor"
                 {:voice {:definition 42}}]
                ["bindings that are not a map" #"bindings must be a map"
-                {:voice {:definition #'filter/filter-voice :bindings []}}]
+                {:voice {:definition #'library-fixtures/filter-voice :bindings []}}]
                ["a binding that is not a name" #"must name a parameter"
-                {:voice {:definition #'filter/filter-voice :bindings {:gate 42}}}]
+                {:voice {:definition #'library-fixtures/filter-voice :bindings {:gate 42}}}]
                ["an unsupported parameter scope" #"scope is not supported"
                 {:parameters {:cutoff {:scope :global}}}]
                ["a default below its minimum" #"below its minimum"
@@ -544,7 +544,7 @@
        clojure.lang.ExceptionInfo #"must be a generator with no input port"
        (host/compile-synth
         {:id :not-a-voice
-         :voice {:definition #'filter/filter-voice}})))
+         :voice {:definition #'library-fixtures/filter-voice}})))
   ;; a positive twin: the generator voice compiles, and its ABI has no input
   (let [bundle (host/compile-synth sine-voice-description)]
     (is (= [:output] (mapv :id (get-in bundle [:artifact :abi :buffers]))))
@@ -973,14 +973,14 @@
                      :voice {:definition #'level-voice}}
         pool (pool-for description)
         output (float-array 4)]
-    (is (= 0.25 (pool/parameter-value pool :level)))
+    (is (= 0.25 (pool/shared-parameter-value pool :level)))
     (is (= {:scope :shared :index 0} (pool/parameter-slot pool :level)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not per voice"
                           (pool/set-voice-parameter! pool 0 :level 0.5)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no such parameter"
-                          (pool/set-parameter! pool :bogus 0.5)))
-    (pool/set-parameter! pool :level 0.5)
-    (is (= 0.5 (pool/parameter-value pool :level)))
+                          (pool/set-shared-parameter! pool :bogus 0.5)))
+    (pool/set-shared-parameter! pool :level 0.5)
+    (is (= 0.5 (pool/shared-parameter-value pool :level)))
     (dotimes [index 3] (pool/note-on! pool (+ 60 index)))
     (pool/render! pool output 4 48000.0)
     (is (= [1.5 1.5 1.5 1.5] (mapv double (vec output)))
@@ -1347,7 +1347,7 @@
   (doseq [target [:jvm :interpreter]]
     (let [bundle (bundle/synth-bundle shared-voice-description
                                       {:target target :containment :off})
-          kernel (host/host-kernel (:artifact bundle) {:containment :off})
+          kernel (host/voice-kernel (:artifact bundle) {:containment :off})
           first-voice (pool/create-voice kernel 4)
           second-voice (pool/create-voice kernel 4)
           output (float-array 4)]
@@ -1372,7 +1372,7 @@
                  (let [pool (host/synth-pool (compiled shared-voice-description
                                                        {:target target}))
                        output (float-array 4)]
-                   (when value (pool/set-parameter! pool 'amount value))
+                   (when value (pool/set-shared-parameter! pool 'amount value))
                    (pool/note-on! pool 60 1.0)
                    (pool/note-on! pool 64 1.0)
                    (pool/render! pool output 4 48000.0)
@@ -1404,7 +1404,7 @@
   (doseq [target [:jvm :interpreter]]
     (let [bundle (bundle/synth-bundle sine-voice-description
                                       {:target target :containment :off})
-          kernel (host/host-kernel (:artifact bundle) {:containment :off})
+          kernel (host/voice-kernel (:artifact bundle) {:containment :off})
           voices (mapv (fn [_] (pool/create-voice kernel 128)) (range 4))
           keys (mapv (fn [voice] (pool/instance-key kernel voice)) voices)]
       (is (apply distinct? keys)
@@ -1602,31 +1602,33 @@
       (is (= (vec x) (vec y)) (str "release block " block)))
     (is (pos? (reduce max 0.0 (map (fn [v] (Math/abs (double v))) (vec y))))
         "and the released fused voice is still producing its tail"))
-  (testing "the guard is a compile option, not runtime configuration"
+  (testing "the gate latch is a compile option, not runtime configuration"
     (let [description (assoc fixtures/echo-voice-description
                              :capacity 4 :max-block-frames 128)
           options {:target :jvm :precision :f32 :containment :off}
           guarded (host/compile-synth description (assoc options :fusion {:slots 4}))
           bare (host/compile-synth description (assoc options
-                                                      :fusion {:slots 4 :guard false}))]
+                                                      :fusion {:slots 4
+                                                               :gate-latch false}))]
       (is (not= (alength ^bytes (:bytes (:artifact guarded)))
                 (alength ^bytes (:bytes (:artifact bare))))
-          "guarding changes the compiled artifact")
+          "latching changes the compiled artifact")
       (is (= (:fusion (:runtime guarded)) (:fusion (:runtime bare)))
           "but nothing about the runtime configuration"))))
 
-(deftest a-fused-tuple-voice-is-guarded
+(deftest a-fused-tuple-voice-is-latched
   ;; M6b for a tuple-returning (`[left right]`) voice. A skipped slot selects a
   ;; tuple of zeros rather than zeroing a *region*, so the gate applies, and
-  ;; `:guard false` really is the bare one (N6/R7d).
+  ;; `:gate-latch false` really is the bare one (N6/R7d).
   (let [description fixtures/gated-stereo-description
         options {:target :jvm :precision :f32 :containment :off}
         guarded (host/compile-synth description (assoc options :fusion {:slots 2}))
         bare (host/compile-synth description (assoc options
-                                                    :fusion {:slots 2 :guard false}))]
+                                                    :fusion {:slots 2
+                                                             :gate-latch false}))]
     (is (not= (alength ^bytes (:bytes (:artifact guarded)))
               (alength ^bytes (:bytes (:artifact bare))))
-        "guarding a tuple voice changes the compiled artifact")))
+        "latching a tuple voice changes the compiled artifact")))
 
 (deftest a-fused-pool-frees-a-released-slot-from-its-own-activity
   ;; M6 seam 4: a fused slot publishes the voice's `:activity` from its call
@@ -1782,7 +1784,7 @@
           (instrument-program/note-on! live 60 1.0)
           (is (= [1.0 1.0 1.0 1.0] (render 4))
               "the parameter's default fills the region from construction")
-          (instrument-program/set-parameter! live 'post-amount 2.5)
+          (instrument-program/set-shared-parameter! live 'post-amount 2.5)
           (is (= [2.5 2.5 2.5 2.5] (render 4))
               "and setting it reaches the bus, not only the voices")
           ;; `set-bus-control!` used to consult only the positional control names,

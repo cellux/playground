@@ -248,10 +248,10 @@ Filters: one-pole, biquad, and state-variable.
 RBJ biquad lowpass, Direct Form I. The history lives in a record so the update order is explicit, and the coefficients are recomputed per sample because controls are per-sample in this architecture.
 
 - **Parameters:** `sample` float, `cutoff` float, `q` float
-- **Controls:** none (not a process entry)
+- **Controls:** `cutoff`, `q`
 - **State:** `s` float
 - **Return:** float
-- **Entry:** callable module
+- **Entry:** process entry and callable module
 
 ### `omkamra.dsp.library.filter/biquad-multimode`
 
@@ -263,55 +263,13 @@ One biquad, four responses. A single feedback history suffices because only one 
 - **Return:** float
 - **Entry:** process entry and callable module
 
-### `omkamra.dsp.library.filter/filter-voice`
-
-- **Parameters:** `gate` float, `cutoff` float, `q` float, `attack` float, `decay` float, `sustain` float, `release` float
-- **Controls:** `cutoff`, `q`, `attack`, `decay`, `sustain`, `release`
-- **State:** none (stateless)
-- **Return:** float
-- **Entry:** process entry and callable module
-
 ### `omkamra.dsp.library.filter/one-pole`
 
-A reusable one-pole *module*. Because it is stateful, each call site owns its own `previous` (D19), so a voice can hold several independent one-poles.
+A reusable one-pole *module*. Because it is stateful, each call site owns its own `previous` (D19), so a voice can hold several independent one-poles. It is also a process entry (N14), so the module can be played directly.
 
 - **Parameters:** `sample` float, `coefficient` float
-- **Controls:** none (not a process entry)
+- **Controls:** `coefficient`
 - **State:** `previous` float
-- **Return:** float
-- **Entry:** callable module
-
-### `omkamra.dsp.library.filter/one-pole-pair`
-
-- **Parameters:** `sample` float, `coefficient` float
-- **Controls:** none (not a process entry)
-- **State:** none (stateless)
-- **Return:** float
-- **Entry:** callable module
-
-### `omkamra.dsp.library.filter/one-pole-pair-voice`
-
-- **Parameters:** `sample` float, `coefficient` float
-- **Controls:** `coefficient`
-- **State:** none (stateless)
-- **Return:** float
-- **Entry:** process entry and callable module
-
-### `omkamra.dsp.library.filter/one-pole-record`
-
-The one-pole, with its state held in a named record rather than a bare slot. Field access uses the Clojure-style forms: `(:field record)` to read and `(set! (:field record) value)` to write.
-
-- **Parameters:** `sample` float, `coefficient` float
-- **Controls:** `coefficient`
-- **State:** `history` float
-- **Return:** float
-- **Entry:** process entry and callable module
-
-### `omkamra.dsp.library.filter/one-pole-voice`
-
-- **Parameters:** `sample` float, `coefficient` float
-- **Controls:** `coefficient`
-- **State:** none (stateless)
 - **Return:** float
 - **Entry:** process entry and callable module
 
@@ -320,17 +278,9 @@ The one-pole, with its state held in a named record rather than a bare slot. Fie
 Chamberlin state-variable filter: one pass yields lowpass, bandpass, and highpass together (a record return), so the three outputs share one history. Stable while the cutoff stays below a sixth of the sample rate *and* the damping `q` exceeds `f / (2 - f^2/2)`, where `f = 2 sin(pi fc/fs)`. The cutoff bound alone is not sufficient: at `fc = fs/6`, `f` is 1 and `q` must exceed 2/3, below which the filter can run away.
 
 - **Parameters:** `sample` float, `cutoff` float, `q` float
-- **Controls:** none (not a process entry)
+- **Controls:** `cutoff`, `q`
 - **State:** `s` float
 - **Return:** record `omkamra.dsp.library.filter/svf-output`
-- **Entry:** callable module
-
-### `omkamra.dsp.library.filter/svf-voice`
-
-- **Parameters:** `sample` float, `cutoff` float, `q` float
-- **Controls:** `cutoff`, `q`
-- **State:** none (stateless)
-- **Return:** float
 - **Entry:** process entry and callable module
 
 ## `omkamra.dsp.library.delay`
@@ -342,16 +292,8 @@ Delay lines and circular buffers.
 The same line with a first-order allpass fractional tap; the recursion is the standard `y = a * (x - previous) + x-below`. The record owns the buffer, the cursor, and the previous allpass output.
 
 - **Parameters:** `sample` float, `delay` float
-- **Controls:** none (not a process entry)
-- **State:** `line` float
-- **Return:** float
-- **Entry:** callable module
-
-### `omkamra.dsp.library.delay/allpass-delay-line-voice`
-
-- **Parameters:** `sample` float, `delay` float
 - **Controls:** `delay`
-- **State:** none (stateless)
+- **State:** `line` float
 - **Return:** float
 - **Entry:** process entry and callable module
 
@@ -370,24 +312,8 @@ Chorus: a delay line whose tap is swept by a sine LFO, mixed with the dry signal
 Circular delay line of 64 samples with a linearly interpolated fractional tap. It is a *module*: it owns its record, so several lines can be composed independently. Every call site gets its own buffer (D19); before P6 it had to be a process, because calls rejected stateful callees. The cursor is this frame's write position and advances by one every frame. Ordering: the new sample is written *first*, then the taps are read, then the cursor advances, so a zero delay returns the current input and every tap is consistent within a frame. A delay of `d` samples reads the value written `d` frames ago; delays of 64 or more alias around the buffer, and a negative delay is undefined.
 
 - **Parameters:** `sample` float, `delay` float
-- **Controls:** none (not a process entry)
+- **Controls:** `delay`
 - **State:** `line` float
-- **Return:** float
-- **Entry:** callable module
-
-### `omkamra.dsp.library.delay/delay-line-pair-voice`
-
-- **Parameters:** `sample` float, `delay` float
-- **Controls:** `delay`
-- **State:** none (stateless)
-- **Return:** float
-- **Entry:** process entry and callable module
-
-### `omkamra.dsp.library.delay/delay-line-voice`
-
-- **Parameters:** `sample` float, `delay` float
-- **Controls:** `delay`
-- **State:** none (stateless)
 - **Return:** float
 - **Entry:** process entry and callable module
 
@@ -413,26 +339,6 @@ Control-rate helpers: smooth a value, or limit how fast it may change. Both are 
 - **Return:** float
 - **Entry:** process entry and callable module
 
-### `omkamra.dsp.library.control/slewed-gain`
-
-Gain whose amount moves by at most a fixed step per frame, the kernel's slew limiter, so a jump in `amount` becomes a bounded ramp.
-
-- **Parameters:** `sample` float, `amount` float
-- **Controls:** `amount`
-- **State:** `amount-ramped` float
-- **Return:** float
-- **Entry:** process entry and callable module
-
-### `omkamra.dsp.library.control/smoothed-gain`
-
-Gain whose amount is one-pole smoothed by the kernel, one step per frame. Setting `amount` is therefore a target, not an instantaneous jump, which is what stops a parameter change from clicking.
-
-- **Parameters:** `sample` float, `amount` float
-- **Controls:** `amount`
-- **State:** `amount-ramped` float
-- **Return:** float
-- **Entry:** process entry and callable module
-
 ### `omkamra.dsp.library.control/smoothing`
 
 - **Parameters:** `sample` float, `target` float, `time` float
@@ -455,20 +361,20 @@ Waveshaping and other effects.
 
 ### `omkamra.dsp.library.effect/pan`
 
-Equal-power pan of a mono `sample` to a stereo pair. `position` runs -1 (hard left) to 1 (hard right), 0 centre, and the channel gains keep total power constant (`left^2 + right^2 = sample^2`). Returns a `stereo-pair`, so it is a module: a process entry projects it and writes the two channels (D40). Pair it with a `:pan` control (`set-pan!`) to let the host place a voice, or call it with a computed position to pan inside the DSP.
+Equal-power pan of a mono `sample` to a stereo pair. `position` runs -1 (hard left) to 1 (hard right), 0 centre, and the channel gains keep total power constant (`left^2 + right^2 = sample^2`). Returns a `[:tuple 2 :float]` (N11), so it is a module: a process entry projects it and writes the two channels (D40). Pair it with a `:pan` control (`set-pan!`) to let the host place a voice, or call it with a computed position to pan inside the DSP.
 
 - **Parameters:** `sample` float, `position` float
 - **Controls:** none (not a process entry)
 - **State:** none (stateless)
-- **Return:** record `omkamra.dsp.library.effect/stereo-pair`
+- **Return:** [:tuple 2 float]
 - **Entry:** callable module
 
 ### `omkamra.dsp.library.effect/stereo-spread`
 
-Haas-style stereo spreading: a delayed copy becomes the side signal, which widens a mono input without decorrelating it. `width` 0 is mono and 1 is fully spread. Both outputs share one delay line, so they stay consistent; note that this returns a record, so it is a module rather than a process entry — writing two channels needs a multi-channel process (`:process {:channels 2}`).
+Haas-style stereo spreading: a delayed copy becomes the side signal, which widens a mono input without decorrelating it. `width` 0 is mono and 1 is fully spread. Both outputs share one delay line, so they stay consistent. Returns a `[:tuple 2 :float]` (N11), so it is a module rather than a process entry — writing two channels needs a multi-channel process (`:process {:channels 2}`).
 
 - **Parameters:** `sample` float, `width` float, `delay` float
 - **Controls:** none (not a process entry)
 - **State:** none (stateless)
-- **Return:** record `omkamra.dsp.library.effect/stereo-pair`
+- **Return:** [:tuple 2 float]
 - **Entry:** callable module

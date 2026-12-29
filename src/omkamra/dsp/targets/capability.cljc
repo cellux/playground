@@ -27,26 +27,22 @@
 (def targets
   "Per-target capabilities. Only real differences belong here.
 
-  `:checks` is the runtime validation a target implements; `:wasm-math` is
-  precision-dependent because a lookup table is addressed by a byte stride and so
-  has no f64 form; `:calls?` is whether the backend emits a call from a call site
-  or evaluates the linked call graph itself (D47). `:float->int` is the
-  narrowing policy each backend can emit: the interpreter only the bitwise-exact
-  `:saturating`, the three code generators also the faster `:native`."
+  `:wasm-math` is precision-dependent because a lookup table is addressed by a
+  byte stride and so has no f64 form; `:calls?` is whether the backend emits a
+  call from a call site or evaluates the linked call graph itself (D47).
+  `:float->int` is the narrowing policy each backend can emit: the interpreter
+  only the bitwise-exact `:saturating`, the three code generators also the faster
+  `:native`."
   {:interpreter {:entries #{:function :process}
-                 :checks #{:development :none}
                  :calls? false
                  :float->int #{:saturating}}
    :jvm {:entries #{:function :process}
-         :checks #{:none}
          :calls? true
          :float->int #{:saturating :native}}
    :js {:entries #{:function :process}
-        :checks #{:none}
         :calls? true
         :float->int #{:saturating :native}}
    :wasm {:entries #{:process}
-          :checks #{:none}
           :calls? true
           :float->int #{:saturating :native}
           :wasm-math {:f32 #{:polynomial :table}
@@ -62,16 +58,6 @@
   (when-not (= declared tabulated)
     (throw (ex-info "target capability table does not match capabilities/target-ids"
                     {:declared declared :tabulated tabulated}))))
-
-(defn checks-default
-  "The strongest runtime validation a target actually implements.
-
-  This must be per-target. `:checks` cannot be a single global default, because
-  then every generated-target compile would carry `:development` in its effective
-  options while honouring nothing — and an unsupported value could not be
-  distinguished from the default, so the check below would fire on every build."
-  [target]
-  (if (= :interpreter target) :development :none))
 
 (defn calls?
   "Whether `target`'s backend emits a call from a call site, rather than
@@ -93,9 +79,6 @@
     :entry
     (str "it serves " (served-names supported) " entries, not " requested)
 
-    :checks
-    (str "it serves :checks " (served-names supported) ", not " requested)
-
     :wasm-math
     (str "it serves :wasm-math " (served-names supported) " at " precision
          ", not " requested)
@@ -112,17 +95,13 @@
   ;; The target's declarations and the caller's requests need distinct names.
   ;; Binding both to `checks` would compare the table against itself and make
   ;; the check quietly unreachable.
-  (let [{:keys [entries checks wasm-math float->int]} (targets target)
-        requested-checks (:checks options)
+  (let [{:keys [entries wasm-math float->int]} (targets target)
         requested-wasm-math (:wasm-math options)
         requested-float->int (:float->int options)
         wasm-math-at (get wasm-math precision)]
     (cond-> []
       (and entry (seq entries) (not (contains? entries entry)))
       (conj {:capability :entry :requested entry :supported entries})
-
-      (and requested-checks (not (contains? checks requested-checks)))
-      (conj {:capability :checks :requested requested-checks :supported checks})
 
       ;; A target that declares no `:wasm-math` at all (every target but
       ;; `:wasm`) serves none, so a request for it must be refused rather than

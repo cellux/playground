@@ -646,8 +646,7 @@
   [operation locals context]
   (let [buffer (context-buffer operation locals context)
         index (buffer-index (:index operation) locals context)]
-    (when (and (= :development (:checks context))
-               (or (neg? index) (>= index (buffer-length buffer))))
+    (when (or (neg? index) (>= index (buffer-length buffer)))
       (throw (ex-info "DSP buffer index is out of bounds"
                       {:buffer-id (:buffer-id operation) :index index
                        :length (buffer-length buffer) :frame (:frame context)})))
@@ -885,7 +884,6 @@
                       :frame frame
                       :frames frames
                       :sample-rate sample-rate
-                      :checks (get-in ir [:options :checks] :development)
                       :state state
                       :definitions (:definitions ir)}
                ;; Buffers resolve by id, so the lane and shared regions need

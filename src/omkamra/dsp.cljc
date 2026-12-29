@@ -1,27 +1,43 @@
 (ns omkamra.dsp
-  "A small C-like DSP language embedded in Clojure data.
+  "A small C-like DSP language embedded in Clojure data, in one namespace for
+  both worlds.
 
-  The initial slice supports single-expression functions over the logical
-  `:float` type, mutable locals, `do`, `set!`, `while`, float comparisons,
-  boolean `and`/`or`/`not`, conditional expressions, explicit mono buffer
-  loads/stores, and a channel-configurable block-processing ABI.
-  Definitions are data; their bodies are never run as ordinary Clojure
-  expressions."
-  (:refer-clojure :exclude [compile defn defstruct fn reset!])
-  (:require [omkamra.dsp.capture :as capture]
-            [omkamra.dsp.compiler :as compiler]
-            [omkamra.dsp.debug :as debug]
+  Definitions are data: `dsp/defn`/`dsp/fn`/`dsp/defstruct`/`dsp/def` capture a
+  descriptor without running its body, so the JVM and a browser compile the same
+  value. The JVM's own reader and macros are the capture front end; SCI is the
+  source-string front end, shared by both worlds. `dsp/compile` is each world's
+  face of `omkamra.dsp.source/compile`: the JVM supplies `compiler/compile-target`'s
+  `:jvm` method, a browser supplies the empty default resolver (there is no
+  runtime namespace resolution to look a call up in, T7).
+
+  This is a `.cljc` namespace with self-requiring macros: a ClojureScript caller
+  needs only `(:require [omkamra.dsp :as dsp])`, and the definition forms arrive
+  as macros. The macro half is compiled by the JVM reader; the lifecycle half is
+  shared, re-exported from `omkamra.dsp.instance` so `dsp/process!` is the same
+  function on both sides."
+  (:refer-clojure :exclude #?(:clj [compile defn defstruct fn reset!]
+                              :cljs [reset!]))
+  (:require [omkamra.dsp.debug :as debug]
             [omkamra.dsp.instance :as instance]
-            [omkamra.dsp.linker :as linker]
             [omkamra.dsp.readers]
-            [omkamra.dsp.re-export :refer [defalias]]
             [omkamra.dsp.source :as source]
-            [omkamra.dsp.targets.jvm :as jvm]))
+            #?(:clj [omkamra.dsp.capture :as capture]
+               :cljs [omkamra.dsp.registry :as registry])
+            ;; The compiler, linker, and JVM backend are the *macro* half's
+            ;; dependencies: a ClojureScript runtime names `compile`/`link`
+            ;; through `source`, and the macros run on the JVM.
+            #?(:clj [omkamra.dsp.compiler :as compiler])
+            #?(:clj [omkamra.dsp.linker :as linker])
+            #?(:clj [omkamra.dsp.targets.jvm :as jvm]))
+  #?(:clj (:require [omkamra.dsp.re-export :refer [defalias]])
+     :cljs (:require-macros [omkamra.dsp])))
 
 ;; The reading of a definition form is portable and lives in `omkamra.dsp.capture`
 ;; (P13d, D82); what stays here is the JVM's half of the definition site — the
 ;; Clojure namespace an alias or a refer must be resolved through.
 
+#?(:clj
+   (do
 (clojure.core/defn- macro-source
   [form]
   (capture/source-of form (ns-name *ns*)))
@@ -223,9 +239,16 @@
                 (throw (ex-info "dsp/def expects a DSP definition value"
                                 {:name '~name :definition definition#})))
               (assoc definition# :name '~name :source (quote ~source))))))
+))
 
-(clojure.core/defn link
-  "Link a DSP descriptor or Var into a compilation unit.
+;; The instance lifecycle is platform-neutral in shape but spelled differently:
+;; the JVM re-exports the *same* Var through `defalias`, so `dsp/process!` keeps
+;; the implementation's docstring and `:arglists`; a browser cannot re-export a
+;; macro-free function that way and binds the value directly.
+
+#?(:clj
+   (clojure.core/defn link
+     "Link a DSP descriptor or Var into a compilation unit.
 
   A linked unit resolves ordinary DSP calls using the defining namespace's
   Clojure alias/refer mappings. Anonymous descriptors can provide reachable
@@ -234,33 +257,54 @@
   A definition produced by a call-emitting transformer carries the definitions it
   calls in `:dsp/dependencies`; they are supplied here automatically, so a
   transform of an anonymous `dsp/fn` value links like one of a named voice."
-  ([definition]
-   (link definition {}))
-  ([definition options]
-   (source/link-definition definition (or options {}))))
+     ([definition]
+      (link definition {}))
+     ([definition options]
+      (source/link-definition definition (or options {}))))
+   :cljs
+   (defn link
+     "Link a DSP descriptor into a compilation unit.
 
-;; The one target the portable pipeline cannot hold: `insn` is a JVM library, so
-;; the JVM backend registers itself as `compile-target`'s `:jvm` method from this
-;; side (P13c, D77). The pipeline is the same one the browser runs; only the final
-;; target step is JVM-only, and this is that step.
-(clojure.core/defmethod compiler/compile-target :jvm
-  [_target {:keys [entry lowered abi options]}]
-  (case entry
-    :function
-    (let [{:keys [invoke] :as jvm-artifact}
-          (jvm/compile (assoc lowered :options options))]
-      (merge (compiler/artifact :jvm :function lowered abi invoke options)
-             jvm-artifact))
+  The browser's face of `omkamra.dsp.source/link-definition`, mirroring the JVM
+  facade. Anonymous descriptors can provide reachable definitions with
+  `{:definitions {qualified-id descriptor}}`."
+     ([definition]
+      (link definition {}))
+     ([definition options]
+      (source/link-definition definition (or options {})))))
 
-    :process
-    (let [{:keys [invoke] :as jvm-artifact}
-          (jvm/compile-process (assoc lowered :options options))
-          compiled (merge (compiler/artifact :jvm :process lowered abi invoke options)
-                          jvm-artifact)]
-      (assoc compiled :initialize (:reset compiled)))))
+#?(:cljs
+   (def ^:private world
+     "The browser world's default resolver: empty.
 
-(clojure.core/defn compile
-  "Compile a DSP definition — or a source string that defines one — for a target.
+  A ClojureScript build has no runtime namespace to look a call up in, so a
+  static definition reaches its calls through `:dsp/dependencies` (N1), and a
+  source string or a symbol-based description supplies `:namespaces`/`:definitions`
+  itself. The DSP library is deliberately not required here:
+  `omkamra.dsp.library-registry` is the opt-in leaf that names it, so a build
+  that does not call the library is not made to carry all nine namespaces."
+     {:resolve (registry/resolver (registry/seed {}))}))
+
+#?(:clj
+   (clojure.core/defmethod compiler/compile-target :jvm
+     [_target {:keys [entry lowered abi options]}]
+     (case entry
+       :function
+       (let [{:keys [invoke] :as jvm-artifact}
+             (jvm/compile (assoc lowered :options options))]
+         (merge (compiler/artifact :jvm :function lowered abi invoke options)
+                jvm-artifact))
+
+       :process
+       (let [{:keys [invoke] :as jvm-artifact}
+             (jvm/compile-process (assoc lowered :options options))
+             compiled (merge (compiler/artifact :jvm :process lowered abi invoke options)
+                             jvm-artifact)]
+         (assoc compiled :initialize (:reset compiled))))))
+
+#?(:clj
+   (clojure.core/defn compile
+     "Compile a DSP definition — or a source string that defines one — for a target.
 
   This is the JVM world's face of `omkamra.dsp.source/compile`: it supplies the
   JVM backend, registered as `compiler/compile-target`'s `:jvm` method. It
@@ -269,7 +313,7 @@
   browser uses.
 
   The DSP library is *not* seeded by default (N1/R6d): a source string that
-  calls it passes `:library` (`omkamra.dsp.library-registry/library-definitions`,
+  calls it passes `:namespaces` (`omkamra.dsp.library-registry/library-bundle`,
   or the subset it needs). The facade stays free of the library registry, so a
   static-only JVM app that writes its DSP with the macros never loads it.
 
@@ -277,10 +321,29 @@
   assembler turns that WAT into a binary module. The default `:entry` is
   `:function`, a scalar expression. Use `{:entry :process}` to compile the same
   definition as a block processor."
-  ([definition]
-   (compile definition {}))
-  ([definition compile-options]
-   (source/compile definition (or compile-options {}))))
+     ([definition]
+      (compile definition {}))
+     ([definition compile-options]
+      (source/compile definition (or compile-options {}))))
+   :cljs
+   (defn compile
+     "Compile a DSP definition — or a source string that defines one — for a target.
+
+  `definition` is a descriptor the app captured with `dsp/defn` (or a linked
+  unit), or a string of DSP forms. This is the browser world's face of
+  `omkamra.dsp.source/compile`; it supplies the empty default resolver, and
+  everything else is the shared pipeline.
+
+  A static `dsp/defn` carries the definitions it calls in `:dsp/dependencies`
+  (N1), so no manual map is needed for the app's own or the library's calls. A
+  call the captured descriptor cannot carry — a symbol-based synth description,
+  or a source string — supplies `:definitions`/`:namespaces` itself; the DSP
+  library is not seeded by default. A source string resolves through SCI on this
+  side."
+     ([definition]
+      (compile definition {}))
+     ([definition options]
+      (source/compile definition (merge world (or options {}))))))
 
 ;; The instance lifecycle lives in `omkamra.dsp.instance` (P13d): the JVM host
 ;; drives an instance from its own body, and it should not have to load this
@@ -291,17 +354,31 @@
 ;; `omkamra.dsp.instance`.
 
 ;; `defalias` lives in `omkamra.dsp.re-export` because the IR facade re-exports
-;; through it too, and one macro with one docstring beats two copies.
+;; through it too, and one macro with one docstring beats two copies. It is
+;; JVM-only: a browser has no macro-free way to re-export a Var, so it binds the
+;; value directly.
 
-;; The JVM-only raw ABIs `process-checked!` / `process-unchecked!` are *not*
-;; re-exported here (N5): they are reachable through
-;; `omkamra.dsp.instance.jvm`, and `dsp.clj` and `dsp.cljs` expose the same
-;; lifecycle vocabulary without them.
-(defalias dump debug/dump)
-(defalias process-instance? instance/process-instance?)
-(defalias create-instance instance/create-instance)
-(defalias destroy! instance/destroy!)
-(defalias invoke instance/invoke)
-(defalias process! instance/process!)
-(defalias initialize! instance/initialize!)
-(defalias reset! instance/reset!)
+;; The JVM-only raw ABI `process-unchecked!` is *not* re-exported here (N16): it
+;; is reachable through `omkamra.dsp.targets.jvm`, and the facade exposes the
+;; same lifecycle vocabulary without it.
+
+#?(:clj
+   (do
+     (defalias dump debug/dump)
+     (defalias process-instance? instance/process-instance?)
+     (defalias create-instance instance/create-instance)
+     (defalias destroy! instance/destroy!)
+     (defalias invoke instance/invoke)
+     (defalias process! instance/process!)
+     (defalias initialize! instance/initialize!)
+     (defalias reset! instance/reset!))
+   :cljs
+   (do
+     (def dump debug/dump)
+     (def process-instance? instance/process-instance?)
+     (def create-instance instance/create-instance)
+     (def destroy! instance/destroy!)
+     (def invoke instance/invoke)
+     (def process! instance/process!)
+     (def initialize! instance/initialize!)
+     (def reset! instance/reset!)))

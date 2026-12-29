@@ -19,7 +19,7 @@
   answer (P16). The structural forms and the operators are one set here because
   the linker only ever asks whether a symbol is one of them; a caller that needs
   the operators alone takes the difference against its own list of forms."
-  (into '#{if let do set! while break continue buffer-load buffer-store lane
+  (into '#{if let do set! while break continue buffer-load buffer-store
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
            get-field set-field! int->float float->int
@@ -146,7 +146,7 @@
 
   Structs stay apart from functions: a struct is inlined where it is referenced
   rather than linked as a unit, and `descriptor/normalize` would refuse one. They
-  may arrive through `:definitions`, `:library`, or a carried
+  may arrive through `:definitions`, `:namespaces`, or a carried
   `:dsp/dependencies` (N1/R6b)."
   [definitions]
   (reduce-kv
@@ -267,7 +267,7 @@
 
 (defn- resolve-struct-var
   "The struct a reference names: from the explicit struct index first (a struct
-  supplied by `:definitions`/`:library` need not be reachable by the resolver),
+  supplied by `:definitions`/`:namespaces` need not be reachable by the resolver),
   then from the resolver itself."
   [structs resolve-id id]
   (or (get structs id)

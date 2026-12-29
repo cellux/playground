@@ -18,9 +18,9 @@
   `check-live!` is the shared holder check, public only so the JVM half can use
   it.
 
-  The JVM target's two raw ABIs (`process-checked!`, `process-unchecked!`) are
-  deliberately **not** here: they name a target, so they live in
-  `omkamra.dsp.instance.jvm`, and this namespace stays free of one.
+  The JVM target's raw `process-unchecked!` ABI is deliberately **not** here: it
+  names a target, so it lives in `omkamra.dsp.targets.jvm`, and this namespace
+  stays free of one.
 
   This namespace is portable (`.cljc`), but only the `:interpreter` target can
   use it synchronously in a browser: a JS or Wasm kernel's own entry points are

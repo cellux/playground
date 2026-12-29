@@ -619,9 +619,9 @@
     (binary-float-case :max '(max sample c) -0.5)
     (binary-float-case :copysign '(copysign sample c) -1.0)
     (clamp-case :clamp -0.5 0.5)
-    ;; Two structurally identical subexpressions, which is what stateless CSE
-    ;; binds once (P15). The plain kernel computes it twice; the optimized one
-    ;; must return the same bits either way.
+    ;; Two structurally identical subexpressions, so a kernel that binds the
+    ;; shared shape once and one that computes it twice must return the same
+    ;; bits.
     (unary-float-case :repeated-subexpression
                       '(+ (* sample #dsp/float 0.5) (* sample #dsp/float 0.5)))
     ;; P2 deliverable 5: reusable DSP library functions called from a process.
@@ -658,7 +658,7 @@
                   :process {:controls ['width 'delay]}
                   :body ['(let [out (omkamra.dsp.library.effect/stereo-spread
                                      sample width delay)]
-                            (- (:right out) (:left out)))]}
+                            (- (nth out 1) (nth out 0)))]}
      :precisions [:f32 :f64]
      :controls [0.7 8.0]
      :input-samples sine-input-samples}
@@ -671,11 +671,11 @@
     ;; a sign error cannot hide in the projection.
     (process-case {:id :pan-left
                    :body '(let [pair (omkamra.dsp.library.effect/pan #dsp/float 1.0 position)]
-                            (:left pair))
+                            (nth pair 0))
                    :params [{:name 'position :type :float}]})
     (process-case {:id :pan-right
                    :body '(let [pair (omkamra.dsp.library.effect/pan #dsp/float 1.0 position)]
-                            (:right pair))
+                            (nth pair 1))
                    :params [{:name 'position :type :float}]})
     ;; P3 done-when: a sine oscillator and an exponential ADSR envelope,
     ;; defined in `omkamra.dsp.library` and only in DSP source.
@@ -748,14 +748,14 @@
                    :definition-var 'omkamra.dsp.library.delay/chorus
                    :controls [2.0 8.0 0.7]
                    :input-samples sine-input-samples})
-    ;; P9: smoothing and slew limiting declared on the control itself, so the
-    ;; kernel carries the value across frames with no DSP source at all.
+    ;; N9: control ramping is now a pure combinator wrapping the voice, so the
+    ;; proof lives in the harness fixture namespace rather than the library.
     (library-case {:id :smoothed-gain
-                   :definition-var 'omkamra.dsp.library.control/smoothed-gain
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/smoothed-gain
                    :controls [0.8]
                    :input-samples sine-input-samples})
     (library-case {:id :slewed-gain
-                   :definition-var 'omkamra.dsp.library.control/slewed-gain
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/slewed-gain
                    :controls [0.8]
                    :input-samples sine-input-samples})
     (library-case {:id :sync-oscillator
@@ -767,30 +767,30 @@
                    :controls [0.0002 0.0001 0.4 0.0002]
                    :input-samples adr-gate-samples})
     (library-case {:id :one-pole-record
-                   :definition-var 'omkamra.dsp.library.filter/one-pole-record
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/one-pole-record
                    :controls [0.5]
                    :input-samples sine-input-samples})
     ;; P5: circular-buffer delay lines. The vectors cover zero delay, a small
     ;; fractional delay, a delay that wraps the 64-sample buffer over the run,
     ;; and an allpass-interpolated fractional tap.
     (library-case {:id :delay-line-zero
-                   :definition-var 'omkamra.dsp.library.delay/delay-line-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/delay-line-voice
                    :controls [0.0]
                    :input-samples sine-input-samples})
     (library-case {:id :delay-line-unit
-                   :definition-var 'omkamra.dsp.library.delay/delay-line-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/delay-line-voice
                    :controls [1.0]
                    :input-samples sine-input-samples})
     (library-case {:id :delay-line-fractional
-                   :definition-var 'omkamra.dsp.library.delay/delay-line-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/delay-line-voice
                    :controls [4.5]
                    :input-samples sine-input-samples})
     (library-case {:id :delay-line-wrap
-                   :definition-var 'omkamra.dsp.library.delay/delay-line-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/delay-line-voice
                    :controls [30.25]
                    :input-samples sine-input-samples})
     (library-case {:id :allpass-delay-line
-                   :definition-var 'omkamra.dsp.library.delay/allpass-delay-line-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/allpass-delay-line-voice
                    :controls [4.5]
                    :input-samples sine-input-samples})
     ;; P11b: the library's musical-length feedback delay. An impulse trace makes
@@ -803,29 +803,29 @@
     ;; P6b: the delay line as a *module*, called twice with different delays, so
     ;; the two buffers must be independent.
     (library-case {:id :delay-line-pair-voice
-                   :definition-var 'omkamra.dsp.library.delay/delay-line-pair-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/delay-line-pair-voice
                    :controls [4.5]
                    :input-samples sine-input-samples})
     ;; P6 done-when: a stateful biquad and a stateful ADSR envelope composed into
     ;; one voice module, exercised on all four targets.
     (library-case {:id :filter-voice
-                   :definition-var 'omkamra.dsp.library.filter/filter-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/filter-voice
                    :controls [2000.0 0.7 0.0002 0.0001 0.4 0.0002]
                    :input-samples adr-gate-samples})
     ;; P6 multi-output: a module returning a named record of three signals.
     (library-case {:id :svf-voice
-                   :definition-var 'omkamra.dsp.library.filter/svf-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/svf-voice
                    :controls [500.0 0.7]
                    :input-samples sine-input-samples})
     ;; P6: a stateful module composed through calls. Each call site owns its own
     ;; state, so the voice's two one-poles are independent.
     (library-case {:id :one-pole-voice
-                   :definition-var 'omkamra.dsp.library.filter/one-pole-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/one-pole-voice
                    :controls [0.5]
                    :input-samples sine-input-samples})
     ;; Nested ownership: a state-free module that itself owns two one-poles.
     (library-case {:id :one-pole-pair-voice
-                   :definition-var 'omkamra.dsp.library.filter/one-pole-pair-voice
+                   :definition-var 'omkamra.dsp.harness.library-fixtures/one-pole-pair-voice
                    :controls [0.5]
                    :input-samples sine-input-samples})]))
 

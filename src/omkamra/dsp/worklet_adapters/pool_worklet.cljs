@@ -42,7 +42,7 @@
   **Audio parameters (D66).** A per-artifact registration shim declares the
   artifact's controls as `parameterDescriptors`, and this runtime applies a
   parameter that actually carries a value as a *pool-wide* value each block:
-  `:shared` parameters through `set-parameter!`, `:per-voice` ones through
+  `:shared` parameters through `set-shared-parameter!`, `:per-voice` ones through
   `set-voice-parameter!` for every voice. A control that the description does not
   declare as a parameter is not addressable this way -- a pool-wide scalar for a
   per-voice control would silently be one voice's, which is worse than an error.
@@ -327,7 +327,7 @@
       "channel" (pool/set-channel-lane! voice-pool
                                         (aget (.-lane-channels this) slot)
                                         lane values)
-      (pool/set-lane! voice-pool lane values))))
+      (pool/set-shared-lane! voice-pool lane values))))
 
 (defn- varying-curve?
   "True when the first `frames` values of `curve` are not all the same.
@@ -446,7 +446,7 @@
         value (double (.-value data))
         slot (pool/parameter-slot voice-pool name)]
     (if (= :shared (:scope slot))
-      (pool/set-parameter! voice-pool name value)
+      (pool/set-shared-parameter! voice-pool name value)
       (pool/set-voice-parameter! voice-pool (long (.-index data)) name value))))
 
 ;; ---------------------------------------------------------------------------
@@ -592,7 +592,7 @@
   "Apply every AudioParam that carries a value, once per block.
 
   A parameter is a *pool-wide* value here: a `:shared` one through
-  `set-parameter!`, a `:per-voice` one through `set-voice-parameter!` for every
+  `set-shared-parameter!`, a `:per-voice` one through `set-voice-parameter!` for every
   voice. A control the description does not declare as a parameter is collected
   in `unknown-parameters` and reported in the `status` message rather than
   applied: a per-voice control has no pool-wide meaning, and writing it for one
@@ -623,7 +623,7 @@
                 (when (not= value (aget applied index))
                   (aset applied index value)
                   (if (= :shared (:scope slot))
-                    (pool/set-parameter! voice-pool name value)
+                    (pool/set-shared-parameter! voice-pool name value)
                     (dotimes [voice capacity]
                       (pool/set-voice-parameter! voice-pool voice name value))))))))))))
 

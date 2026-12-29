@@ -33,34 +33,70 @@
                            index))
                        (:params definition))))
 
-(defn- control-with-mode
-  "Set `mode` with `amount` on the `control` entry of `voice`'s process controls,
-  materializing the control list when the definition used shorthand parameters.
+;; `ramp-wrapper` is defined before `value-returning!` so the control helpers
+;; read in one block; the forward declaration keeps the compiler happy.
+(declare value-returning!)
 
-  This writes exactly the metadata `descriptor/normalize` desugars for an inline
-  declaration (D27), so the inline and combinator surfaces cannot disagree."
-  [voice control mode amount]
-  (when-not (and (map? voice) (map? (:process voice))
-                 (contains? voice :process))
-    (throw (ex-info "a control combinator needs a process definition"
-                    {:voice voice})))
-  (let [process (:process voice)
-        input? (not (false? (:input process)))
-        present (or (:controls process)
-                    (mapv control-name
-                          (if input? (rest (:params voice)) (:params voice))))
-        control (control-name control)]
-    (when-not (some #(= control (control-name %)) present)
-      (throw (ex-info "the voice has no such control"
-                      {:control control :controls (mapv control-name present)})))
-    (assoc voice :process
-           (assoc process
-                  :controls
-                  (mapv (fn [entry]
-                          (if (= control (control-name entry))
-                            (assoc (if (map? entry) entry {:name entry}) mode amount)
-                            entry))
-                        present)))))
+(defn- control-entry
+  "The `voice` process-control map for `control`, or nil.
+
+  A shorthand control is a bare name with no map; a declared one carries its
+  `:default` and type. Either is normalized to a map here."
+  [voice control]
+  (some (fn [entry]
+          (when (= control (control-name entry))
+            (if (map? entry) entry {:name (control-name entry)})))
+        (:controls (:process voice))))
+
+(defn- ramp-wrapper
+  "Wrap `voice` so `control` is ramped by `amount` per frame with `mode`
+  (`:smooth` or `:slew`), as a pure value combinator.
+
+  The wrapper owns one `<control>-ramped` float state slot, initialised to the
+  control's declared default, advanced one step per frame toward the raw control
+  by `:next`, and substituted for the control in the call to `voice`. Every
+  numeric literal it puts into that form is boxed (`literals/float-literal`), so
+  the two worlds build the same value (DSP-T4). The wrapper's name is a function
+  of the voice and the control, never a generated one, because `reference-voice`
+  is built by both worlds and their canonical IR has to agree (D79)."
+  [mode voice control amount]
+  (let [combinator (case mode :smooth "smooth" :slew "slew")]
+    (value-returning! combinator voice)
+    (let [control (control-name control)]
+      (when-not (control-index voice control)
+        (throw (ex-info "the voice has no such control"
+                        {:control control
+                         :controls (mapv control-name (graph/parameter-symbols voice))})))
+      (when-not (number? amount)
+        (throw (ex-info (str combinator " needs a numeric per-frame amount")
+                        {:control control :amount amount})))
+      (let [state-name (symbol (str (clojure.core/name control) "-ramped"))]
+        (when (some #(= state-name (:name %)) (:state voice))
+          (throw (ex-info (str combinator " needs a free state name")
+                          {:control control :state state-name})))
+        (let [params (graph/parameter-symbols voice)
+              boxed-amount (literals/float-literal amount)
+              ramp-next (case mode
+                          :smooth (list '+ state-name
+                                        (list '* (list '- control state-name)
+                                              boxed-amount))
+                          :slew (list '+ state-name
+                                      (list 'max
+                                            (list 'min (list '- control state-name)
+                                                  boxed-amount)
+                                            (list '- (literals/float-literal 0.0)
+                                                  boxed-amount))))
+              args (mapv #(if (= % control) state-name %) params)
+              body (graph/definition-call voice args)
+              wrapper-name (symbol (str (clojure.core/name (:name voice))
+                                        "-" (clojure.core/name mode) "-"
+                                        (clojure.core/name control)))]
+          (-> (graph/derived-definition voice body {:name wrapper-name})
+              (update :state (fnil conj [])
+                      {:name state-name
+                       :type :float
+                       :init (or (:default (control-entry voice control)) 0.0)
+                       :next ramp-next})))))))
 
 (defn- tuple-width
   "The lane count of `voice`'s tuple return type, or nil when it returns a
@@ -86,43 +122,66 @@
                      :voice (graph/definition-id voice)})))
   voice)
 
-(defn- sum-tuples
-  "A body summing the tuple-returning `calls` component-wise: bind each call to a
-  fresh local (so `nth` can read its lanes) and add lane by lane. The calls keep
-  their own call sites, and therefore their own state partitions (D19)."
-  [calls width]
-  (let [names (mapv (fn [_] (names/fresh "tuple")) calls)]
+(defn- combined-width
+  "The width `(sum inputs)` (or a blend) has, widening scalars.
+
+  A `:float` voice is one lane, so it widens to match a tuple; two *different*
+  tuple widths cannot be reconciled and are refused rather than silently mixed."
+  [combinator inputs]
+  (let [widths (mapv #(or (tuple-width %) 1) inputs)
+        tuple-widths (set (remove #{1} widths))]
+    (when (> (count tuple-widths) 1)
+      (throw (ex-info (str combinator " cannot combine different tuple widths")
+                      {:combinator combinator :widths (vec widths)})))
+    (reduce max 1 tuple-widths)))
+
+(defn- lane-value
+  "Lane `lane` of a call bound to `name`: the call itself for a scalar, its
+  `(nth name lane)` for a tuple."
+  [name width lane]
+  (if (= 1 width) name (list 'nth name lane)))
+
+(defn- sum-body
+  "A body summing the `calls` component-wise to `width`:
+  bind each call to a local once (so a stateful voice has one call site, D19) and
+  add lane by lane."
+  [calls widths width]
+  (let [names (mapv #(symbol (str "sum-" %)) (range (count calls)))]
     (list 'let
           (vec (mapcat vector names calls))
-          (mapv (fn [lane]
-                  (reduce (fn [left right] (list '+ left right))
-                          (mapv #(list 'nth % lane) names)))
-                (range width)))))
-
-(defn- sum-scalars
-  "A body summing the scalar-returning `calls`, left to right."
-  [calls]
-  (reduce (fn [left right] (list '+ left right)) calls))
+          (if (= 1 width)
+            (reduce (fn [left right] (list '+ left right)) names)
+            (mapv (fn [lane]
+                    (reduce (fn [left right] (list '+ left right))
+                            (mapv (fn [name value-width]
+                                    (lane-value name value-width lane))
+                                  names widths)))
+                  (range width))))))
 
 (defn smooth
-  "Return `voice` with `control` one-pole smoothed by `amount` per frame.
+  "Return `voice` wrapped so `control` is one-pole smoothed by `amount` per
+  frame.
 
-  `(smooth voice :cutoff 0.01)` is the combinator form of declaring
-  `{:name cutoff :smooth 0.01}` in the voice's controls; both desugar the same
-  way (D27), so the surfaces cannot drift. Works on anonymous `dsp/fn` values,
-  because it only edits metadata."
+  `(smooth voice :cutoff 0.01)` is a pure value combinator (N9): it wraps the
+  voice in a deterministic definition that carries the `cutoff-ramped` state
+  itself, so the ramp is visible to the linker and every target, not a hidden
+  key the compiler desugars. The wrapper's body calls the voice with the ramped
+  value substituted for `cutoff`, so the raw control stays the target a host
+  sets."
   [voice control amount]
-  (control-with-mode voice control :smooth amount))
+  (ramp-wrapper :smooth voice control amount))
 
 (defn slew
-  "Return `voice` with `control` slew limited to `amount` per frame."
-  [voice control amount]
-  (control-with-mode voice control :slew amount))
+  "Return `voice` wrapped so `control` moves by at most `amount` per frame.
 
-(defn guard
+  The slew-limited counterpart of `smooth` (N9)."
+  [voice control amount]
+  (ramp-wrapper :slew voice control amount))
+
+(defn gate-latch
   "Return `voice` wrapped so a call site that has never been gated is skipped.
 
-  `(guard voice)` is the combinator form of a per-call-site gate check. The
+  `(gate-latch voice)` is the combinator form of a per-call-site gate check. The
   wrapper owns one boolean state slot that *latches* the first time `gate` rises
   above zero and is cleared by a reset; the wrapped voice is evaluated only while
   the latch is set. A slot that has never sounded therefore costs a comparison
@@ -133,21 +192,21 @@
   The latch is per *call site*, not per definition, because it lives in the
   call's state partition (D19) and so is reset with the slot's own state. That is
   what makes a fused `(poly S voice)` cheap when only some of its slots sound:
-  `poly` calls the guarded voice once per slot, the slots a host has not gated are
+  `poly` calls the latched voice once per slot, the slots a host has not gated are
   skipped, and the mix is unchanged. `poly` cannot fold this in itself — a shared
   latch would never be clearable per slot.
 
   `gate` names the control whose crossing of zero opens the latch (default
   `gate`); it must be one of `voice`'s controls."
-  ([voice] (guard voice {}))
+  ([voice] (gate-latch voice {}))
   ([voice {:keys [gate] :or {gate 'gate}}]
    (when-not (and (map? voice) (= :function (:dsp/kind voice)))
-     (throw (ex-info "guard expects a DSP definition value" {:voice voice})))
-   (value-returning! 'guard voice)
+     (throw (ex-info "gate-latch expects a DSP definition value" {:voice voice})))
+   (value-returning! 'gate-latch voice)
    (let [gate (control-name gate)
          index (control-index voice gate)]
      (when-not index
-       (throw (ex-info "guard needs a gate control to latch on"
+       (throw (ex-info "gate-latch needs a gate control to latch on"
                        {:voice (graph/definition-id voice)
                         :gate gate
                         :params (graph/parameter-symbols voice)})))
@@ -255,40 +314,136 @@
          (update :dsp/dependencies assoc (graph/definition-id effect) effect)))))
 
 (defn mix
-  "Sum the voices `a` and `b`, which must share the same parameters in order."
-  [a b]
-  (value-returning! 'mix a)
-  (value-returning! 'mix b)
-  (let [params-a (graph/parameter-symbols a)
-        params-b (graph/parameter-symbols b)]
-    (when-not (= params-a params-b)
-      (throw (ex-info "mix needs two voices with the same parameters"
-                      {:left (graph/definition-id a)
-                       :right (graph/definition-id b)
-                       :left-parameters params-a
-                       :right-parameters params-b})))
-    (let [width-a (tuple-width a)
-          width-b (tuple-width b)]
-      (when-not (= width-a width-b)
-        (throw (ex-info "mix needs two voices of the same width"
-                        {:left (graph/definition-id a)
-                         :right (graph/definition-id b)
-                         :left-width width-a :right-width width-b})))
-      (-> (graph/derived-definition
-           a
-           (let [calls [(graph/definition-call a params-a)
-                        (graph/definition-call b params-a)]]
-             (if width-a
-               (sum-tuples calls width-a)
-               (sum-scalars calls))))
-          (update :dsp/dependencies assoc (graph/definition-id b) b)))))
+  "Crossfade the voices `a` and `b` by the literal float `ratio`.
+
+  A `ratio` of `0.0` is all `a`, `1.0` all `b`; the two voices must share the
+  same parameters in order. `options` may name the `:curve`: `:linear` (default)
+  is `(+ (* (- 1.0 r) a) (* r b))`, and `:equal-power` is
+  `(+ (* (sqrt (- 1.0 r)) a) (* (sqrt r) b))` with `r` clamped to `[0.0, 1.0]`.
+  A scalar voice widens to match a tuple one lane by lane; a tuple is never
+  silently downmixed."
+  ([a b ratio] (mix a b ratio nil))
+  ([a b ratio options]
+   (value-returning! 'mix a)
+   (value-returning! 'mix b)
+   (when-not (number? ratio)
+     (throw (ex-info "mix needs a numeric ratio" {:ratio ratio})))
+   (let [params-a (graph/parameter-symbols a)
+         params-b (graph/parameter-symbols b)]
+     (when-not (= params-a params-b)
+       (throw (ex-info "mix needs two voices with the same parameters"
+                       {:left (graph/definition-id a)
+                        :right (graph/definition-id b)
+                        :left-parameters params-a
+                        :right-parameters params-b})))
+     (let [curve (or (:curve options) :linear)]
+       (when-not (contains? #{:linear :equal-power} curve)
+         (throw (ex-info "mix needs a known crossfade curve"
+                         {:curve curve :curves #{:linear :equal-power}})))
+       (let [width-a (or (tuple-width a) 1)
+             width-b (or (tuple-width b) 1)]
+         (when-not (or (= 1 width-a) (= 1 width-b) (= width-a width-b))
+           (throw (ex-info "mix cannot combine different tuple widths"
+                           {:left (graph/definition-id a) :left-width width-a
+                            :right (graph/definition-id b) :right-width width-b})))
+         (let [width (max width-a width-b)
+               one (literals/float-literal 1.0)
+               zero (literals/float-literal 0.0)
+               r (literals/float-literal ratio)
+               [ratio-bindings r-ref] (if (= curve :equal-power)
+                                        [['mix-ratio (list 'clamp r zero one)]
+                                         'mix-ratio]
+                                        [nil r])
+               [weight-a weight-b] (if (= curve :equal-power)
+                                     [(list 'sqrt (list '- one r-ref))
+                                      (list 'sqrt r-ref)]
+                                     [(list '- one r-ref) r-ref])
+               bindings (vec (concat ['mix-a (graph/definition-call a params-a)
+                                      'mix-b (graph/definition-call b params-b)]
+                                     ratio-bindings
+                                     ['mix-weight-a weight-a
+                                      'mix-weight-b weight-b]))
+               blended (fn [lane]
+                         (list '+ (list '* 'mix-weight-a
+                                        (lane-value 'mix-a width-a lane))
+                               (list '* 'mix-weight-b
+                                     (lane-value 'mix-b width-b lane))))
+               body (list 'let bindings
+                          (if (= 1 width)
+                            (blended nil)
+                            (mapv blended (range width))))]
+           (-> (graph/derived-definition
+                a body
+                (cond-> {}
+                  (> width 1) (assoc :return-type [:tuple width :float])))
+               (update :dsp/dependencies assoc (graph/definition-id b) b))))))))
 
 (defn sum
-  "Sum a non-empty sequence of voices that share one interface."
+  "Add a non-empty sequence of voices component-wise.
+
+  Every voice shares one parameter list; a scalar voice is widened `1 -> n` to
+  match a tuple one (N11). Unlike `mix`, `sum` applies no ratio: it is pure
+  addition."
   [voices]
   (when-not (seq voices)
     (throw (ex-info "sum needs at least one voice" {})))
-  (reduce mix voices))
+  (let [voices (vec voices)]
+    (run! #(value-returning! 'sum %) voices)
+    (let [params (graph/parameter-symbols (first voices))]
+      (doseq [voice (rest voices)]
+        (when-not (= params (graph/parameter-symbols voice))
+          (throw (ex-info "sum needs voices with the same parameters"
+                          {:left-parameters params
+                           :voice (graph/definition-id voice)
+                           :parameters (graph/parameter-symbols voice)}))))
+      (if (= 1 (count voices))
+        (first voices)
+        (let [width (combined-width 'sum voices)
+              widths (mapv #(or (tuple-width %) 1) voices)
+              body (sum-body (mapv #(graph/definition-call % params) voices)
+                             widths width)]
+          (-> (graph/derived-definition
+               (first voices) body
+               (cond-> {}
+                 (> width 1) (assoc :return-type [:tuple width :float])))
+              (update :dsp/dependencies into
+                      (map (juxt graph/definition-id identity) (rest voices)))))))))
+
+(defn mono->stereo
+  "Wrap a scalar (`:float`) voice into a `[:tuple 2 :float]` voice returning
+  `[s s]`, the call bound once so the voice has one call site."
+  [voice]
+  (value-returning! 'mono->stereo voice)
+  (when (tuple-width voice)
+    (throw (ex-info "mono->stereo needs a scalar (:float) voice"
+                    {:voice (graph/definition-id voice)
+                     :return-type (:return-type voice)})))
+  (graph/derived-definition
+   voice
+   (list 'let ['mono-signal (graph/definition-call voice
+                              (graph/parameter-symbols voice))]
+         ['mono-signal 'mono-signal])
+   {:return-type [:tuple 2 :float]
+    :name (symbol (str (clojure.core/name (:name voice)) "-mono-stereo"))}))
+
+(defn stereo->mono
+  "Wrap a `[:tuple 2 :float]` voice into a `:float` voice returning
+  `(* 0.5 (+ (nth p 0) (nth p 1)))`, the call bound once."
+  [voice]
+  (value-returning! 'stereo->mono voice)
+  (when-not (= 2 (tuple-width voice))
+    (throw (ex-info "stereo->mono needs a [:tuple 2 :float] voice"
+                    {:voice (graph/definition-id voice)
+                     :return-type (:return-type voice)})))
+  (graph/derived-definition
+   voice
+   (list 'let ['stereo-pair (graph/definition-call voice
+                              (graph/parameter-symbols voice))]
+         (list '* (literals/float-literal 0.5)
+               (list '+ (list 'nth 'stereo-pair 0)
+                     (list 'nth 'stereo-pair 1))))
+   {:return-type :float
+    :name (symbol (str (clojure.core/name (:name voice)) "-stereo-mono"))}))
 
 (defn poly
   "Return a fixed-`count` polyphonic voice: `count` independent copies of
@@ -352,9 +507,8 @@
           ;; A voice returns a scalar or a tuple, so its copies are summed as
           ;; values: a tuple component-wise, each slot in its own call site (N6),
           ;; a scalar directly.
-          body (if-let [width (tuple-width voice)]
-                 (sum-tuples calls width)
-                 (sum-scalars calls))
+          body (let [width (or (tuple-width voice) 1)]
+                 (sum-body calls (repeat count width) width))
           names (vec (concat shared
                              (mapcat (fn [slot]
                                        (mapv #(symbol (str (name %) "_" slot)) slot-params))
@@ -390,18 +544,3 @@
                                                    slot-params))
                                            (range count))))})
           (assoc-in [:options :control-bindings] expanded-bindings)))))
-
-(defn share
-  "Return `voice` with its output evaluated once and bound to a fresh local;
-  `build` — a function of that local — supplies the body.
-
-  This is the combinator form of `let`. Use it when several consumers read one
-  stateful output: a second textual copy of the call is a second call site and
-  therefore a second state instance (D19). The signal is unchanged; the state and
-  the code are not duplicated."
-  [voice build]
-  (let [shared (names/fresh "shared")]
-    (graph/derived-definition
-     voice
-     (list 'let [shared (graph/definition-call voice (graph/parameter-symbols voice))]
-           (build shared)))))

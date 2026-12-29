@@ -7,8 +7,7 @@
   (`DECISIONS.md` D35). These functions are the default conversions; a voice is
   free to define its own (they are ordinary `dsp/defn`s), and a declarative form
   that injects the tuning and the algorithm is a later step."
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+  (:require [omkamra.dsp :as dsp]))
 
 (dsp/defn cents->ratio
   "The frequency ratio of `cents` cents: `2^(cents/1200)`. A semitone is 100

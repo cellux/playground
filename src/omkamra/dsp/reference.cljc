@@ -141,7 +141,7 @@
   read is ignored."
   [host controller value]
   (when-let [parameter (get controller-parameters (long controller))]
-    (pool/set-parameter! (:pool host) parameter (double value)))
+    (pool/set-shared-parameter! (:pool host) parameter (double value)))
   nil)
 
 (defn set-pitch-bend!

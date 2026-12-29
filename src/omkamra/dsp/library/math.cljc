@@ -1,8 +1,7 @@
 (ns omkamra.dsp.library.math
   "Portable scalar helpers: clipping, windows, interpolation, and allpass
   coefficients. Nothing here has state."
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+  (:require [omkamra.dsp :as dsp]))
 
 (dsp/defn clip
   "Hard-limit `sample` to the closed range [`lo`, `hi`].

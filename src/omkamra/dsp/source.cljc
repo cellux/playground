@@ -22,6 +22,7 @@
             [omkamra.dsp.compiler :as compiler]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.linker :as linker]
+            [omkamra.dsp.registry :as registry]
             ;; Shape and Shadow need a static require; the JVM resolves SCI on
             ;; first use, so a static-only app never loads the interpreter.
             #?(:cljs [omkamra.dsp.sci :as sci])))
@@ -39,7 +40,7 @@
 
 (def front-end-options
   "Options `compile` consumes itself; everything else is a compiler option."
-  #{:resolve :definitions :library :definition})
+  #{:resolve :definitions :namespaces :definition})
 
 (defn- reject-evaluator!
   "The source front end is SCI, and only SCI. An explicit `:evaluator` is a
@@ -70,7 +71,11 @@
   namespace lookup), and adds the definitions a call-emitting transformer
   recorded in `:dsp/dependencies` transitively."
   [definition options]
-  (let [supplied (:definitions options)
+  ;; A namespace bundle's descriptor entries are merged into `:definitions` (N1):
+  ;; the same injection exposes them to SCI's `require` and lets the linker
+  ;; reach them.
+  (let [supplied (merge (registry/bundle-definitions (:namespaces options))
+                        (:definitions options))
         carried (capture/carried-definitions value-of (cons definition (vals supplied)))]
     (linker/link definition
                  (cond-> {:definitions (merge carried supplied)}
@@ -94,8 +99,9 @@
   - `:resolve`    — the linker's resolver; defaults to the JVM's Var lookup;
   - `:definitions`— extra `{id descriptor}` the link may reach (a browser app's
     own definitions, since ClojureScript has no runtime namespace resolution);
-  - `:library`    — `{id descriptor}` seeded into the SCI context so a source can
-    `require` the library.
+  - `:namespaces` — a namespace bundle (or a sequence of them), `{ns-sym
+    {entry-sym value}}`; a descriptor entry is exposed to SCI's `require` and
+    merged into the linker's definitions, a host callable to `require` only (N1).
 
   A source string is evaluated with SCI; `:evaluator` is not an option (N4).
 
@@ -126,12 +132,15 @@
 
 (defmethod compile* :source
   [source options]
-  (let [{:keys [definition definitions]} (evaluate source options)]
+  (let [namespaces (:namespaces options)
+        {:keys [definition definitions]} (evaluate source options)]
     ;; A source string's own definitions are not the only ones reachable: SCI
-    ;; seeds `:library` so the source may call it, and the linked unit needs
+    ;; seeds `:namespaces` so the source may call them, and the linked unit needs
     ;; those same entries — functions and structs alike — as supplied
     ;; definitions (N1/R6b). The source's own definitions win a collision.
     (compile definition
              (update options :definitions
                      (fn [supplied]
-                       (merge (:library options) supplied definitions))))))
+                       (merge (registry/bundle-definitions namespaces)
+                              supplied
+                              definitions))))))

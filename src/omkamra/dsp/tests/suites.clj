@@ -26,7 +26,7 @@
 
   A snapshot, deliberately: it is what the page said on 2026-12-31, and a test
   that has to be updated when the page's checks change is a test that makes the
-  change visible. The count is what makes the partition checkable — 81 rows, in
+  change visible. The count is what makes the partition checkable — 77 rows, in
   the order the page runs them."
   ["shared process matrix f32"
    "shared process matrix f64"
@@ -37,10 +37,6 @@
    "compiler equivalence"
    "source equivalence"
    "refusals"
-   "optimized process matrix f32"
-   "optimized process matrix f64"
-   "optimized function matrix f32"
-   "optimized function matrix f64"
    "reference instrument equivalence"
    "number formatting"
    "JavaScript pool host"
@@ -116,10 +112,10 @@
 
 (deftest the-groups-partition-the-pages-recorded-checks
   (let [{:keys [checks groups unowned doubled stale total?]} (reading)]
-    (is (= 81 checks) "a full run is 81 checks")
-    (is (= {:js 22 :wasm 22 :shared 36 :umbrella 1} groups)
+    (is (= 77 checks) "a full run is 77 checks")
+    (is (= {:js 22 :wasm 22 :shared 32 :umbrella 1} groups)
         "the four groups, and they sum to the run")
-    (is (= 81 (reduce + (vals groups))) "the groups are a partition, not a sample")
+    (is (= 77 (reduce + (vals groups))) "the groups are a partition, not a sample")
     (is (= [] unowned) "a check no group claims is a check nobody owns")
     (is (= [] doubled) "a check two groups claim is a needle that is too broad")
     (is (= {:groups {} :suites {}} stale) "no needle is left naming nothing")
@@ -127,9 +123,9 @@
 
 (deftest every-suite-runs-its-target-and-the-shared-checks
   (let [{:keys [suites groups]} (reading)]
-    (is (= {:jvm 0 :js 58 :wasm 58} suites)
+    (is (= {:jvm 0 :js 54 :wasm 54} suites)
         "a browser suite runs its target's group plus the shared one")
-    (is (= 36 (get groups :shared)) "and the shared group is what both add")
+    (is (= 32 (get groups :shared)) "and the shared group is what both add")
     (is (= [:jvm :js :wasm] suites/suite-ids)
         "the suites a release reads, in the order it reads them")))
 
@@ -141,8 +137,8 @@
     (is (empty? (filter (set js) wasm)) "no check is both targets' business")))
 
 (deftest a-suite-selection-is-its-own-needles-and-nothing-else
-  (is (= 15 (count (suites/selection :js))))
-  (is (= 16 (count (suites/selection :wasm))))
+  (is (= 14 (count (suites/selection :js))))
+  (is (= 15 (count (suites/selection :wasm))))
   (is (= (into (vec suites/js-checks) suites/shared-checks)
          (suites/selection :js)))
   (is (empty? (suites/selection :jvm)) "the JVM suite has namespaces, not needles")
@@ -155,11 +151,11 @@
   (let [js-run (filterv #(suites/claimed-by? :js %) recorded-check-names)
         full (suites/coverage js-run)
         own (suites/suite-coverage :js js-run)]
-    (is (= 58 (count js-run)))
+    (is (= 54 (count js-run)))
     (is (false? (:total? full)) "every group read would call the other targets stale")
     (is (seq (get-in full [:stale :groups])))
     (is (true? (:total? own)) "the suite's own reading adds up")
-    (is (= 58 (get-in own [:suites :js])))))
+    (is (= 54 (get-in own [:suites :js])))))
 
 (deftest a-check-no-group-claims-is-reported
   (let [{:keys [unowned total?]}
@@ -273,7 +269,7 @@
                                         (bench/check-budgets! [:js] browser-measurements)
                                         passing-zero-alloc)]
     (is (true? (:passed? verdict)))
-    (is (= 58 (:total (:result verdict))) "22 its own, 36 shared")
+    (is (= 54 (:total (:result verdict))) "22 its own, 32 shared")
     (is (true? (:total? (:coverage verdict))))
     (is (= [] (:failures verdict))))
   (let [failing (a-run #{"Wasm pool host"})
@@ -290,7 +286,7 @@
     ;; `run-all!`'s to report. A verdict dragged down by rows it does not own
     ;; would answer "is this target releasable?" with somebody else's answer.
     (is (true? (:passed? js)))
-    (is (= 58 (:total (:result js))))))
+    (is (= 54 (:total (:result js))))))
 
 (deftest a-zero-alloc-failure-belongs-to-the-arm-that-owns-it
   ;; The runtime arm measures both browser targets in one run, and a verdict

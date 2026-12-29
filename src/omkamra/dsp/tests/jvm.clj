@@ -11,8 +11,8 @@
                      raw-process-noop sine-voice stereo-cross
                      thread-allocation-meter]]
             [omkamra.dsp.hosts.jvm :as hosts]
-            [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.synth.bundle :as bundle]
+            [omkamra.dsp.targets.jvm :as jvm]
             [omkamra.dsp.fusion :as fusion]
             [omkamra.dsp.kernels.jvm :as jvm-kernels]
             [omkamra.dsp.synth.pool :as pool]))
@@ -78,7 +78,7 @@
                                                   {:target :jvm
                                                    :entry :function}))))))))
 
-(deftest jvm-checked-and-unchecked-primitive-process-adapters
+(deftest jvm-context-and-unchecked-primitive-process-adapters
   (doseq [precision [:f32 :f64]]
     (testing (name precision)
       (let [f64? (= :f64 precision)
@@ -93,25 +93,24 @@
                      (float-array 2))
             float-controls (get-in artifact [:controls :float])
             int-controls (get-in artifact [:controls :int])]
-        (if f64?
-          (aset-double ^doubles float-controls 0 2.0)
-          (aset-float ^floats float-controls 0 (float 2.0)))
         (is (if f64?
               (instance? omkamra.dsp.targets.jvm.DspProcessD64 (:unchecked artifact))
               (instance? omkamra.dsp.targets.jvm.DspProcess (:unchecked artifact))))
-        (is (nil? (instance-jvm/process-checked! artifact input output 2 48000.0
-                                                 float-controls int-controls)))
+        ;; The checked path is the explicit context adapter `dsp/process!`
+        ;; drives: the control value travels as a context entry, not as a
+        ;; pre-filled physical array, and the ABI's own count is what it checks.
+        (is (nil? (dsp/process! artifact {:input input :output output :frames 2
+                                          :sample-rate 48000.0 :controls [2.0]})))
         (is (= [2.0 -4.0] (vec output)))
         (java.util.Arrays/fill output (if f64? 0.0 (float 0.0)))
-        (is (nil? (instance-jvm/process-unchecked! artifact input output 2 48000.0
-                                                   float-controls int-controls)))
+        (is (nil? (jvm/process-unchecked! artifact input output 2 48000.0
+                                          float-controls int-controls)))
         (is (= [2.0 -4.0] (vec output)))
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
-             #"float controls have the wrong size"
-             (instance-jvm/process-checked! artifact input output 2 48000.0
-                                            (if f64? (double-array 0) (float-array 0))
-                                            int-controls)))))))
+             #"wrong number of arguments for DSP process controls"
+             (dsp/process! artifact {:input input :output output :frames 2
+                                     :sample-rate 48000.0 :controls []})))))))
 
 (deftest jvm-unchecked-process-adapter-supports-multichannel-arrays
   (doseq [precision [:f32 :f64]]
@@ -134,11 +133,11 @@
         (is (if f64?
               (instance? omkamra.dsp.targets.jvm.DspMultiProcessD64 (:unchecked artifact))
               (instance? omkamra.dsp.targets.jvm.DspMultiProcess (:unchecked artifact))))
-        (instance-jvm/process-checked! artifact input output 2 48000.0
-                                       float-controls int-controls)
+        (dsp/process! artifact {:input input :output output :frames 2
+                                :sample-rate 48000.0 :controls []})
         (is (= [[4.0 6.0] [-2.0 -2.0]] (mapv vec output)))
-        (instance-jvm/process-unchecked! artifact input output 2 48000.0
-                                         float-controls int-controls)
+        (jvm/process-unchecked! artifact input output 2 48000.0
+                                float-controls int-controls)
         (is (= [[4.0 6.0] [-2.0 -2.0]] (mapv vec output)))))))
 
 (deftest jvm-unchecked-process-adapter-does-not-allocate-after-warmup
@@ -153,8 +152,8 @@
       (dotimes [_ calls]
         (raw-process-noop artifact input output 64 48000.0
                           float-controls int-controls)
-        (instance-jvm/process-unchecked! artifact input output 64 48000.0
-                                         float-controls int-controls))
+        (jvm/process-unchecked! artifact input output 64 48000.0
+                                float-controls int-controls))
       (let [baseline (allocated-bytes
                       meter
                       #(dotimes [_ calls]
@@ -163,8 +162,8 @@
             processed (allocated-bytes
                        meter
                        #(dotimes [_ calls]
-                          (instance-jvm/process-unchecked! artifact input output 64 48000.0
-                                                           float-controls int-controls)))
+                          (jvm/process-unchecked! artifact input output 64 48000.0
+                                                  float-controls int-controls)))
             ;; Comparing the two totals for exact equality passes with no
             ;; headroom at all: the measured no-op loop already reports a few
             ;; bytes of its own, so a single stray byte anywhere in the measured
@@ -263,7 +262,7 @@
   "A pool's runtime + base artifact, and one `(poly slots echo-voice)` artifact
   with the mapping between them.
 
-  The fused voice goes through `comb/guard`, which is what `synth-bundle`'s fusion
+  The fused voice goes through `comb/gate-latch`, which is what `synth-bundle`'s fusion
   option compiles (M6b), so the seam tests exercise the shipping lowering — and the
   guard's latch is therefore part of each slot's partition, which is what these
   tests reset."
@@ -273,7 +272,7 @@
                                            :stealing :oldest)
                                     {:target :jvm :precision :f32 :containment :off})
         base (:artifact bundle)
-        fused (dsp/compile (dsp/link (comb/poly (comb/guard (deref #'fixtures/echo-voice))
+        fused (dsp/compile (dsp/link (comb/poly (comb/gate-latch (deref #'fixtures/echo-voice))
                                                 {:count slots
                                                  :per-slot [:gate :frequency]}))
                            {:target :jvm :entry :process :precision :f32})]

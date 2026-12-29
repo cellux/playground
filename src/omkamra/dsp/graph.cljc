@@ -87,24 +87,22 @@
   that calls `voice` links even when `voice` is an anonymous value. Carrying a
   named voice too keeps the two cases identical and costs nothing.
 
-  `overrides` may replace `:params` and `:controls`, for a combinator that
-  changes the interface — a fixed-N `poly` voice adds one control per slot.
-
-  The result is marked `:dsp/forwarded-controls`: its body calls `voice`, so
-  `voice` evaluates and ramps the controls, once per call site. The declaration
-  travels — the derived interface is the voice's, `:smooth`/`:slew` included —
-  but `normalize` must not ramp them a second time in the wrapper (F1)."
+  `overrides` may replace `:params`, `:controls`, `:return-type`, and `:name`, for
+  a combinator that changes the interface — a fixed-N `poly` voice adds one
+  control per slot, a width-changing wrapper (N11) changes the return type, and a
+  ramping wrapper (N9) names itself deterministically so both worlds can build
+  the same value."
   ([voice body]
    (derived-definition voice body nil))
   ([voice body overrides]
-   (let [{:keys [params controls]} overrides
+   (let [{:keys [params controls name return-type]} overrides
          id (definition-id voice)]
      (cond-> (assoc voice
-                    :name (names/fresh "dsp-fn-")
+                    :name (or name (names/fresh "dsp-fn-"))
                     :body [body]
                     :state nil
                     :resolution {:aliases {} :refers {}}
-                    :dsp/forwarded-controls true
                     :dsp/dependencies (assoc (:dsp/dependencies voice) id voice))
        params (assoc :params params)
-       controls (assoc-in [:process :controls] controls)))))
+       controls (assoc-in [:process :controls] controls)
+       return-type (assoc :return-type return-type)))))

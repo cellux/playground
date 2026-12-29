@@ -38,7 +38,8 @@
   nothing to sum. So the source is unison'd in mono and the stereo wrapper pans
   the result. The effect/pan module returns a record, which the wrapper projects
   into the two channels explicitly (D40)."
-  (:require [omkamra.dsp.combinators :as comb]
+  (:require [omkamra.dsp :as dsp]
+            [omkamra.dsp.combinators :as comb]
             [omkamra.dsp.instrument.program :as inst-program]
             [omkamra.dsp.instrument :as inst]
             [omkamra.dsp.library.delay]
@@ -49,9 +50,7 @@
             [omkamra.dsp.library.oscillator]
             [omkamra.dsp.library.pitch]
             [omkamra.dsp.reference :as reference]
-            #?(:cljs [omkamra.dsp.hosts.browser :as browser]))
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+            #?(:cljs [omkamra.dsp.hosts.browser :as browser])))
 
 ;; ---------------------------------------------------------------------------
 ;; The oscillator bank
@@ -150,13 +149,13 @@
 ;; The stereo voice
 ;; ---------------------------------------------------------------------------
 
-(dsp/defn reference-voice
-  "The stereo reference voice: the mono source panned by an equal-power `pan`
-  control into two output channels.
+(dsp/defn reference-voice-base
+  "The stereo reference voice before the ramping combinators wrap it.
 
-  `pan` is a standard per-voice source the matrix may modulate (`set-pan!` is
-  the pool's counterpart), so a voice can be placed either by the host or by its
-  own DSP."
+  The mono source panned by an equal-power `pan` control into two output
+  channels. `pan` is a standard per-voice source the matrix may modulate
+  (`set-pan!` is the pool's counterpart), so a voice can be placed either by the
+  host or by its own DSP."
   [gate note bend detune pan
    osc-mix pulse-width pwm-depth sync-mix sync-ratio
    noise-level
@@ -168,12 +167,12 @@
   ;; buffer to write, and `poly`/`guard` sum and skip it component-wise.
   {:return-type [:tuple 2 :float]
    :process {:input false
-             ;; The continuous controls the matrix modulates are smoothed per
-             ;; frame (D27): the host sets them once per block, and a bare step
-             ;; would click (zipper noise). Each starts at its declared default,
-             ;; so a fresh voice opens at its base settings rather than at zero.
-             ;; `pan` is left bare: the host sets it per voice and the pan law is
-             ;; already smooth across the field.
+             ;; The continuous controls the matrix modulates are wrapped in
+             ;; `comb/smooth` (N9), so the ramp is the wrapper's own state, not a
+             ;; hidden key the compiler desugars. Each starts at its declared
+             ;; default, so a fresh voice opens at its base settings rather than
+             ;; at zero. `pan` is left bare: the host sets it per voice and the
+             ;; pan law is already smooth across the field.
              :controls [{:name gate} {:name note} {:name bend} {:name detune}
                         {:name pan}
                         ;; The matrix's sources are *not* declared here (N11): a
@@ -181,12 +180,12 @@
                         ;; host step reads `:velocity` from the pool and
                         ;; `:mod-wheel`/`:brightness` from its shared parameters, so
                         ;; the voice declares only what its DSP body uses.
-                        {:name osc-mix} {:name pulse-width :smooth 0.02 :default 0.5}
+                        {:name osc-mix} {:name pulse-width :default 0.5}
                         {:name pwm-depth}
                         {:name sync-mix} {:name sync-ratio}
                         {:name noise-level}
-                        {:name cutoff :smooth 0.01 :default 800.0}
-                        {:name resonance :smooth 0.02 :default 0.6}
+                        {:name cutoff :default 800.0}
+                        {:name resonance :default 0.6}
                         {:name filter-amount}
                         {:name attack} {:name decay} {:name sustain} {:name release}
                         {:name filter-attack} {:name filter-decay}
@@ -203,7 +202,16 @@
                filter-attack filter-decay filter-sustain filter-release
                lfo-rate lfo-shape vibrato-depth drive)
               pan)]
-    [(:left pair) (:right pair)]))
+    [(nth pair 0) (nth pair 1)]))
+
+;; N9: the per-frame ramps are value combinators, so the reference voice names
+;; the wrapped result. The wrapper names are deterministic functions of the base
+;; and the control, so the JVM's canonical IR and the page's are the same.
+(dsp/def reference-voice
+  (-> reference-voice-base
+      (comb/smooth :pulse-width 0.02)
+      (comb/smooth :cutoff 0.01)
+      (comb/smooth :resonance 0.02)))
 
 ;; ---------------------------------------------------------------------------
 ;; The description
@@ -292,6 +300,7 @@
   {'omkamra.dsp.examples.reference-synth/oscillator-bank oscillator-bank
    'omkamra.dsp.examples.reference-synth/unison-oscillator-bank unison-oscillator-bank
    'omkamra.dsp.examples.reference-synth/reference-source reference-source
+   'omkamra.dsp.examples.reference-synth/reference-voice-base reference-voice-base
    'omkamra.dsp.examples.reference-synth/reference-voice reference-voice})
 
 #?(:clj

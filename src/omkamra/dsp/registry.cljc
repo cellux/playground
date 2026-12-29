@@ -59,6 +59,53 @@
                     [(definition-id value) value]))))
         publics))
 
+(defn values-of
+  "A namespace's publics as `{entry-sym value}`, deref'ing Vars.
+
+  `ns-publics` hands back Vars; a namespace bundle wants the values, whether a
+  descriptor (the library's shape) or a host callable (the combinators')."
+  [publics]
+  (into {}
+        (map (fn [[name v]] [name (if (var? v) @v v)]))
+        publics))
+
+(defn bundle
+  "One namespace's entries as a bundle: `{ns-sym {entry-sym value}}`.
+
+  This is the one shape a caller injects namespaces in (N1): the same helper
+  seeds the combinators, the standard library, and user-defined namespaces."
+  [ns-sym entries]
+  {ns-sym (into {}
+                (map (fn [[entry-name value]]
+                       [(symbol (clojure.core/name entry-name)) value]))
+                entries)})
+
+(defn merge-bundles
+  "Merge a bundle or a sequence of bundles left to right; a single bundle passes
+  through unchanged."
+  [bundles]
+  (if (sequential? bundles)
+    (apply merge {} bundles)
+    bundles))
+
+(defn bundle-namespaces
+  "The SCI `:namespaces` map for `bundles`: `{ns-sym {entry-sym value}}`."
+  [bundles]
+  (merge-bundles bundles))
+
+(defn bundle-definitions
+  "The *descriptor* entries of `bundles`, as `{qualified-id descriptor}`.
+
+  A descriptor value is both exposed to SCI's `require` and flattened for the
+  linker (N1); a host callable is exposed to `require` only, so it is skipped
+  here."
+  [bundles]
+  (into {}
+        (for [[ns-sym entries] (merge-bundles bundles)
+              [entry value] entries
+              :when (definition? value)]
+          [(symbol (str ns-sym) (str entry)) value])))
+
 (defn register!
   "Add definitions to a registry, keyed by their own fully-qualified ids.
 

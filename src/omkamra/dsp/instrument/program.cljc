@@ -26,10 +26,7 @@
             [omkamra.dsp.kernels.mixing :as mixing]
             [omkamra.dsp.synth.bundle :as bundle]
             [omkamra.dsp.synth.pool :as pool]
-            #?(:clj [omkamra.dsp.hosts.jvm :as hosts]))
-  ;; `dsp/defn` is a macro: the JVM and the ClojureScript runtime share the
-  ;; `omkamra.dsp` name, so ClojureScript names the `.clj` side separately.
-  #?(:cljs (:require-macros [omkamra.dsp :as dsp])))
+            #?(:clj [omkamra.dsp.hosts.jvm :as hosts])))
 
 ;; ---------------------------------------------------------------------
 ;; The post-mix chain, lowered (captured with `dsp/defn` on both sides)
@@ -92,15 +89,14 @@
 (defn- control-declarations
   "A processor's control declarations, keyed by name.
 
-  A `:process` declares a control's `:smooth` / `:slew` value and its
-  `:default`, and a derived interface has to carry those across or a post-mix
-  control silently loses them. How a control is *bound* is not a declaration:
-  it travels as `:control-bindings` (N7)."
+  A `:process` declares a control's `:default`, and a derived interface has to
+  carry it across or a post-mix control silently loses it. How a control is
+  *bound* is not a declaration: it travels as `:control-bindings` (N7)."
   [processor]
   (into {}
         (keep (fn [control]
                 (when (map? control)
-                  [(:name control) (select-keys control [:smooth :slew :default])])))
+                  [(:name control) (select-keys control [:default])])))
         (get-in processor [:process :controls])))
 
 (defn- chain-effect
@@ -454,10 +450,10 @@
   built from the served bundle."
   [bundle options]
   #?(:clj
-     (hosts/host-kernel (:artifact bundle)
-                        {:containment (get options :containment
-                                           (get bundle :containment :reset))
-                         :fusion (:fusion (:runtime bundle))})
+     (hosts/voice-kernel (:artifact bundle)
+                         {:containment (get options :containment
+                                            (get bundle :containment :reset))
+                          :fusion (:fusion (:runtime bundle))})
      :cljs
      (throw (ex-info "an instrument pool needs an explicit :kernel in this world"
                      {:description (:id (:description bundle))
@@ -603,11 +599,11 @@
   ((:write-lane! (:bus-kernel live)) lane values)
   nil)
 
-(defn set-parameter!
+(defn set-shared-parameter!
   "Set a `:shared` parameter. Every sounding voice and the post-mix bus follow
   it; takes effect on the next `render!`."
   [live name value]
-  (pool/set-parameter! (:pool live) name value)
+  (pool/set-shared-parameter! (:pool live) name value)
   (refresh-bus-values! live)
   nil)
 
@@ -617,10 +613,10 @@
   [live index name value]
   (pool/set-voice-parameter! (:pool live) index name value))
 
-(defn parameter-value
+(defn shared-parameter-value
   "The current value of a `:shared` parameter."
   [live name]
-  (pool/parameter-value (:pool live) name))
+  (pool/shared-parameter-value (:pool live) name))
 
 (defn set-bus-control!
   "Set a global post-mix control by name. It is a `:shared` parameter, so the
@@ -637,7 +633,7 @@
     (when-not known?
       (throw (ex-info "the post-mix chain has no such control"
                       {:control control :controls (into (vec names) shared)})))
-    (set-parameter! live (keyword (clojure.core/name control)) value)))
+    (set-shared-parameter! live (keyword (clojure.core/name control)) value)))
 
 (defn- contain-bus!
   "Apply the instrument's non-finite policy to the whole rendered bus, in place.
@@ -759,7 +755,7 @@
     ;; As for a pool: a name this instrument does not declare as `:shared` is
     ;; ignored, because an event is broadcast to every target (N3).
     (when (= :shared (:scope (pool/parameter-slot (:pool live) name)))
-      (set-parameter! live name value)))
+      (set-shared-parameter! live name value)))
   (target-render! [live output frames sample-rate]
     (when-let [step (:step live)]
       (step (:pool live)))

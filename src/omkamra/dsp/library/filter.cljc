@@ -1,9 +1,6 @@
 (ns omkamra.dsp.library.filter
   "Filters: one-pole, biquad, and state-variable."
-  ;; Unconditional for the ClojureScript analyzer's `:uses` (N1/R6c).
-  (:require [omkamra.dsp.library.envelope :refer [exponential-adsr]])
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+  (:require [omkamra.dsp :as dsp]))
 
 ;; A named state-record shape, declared once and reused by a state declaration.
 ;; The shorthand field list gives :float fields initialised to 0.0. The linker
@@ -11,51 +8,17 @@
 (dsp/defstruct one-pole-state
   [previous])
 
-(dsp/defn one-pole-record
-  "The one-pole, with its state held in a named record rather than a bare slot.
-  Field access uses the Clojure-style forms: `(:field record)` to read and
-  `(set! (:field record) value)` to write.
-"
-  [sample coefficient]
-  {:state [{:name history :struct one-pole-state}]
-   :process {:controls [{:name coefficient}]}}
-  (let [previous (:previous history)]
-    (do (set! (:previous history) (+ sample (* coefficient previous)))
-        previous)))
-
 (dsp/defn one-pole
   "A reusable one-pole *module*. Because it is stateful, each call site owns its
-  own `previous` (D19), so a voice can hold several independent one-poles.
+  own `previous` (D19), so a voice can hold several independent one-poles. It is
+  also a process entry (N14), so the module can be played directly.
 "
   [sample coefficient]
   {:state [{:name previous
             :init 0.0
-            :next (+ sample (* coefficient previous))}]}
+            :next (+ sample (* coefficient previous))}]
+   :process {:controls [{:name coefficient}]}}
   (+ sample (* coefficient previous)))
-
-;; Two independent one-poles in parallel, composed only through the call
-;; mechanism. The second uses half the coefficient, so any sharing of state
-;; between the two call sites would show up as a wrong response.
-(dsp/defn one-pole-voice
-  [sample coefficient]
-  {:process {:controls [{:name coefficient}]}}
-  (* 0.5 (+ (one-pole sample coefficient)
-            (one-pole sample (* 0.5 coefficient)))))
-
-;; A state-free module that calls a stateful one twice. Its own body is a single
-;; expression, so it exercises nested partitions: the pair has no state of its
-;; own, yet owns two one-poles.
-(dsp/defn one-pole-pair
-  [sample coefficient]
-  (* 0.5 (+ (one-pole sample coefficient)
-            (one-pole sample (* 0.5 coefficient)))))
-
-;; Two pairs, so four independent one-poles: two levels of call-site ownership.
-(dsp/defn one-pole-pair-voice
-  [sample coefficient]
-  {:process {:controls [{:name coefficient}]}}
-  (+ (one-pole-pair sample coefficient)
-     (* 0.5 (one-pole-pair sample (* 2.0 coefficient)))))
 
 ;; RBJ biquad lowpass as a module. Its history lives in a named record so the
 ;; update order is explicit and visible: the output is computed from the current
@@ -69,7 +32,8 @@
   order is explicit, and the coefficients are recomputed per sample because
   controls are per-sample in this architecture."
   [sample cutoff q]
-  {:state [{:name s :struct biquad-state}]}
+  {:state [{:name s :struct biquad-state}]
+   :process {:controls [{:name cutoff} {:name q}]}}
   (let [w0 (* 6.283185307179586 (/ cutoff sample-rate))
         cosw (cos w0)
         alpha (/ (sin w0) (* 2.0 q))
@@ -92,17 +56,6 @@
       (set! (:y1 s) y)
       y)))
 
-;; The P6 done-when voice: a stateful biquad and a stateful exponential ADSR,
-;; composed only through calls. `exponential-adsr` keeps its `:process` metadata
-;; but is called here as a module — one definition, two usage modes (D19). The
-;; envelope output is the filter input, so the gate opens the filter.
-(dsp/defn filter-voice
-  [gate cutoff q attack decay sustain release]
-  {:process {:controls [{:name cutoff} {:name q}
-                        {:name attack} {:name decay}
-                        {:name sustain} {:name release}]}}
-  (biquad (exponential-adsr gate attack decay sustain release) cutoff q))
-
 ;; A module with several *outputs*. The Chamberlin state-variable filter yields
 ;; lowpass, bandpass, and highpass at once; the return is a named record, erased
 ;; at lowering, so each call site simply gets one local per output.
@@ -122,7 +75,8 @@
   2/3, below which the filter can run away."
   [sample cutoff q]
   {:state [{:name s :struct svf-state}]
-   :return-type svf-output}
+   :return-type svf-output
+   :process {:controls [{:name cutoff} {:name q}]}}
   (let [f (* 2.0 (sin (* 3.141592653589793 (/ cutoff sample-rate))))
         q1 (/ 1.0 q)
         low (+ (:low s) (* f (:band s)))
@@ -132,13 +86,6 @@
       (set! (:low s) low)
       (set! (:band s) band)
       {:low low :band band :high high})))
-
-;; A voice using two of the three outputs: lowpass plus a scaled highpass.
-(dsp/defn svf-voice
-  [sample cutoff q]
-  {:process {:controls [{:name cutoff} {:name q}]}}
-  (let [out (state-variable-filter sample cutoff q)]
-    (+ (:low out) (* 0.5 (:high out)))))
 
 (dsp/defn biquad-multimode
   "One biquad, four responses. A single feedback history suffices because only

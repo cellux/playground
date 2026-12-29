@@ -29,8 +29,6 @@
    :entry :function
    :precision :f32
    :channels 1
-   :checks :development
-   :optimize false
    :strict-safety? false
    :loop-bound nil
    :frame-capacity default-frame-capacity
@@ -158,12 +156,6 @@
     [:name [:or symbol? keyword?]]
     [:type {:optional true} ValueType]
     [:default {:optional true} any?]
-    ;; Declared smoothing modes, both in the control's own units *per frame*: a
-    ;; one-pole coefficient, or a slew limit. Per frame and not per block,
-    ;; because a block-rate amount would make rendering depend on the host's
-    ;; block size (P9's invariance requirement).
-    [:smooth {:optional true} number?]
-    [:slew {:optional true} number?]
     ;; How a control is *bound* -- a block-rate scalar, a per-frame lane, a
     ;; scalar plus a lane, or a pool-wide shared value -- is a compile-time
     ;; decision (N7), so it is not a declaration here. These keys are still
@@ -189,14 +181,6 @@
   [:map {:closed true}
    [:input {:optional true} [:or false? ProcessPortSource]]
    [:output {:optional true} ProcessPortSource]
-   [:frames {:optional true}
-    [:map {:closed true}
-     [:name {:optional true} [:or symbol? keyword?]]
-     [:type {:optional true} [:enum :int]]]]
-   [:sample-rate {:optional true}
-    [:map {:closed true}
-     [:name {:optional true} [:or symbol? keyword?]]
-     [:type {:optional true} ValueType]]]
    [:controls {:optional true} [:vector ControlSource]]
    ;; `:channels N` is symmetric shorthand for `N` in and `N` out; the two
    ;; asymmetric counts override it per direction (N6/R7e).
@@ -233,8 +217,6 @@
    ;; `{control (:scalar | :lane | :additive-lane | :shared) | {:mode ...}}`.
    ;; Only meaningful for `:entry :process`.
    [:control-bindings {:optional true} [:map-of Name ControlBinding]]
-   [:checks {:optional true} [:enum :development :none]]
-   [:optimize {:optional true} boolean?]
    ;; Reject an unbounded loop or a dynamic array/state index at compile time
    ;; with `:dsp/error :unsafe-audio-path`. Off by default: such an index is a
    ;; warning, because a delay line's `(mod …)` is legitimate.
@@ -290,12 +272,7 @@
    ;; fully-qualified id. They are validated on arrival by the linker, so a
    ;; shallow shape is enough here. `normalize` drops the key; `link` reads it
    ;; from the raw value before normalizing.
-   [:dsp/dependencies {:optional true} [:or nil? [:map-of symbol? [:map]]]]
-   ;; `graph/derived-definition` builds a definition whose body *calls* the voice
-   ;; it was derived from, so that voice evaluates the controls and ramps them,
-   ;; once per call site. The declaration still travels -- the derived interface
-   ;; is the voice's, mode included -- but this definition must not ramp too (F1).
-   [:dsp/forwarded-controls {:optional true} boolean?]])
+   [:dsp/dependencies {:optional true} [:or nil? [:map-of symbol? [:map]]]]])
 
 (def ^:private SourceForm
   [:schema {:registry {::source-form
@@ -671,12 +648,6 @@
         (= op 'continue) (when (empty? args) :void)
         (= op 'while) :void
         (= op 'buffer-load) :float
-        ;; The lane accessor: a per-frame read of a control's lane. It is typed
-        ;; here and resolved to a `:buffer-load` from the process's `:lanes`
-        ;; region by the IR, which is where the region's offsets are known.
-        (= op 'lane)
-        (when (and (= 1 (count args)) (symbol? (first args)))
-          :float)
         (= op 'buffer-store) :void
         ;; Indexed aggregate-state operations are fully type-checked during
         ;; portable IR lowering, where the state size is available.
@@ -786,9 +757,6 @@
     (when-not (some #(= name (:name %)) params)
       (fail "DSP process control refers to an unknown parameter"
             source path {:name name :parameters (mapv :name params)}))
-    (when (and (map? control) (contains? control :smooth) (contains? control :slew))
-      (fail "DSP control smoothing and slew limiting are alternatives"
-            source path {:control control}))
     ;; A control is pure DSP math: how it is *bound* is a compile-time decision
     ;; (N7), so it is said with `:control-bindings` rather than declared here.
     (when (and (map? control)
@@ -797,14 +765,6 @@
                  " bound with :control-bindings instead of declaring :lane,"
                  " :has-lane, or :shared in :process :controls")
             source path {:name name :control control}))
-    ;; Shorthand controls arrive as symbols or keywords, so every mode check
-    ;; must first establish that there is a control map at all.
-    (when (and (map? control) (contains? control :smooth) (not= :float type))
-      (fail "DSP smoothed controls must have type :float"
-            source path {:name name :type type}))
-    (when (and (map? control) (contains? control :slew) (not= :float type))
-      (fail "DSP slewed controls must have type :float"
-            source path {:name name :type type}))
     (cond-> {:name name :type type}
       (and (map? control) (contains? control :default))
       (assoc :default
@@ -812,9 +772,7 @@
                (validate-source-form! (:default control) source
                                       (conj path :default))
                (normalize-initializer (:default control) type source
-                                      (conj path :default))))
-      (map? control)
-      (merge (select-keys control [:smooth :slew])))))
+                                      (conj path :default)))))))
 
 (defn- normalize-buffer-name
   [name source path]
@@ -917,9 +875,6 @@
         output (normalize-process-port (:output process)
                                        :output :float output-channels
                                        source [:process :output] nil)
-        frames (or (:frames process) {:name :frames :type :int})
-        sample-rate (or (:sample-rate process)
-                        {:name :sample-rate :type :float})
         controls (if (contains? process :controls)
                    (:controls process)
                    (if input?
@@ -933,15 +888,8 @@
       (when-not (and (integer? value) (pos? value))
         (fail "DSP process channel counts must be positive integers"
               source [:process key] {key value})))
-    (when-not (= :float (or (:type sample-rate) :float))
-      (fail "DSP process sample-rate metadata must have type :float"
-            source [:process :sample-rate] {:sample-rate sample-rate}))
-    (let [frames {:name (process-name (or (:name frames) :frames)
-                                      source [:process :frames])
-                  :type :int}
-          sample-rate {:name (process-name (or (:name sample-rate) :sample-rate)
-                                           source [:process :sample-rate])
-                       :type :float}
+    (let [frames {:name :frames :type :int}
+          sample-rate {:name :sample-rate :type :float}
           controls (mapv #(normalize-control % source
                                              [:process :controls %2]
                                              params)
@@ -1087,74 +1035,6 @@
             params)
       params)))
 
-(def ^:private ramp-modes [:smooth :slew])
-
-(defn- ramp-mode
-  "The declared smoothing mode of a control, as `[mode amount]`, or nil."
-  [control]
-  (some (fn [mode] (when (contains? control mode) [mode (get control mode)]))
-        ramp-modes))
-
-(defn- ramp-state-name
-  ;; The parameter must not be called `name`: it would shadow `clojure.core/name`
-  ;; and `(name name)` would silently become a map lookup returning nil.
-  [control-name]
-  (symbol (str (clojure.core/name control-name) "-ramped")))
-
-(defn- replace-symbol
-  "Replace every occurrence of the symbol `from` with `to` in a source form.
-
-  Safe as a plain tree walk because the language rejects shadowing an in-scope
-  binding (P7c), so a name inside a `let` cannot mean something else. Keywords,
-  which is how record fields and selectors are spelled, are untouched."
-  [form from to]
-  (cond
-    (= form from) to
-    (seq? form) (apply list (map #(replace-symbol % from to) form))
-    (vector? form) (mapv #(replace-symbol % from to) form)
-    (map? form) (reduce-kv (fn [result key value]
-                             (assoc result key (replace-symbol value from to)))
-                           form form)
-    :else form))
-
-(defn- ramp-update
-  "The per-frame update that moves a ramped control's own value one step toward
-  the raw control.
-
-  Both forms are deliberately per *frame*: a block-rate smoothing would make the
-  result depend on how the host partitioned its blocks, which P9's invariance
-  requirement forbids. The raw control is still the target, so a host sets it by
-  the ordinary control mechanism — mid-block events included."
-  [mode state-name control-name amount]
-  (case mode
-    :smooth (list '+ state-name
-                  (list '* (list '- control-name state-name) amount))
-    :slew (list '+ state-name
-                (list 'max
-                      (list 'min (list '- control-name state-name) amount)
-                      (list '- 0.0 amount)))))
-
-(defn- ramp-states
-  "Turn each ramped control into a float state slot plus the `:next` update that
-  carries its smoothed value, one step per frame."
-  [controls states source]
-  (let [taken (set (map :name states))]
-    (vec (keep (fn [control]
-                 (when-let [[mode amount] (ramp-mode control)]
-                   (let [name (:name control)
-                         state-name (ramp-state-name name)]
-                     (when (taken state-name)
-                       (fail "DSP ramped control needs a free state name"
-                             source [:process :controls]
-                             {:control name :state state-name}))
-                     {:control name
-                      :replaced state-name
-                      :state {:name state-name
-                              :type :float
-                              :init (or (:default control) 0.0)
-                              :next (ramp-update mode state-name name amount)}})))
-               controls))))
-
 (defn normalize
   "Normalize and validate a source descriptor before IR lowering.
 
@@ -1202,31 +1082,6 @@
             ;; A control's declared type types its parameter, so a module call
             ;; and a process entry agree on the parameter's type.
             params (annotate-control-types params process)
-            ;; A ramped control reads its own smoothed value instead of the raw
-            ;; control; the raw control is still the target the update moves
-            ;; toward. The rewrite covers the body and every *user* `:next`, and
-            ;; must happen before the synthesized updates are added — rewriting
-            ;; those would turn their target into the smoothed value itself.
-            ;;
-            ;; A derived definition is the exception. Its body only calls the
-            ;; voice it was derived from, so that voice -- which owns the control
-            ;; -- evaluates it and ramps it once per call site. Ramping here as
-            ;; well would compound the two, and the derived signal would lag the
-            ;; plain one until it settles (F1). The declaration stays, so the
-            ;; interface -- and the ABI a host reads -- still reports the mode.
-            ramps (ramp-states (when-not (:dsp/forwarded-controls definition)
-                                 (:controls process))
-                               states source)
-            rewrite (fn [form]
-                      (reduce (fn [form {:keys [control replaced]}]
-                                (replace-symbol form control replaced))
-                              form ramps))
-            body (mapv rewrite body)
-            states (mapv (fn [state]
-                           (cond-> state
-                             (:next state) (update :next rewrite)))
-                         states)
-            states (into states (map :state ramps))
             normalized (cond->
                         {:dsp/kind :function
                          :name (:name definition)
@@ -1242,8 +1097,6 @@
                                                            source)
                          :options (validate-options (or compiler-options {})
                                                     source [:options])}
-                         (:inline definition) (assoc :inline true)
-                         (:dsp/forwarded-controls definition)
-                         (assoc :dsp/forwarded-controls true))]
+                         (:inline definition) (assoc :inline true))]
         (validate-expression-types! (first body) params states return-type source)
         normalized))))

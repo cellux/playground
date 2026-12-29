@@ -92,11 +92,11 @@
                     (when-not (pos? slots)
                       (synth/fail "a fused synth needs a positive :slots count"
                                   {:fusion options}))
-                    (when (seq (dissoc options :slots :guard))
-                      (synth/fail "a fused synth takes only :slots and :guard"
+                    (when (seq (dissoc options :slots :gate-latch))
+                      (synth/fail "a fused synth takes only :slots and :gate-latch"
                                   {:fusion options}))
                     {:slots slots
-                     :guard (not (false? (:guard options)))}))
+                     :gate-latch (not (false? (:gate-latch options)))}))
          ;; How each control is bound (N7): a definition may carry bindings of
          ;; its own -- a fixture does -- and the description's `:lane`
          ;; parameters, `:scope :shared` ones, and `:runtime-lanes` *supplement*
@@ -164,15 +164,15 @@
                                                               (:shared abi)))))))))
          ;; Per-slot *skipping* (M6b): a slot that has never been gated is not
          ;; evaluated at all, so a fused process with a sparse patch does not pay
-         ;; for every slot it was compiled with. `guard` owns a per-call-site
+         ;; for every slot it was compiled with. `gate-latch` owns a per-call-site
          ;; latch, so a reset clears it; it is applied only to a voice that
          ;; actually declares `gate`, which is the control a pool opens. A voice
          ;; returns a value, so a skipped slot selects one: zero for a scalar
          ;; voice, a tuple of zeros for a `[left right]` voice (N6/R7d).
-         guarded? (and fusion (:guard fusion)
+         guarded? (and fusion (:gate-latch fusion)
                        (some #(= 'gate (:name %)) (:controls abi)))
          voice (if guarded?
-                 (comb/guard (value-of resolved))
+                 (comb/gate-latch (value-of resolved))
                  (value-of resolved))
          artifact (if fusion
                     ;; The fused definition carries its own expanded bindings

@@ -53,10 +53,11 @@
                    (mapv #(Float/floatToRawIntBits (float %)) output)))]
     (testing "smooth then unison"
       (let [value (-> voice (comb/smooth :detune 0.01) (comb/unison {:count 2 :detune 10.0}))]
-        (is (= 2 (count (:definitions (dsp/link value)))))
-        (is (= [{:name 'note} {:name 'detune :smooth 0.01}]
+        (is (= 3 (count (:definitions (dsp/link value))))
+            "the smooth wrapper, the unison wrapper, and the original all travel")
+        (is (= [{:name 'note} {:name 'detune}]
                (get-in value [:process :controls]))
-            "the wrapped voice keeps its control mode")
+            "the ramp travels as state, so the control list is unchanged")
         (doseq [target [:interpreter :jvm]]
           (is (= (vec (repeat 4 (Float/floatToRawIntBits (float 120.0))))
                  (render value target))))))
@@ -87,9 +88,9 @@
     (is (not= (render demo/damped-saw :jvm) (render demo/saw-tone :jvm))
         "and the effect changes the signal")))
 
-(deftest a-mix-transform-builds-a-three-oscillator-synth
-  ;; `mix` sums two voices with the same parameters; chaining it over three tones
-  ;; is exactly the hand-written `dsp/defn` that calls all three and adds them.
+(deftest a-sum-transform-builds-a-three-oscillator-synth
+  ;; N12: `sum` adds a sequence of voices with the same parameters, which is
+  ;; exactly the hand-written `dsp/defn` that calls all three and adds them.
   (let [render (fn [value target]
                  (let [artifact (dsp/compile value {:target target :entry :process})
                        output (float-array 256)]
@@ -100,12 +101,12 @@
     (doseq [target [:interpreter :jvm]]
       (is (= (render demo/three-oscillator-by-hand target)
              (render demo/three-oscillator target))
-          (str "mix matches the hand-written synth on " target))
+          (str "sum matches the hand-written synth on " target))
       (is (= (render demo/three-oscillator target)
              (render demo/three-oscillator-by-sum target))
-          (str "and reducing over mix agrees on " target)))
+          (str "and the explicit sum agrees on " target)))
     (is (not= (render demo/three-oscillator :jvm) (render demo/saw-tone :jvm))
-        "and the mix is more than one tone")))
+        "and the sum is more than one tone")))
 
 (deftest a-fixed-n-poly-voice-has-independent-slots
   ;; D38: `poly` is the static half of polyphony — `count` call sites, with a
@@ -126,10 +127,9 @@
              (render demo/three-voice-poly target))
           (str "the fixed-N poly voice matches the hand-written chord on " target)))))
 
-(deftest a-share-combinator-evaluates-a-voice-once
+(deftest sharing-a-voice-evaluates-it-once
   ;; D38: sharing is a `let`. The signal is unchanged, but the duplicated voice
-  ;; owns two state partitions instead of one — which is what the combinator
-  ;; buys.
+  ;; owns two state partitions instead of one.
   (let [render (fn [value target]
                  (let [artifact (dsp/compile value {:target target :entry :process})
                        output (float-array 256)]
@@ -138,31 +138,25 @@
                                            :controls [1.0 60.0 0.0]})
                    {:output (mapv #(Float/floatToRawIntBits (float %)) output)
                     :state (:state-size (:ir artifact))}))
-        shared (render demo/shared-dry-wet :interpreter)
-        hand (render demo/shared-dry-wet-by-hand :interpreter)
+        shared (render demo/shared-dry-wet-by-hand :interpreter)
         duplicated (render demo/duplicated-dry-wet-by-hand :interpreter)]
-    (is (= hand shared) "the shared form matches its hand-written oracle")
     (is (= (:output shared) (:output duplicated))
         "duplicating the voice does not change the signal")
     (is (< (:state shared) (:state duplicated))
-        "but sharing owns fewer state slots")
-    (doseq [target [:interpreter :jvm]]
-      (is (= (:output (render demo/shared-dry-wet-by-hand target))
-             (:output (render demo/shared-dry-wet target)))
-          (str "share matches hand wiring on " target)))))
+        "but sharing owns fewer state slots")))
 
-(deftest control-transforms-match-the-inline-declaration
-  ;; `smooth`/`slew` set exactly the metadata an inline `:smooth`/`:slew`
-  ;; declares, so `descriptor/normalize` desugars both identically — and they
-  ;; work on anonymous `dsp/fn` values, because they only edit metadata.
+(deftest control-transforms-are-pure-value-combinators
+  ;; N9: `smooth`/`slew` wrap a voice in a deterministic derived definition that
+  ;; owns the ramped state; they are ordinary value combinators, not metadata the
+  ;; compiler desugars. The hand-written one-pole is the structural oracle.
   (let [plain (dsp/fn [sample amount] {:process {:controls [{:name amount :default 0.0}]}}
                 (* sample amount))
-        inline-smooth (dsp/fn [sample amount]
-                        {:process {:controls [{:name amount :smooth 0.01 :default 0.0}]}}
-                        (* sample amount))
-        inline-slew (dsp/fn [sample amount]
-                      {:process {:controls [{:name amount :slew 0.01 :default 0.0}]}}
-                      (* sample amount))
+        hand-ramped (dsp/fn [sample amount]
+                      {:state [{:name amount-ramped :type :float :init 0.0
+                                :next (+ amount-ramped
+                                         (* (- amount amount-ramped) 0.01))}]
+                       :process {:controls [{:name amount :default 0.0}]}}
+                      (* sample amount-ramped))
         render (fn [value target]
                  (let [artifact (dsp/compile value {:target target :entry :process})
                        frames 256
@@ -172,17 +166,29 @@
                                            :sample-rate 48000.0 :controls [1.0]})
                    (vec output)))]
     (doseq [target [:interpreter :jvm]]
-      (is (= (render inline-smooth target) (render (comb/smooth plain :amount 0.01) target))
-          (str "smooth matches the inline declaration on " target))
-      (is (= (render inline-slew target) (render (comb/slew plain :amount 0.01) target))
-          (str "slew matches the inline declaration on " target)))
-    (testing "and the transforms really change the output"
+      (is (= (render hand-ramped target)
+             (render (comb/smooth plain :amount 0.01) target))
+          (str "smooth matches the hand-written one-pole on " target)))
+    (testing "and the transform really changes the output"
       (is (= (vec (repeat 256 1.0)) (render plain :jvm))
           "the plain gain moves instantly")
       (is (not= (render plain :jvm) (render (comb/smooth plain :amount 0.01) :jvm))))
     (testing "a control the voice does not have is refused"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no such control"
-                            (comb/smooth plain :cutoff 0.01))))))
+                            (comb/smooth plain :cutoff 0.01))))
+    (testing "slew moves a bounded step per frame and lands on target"
+      (let [output (render (comb/slew plain :amount 0.01) :interpreter)
+            steps (map - (rest output) output)]
+        (is (every? #(<= 0.0 % 0.0100001) steps))
+        (is (apply <= output))
+        (is (= 1.0 (last output)))))
+    (testing "a void voice has nothing to transform"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
+                            (comb/smooth
+                             (dsp/fn [sample]
+                               {:return-type :void :process {:controls []}}
+                               (buffer-store :output 0 0 sample))
+                             :amount 0.01))))))
 
 (deftest poly-carries-a-voices-control-bindings
   ;; The interface of a polyphonic voice is the voice's interface with the
@@ -245,7 +251,7 @@
   ;; interpreter is the oracle, so both hosts must agree.
   (doseq [target [:interpreter :jvm]]
     (let [plain (one-slot-artifact (deref #'free-running-voice) target)
-          guarded (one-slot-artifact (comb/guard (deref #'free-running-voice)) target)]
+          guarded (one-slot-artifact (comb/gate-latch (deref #'free-running-voice)) target)]
       (when (= :jvm target)
         (is (= 1 (count (:partitions guarded)))
             "the guard keeps the slot's own partition, which a reset clears"))
@@ -260,7 +266,7 @@
   ;; keep being evaluated while its tail runs. The unguarded voice is the oracle.
   (doseq [target [:interpreter :jvm]]
     (let [plain (one-slot-artifact (deref #'free-running-voice) target)
-          guarded (one-slot-artifact (comb/guard (deref #'free-running-voice)) target)
+          guarded (one-slot-artifact (comb/gate-latch (deref #'free-running-voice)) target)
           gates (concat (repeat 3 1.0) (repeat 8 0.0))]
       (is (= (run-gates plain gates) (run-gates guarded gates))
           (str (name target)
@@ -274,7 +280,7 @@
   ;; once more.
   (doseq [target [:interpreter :jvm]]
     (let [plain (one-slot-artifact (deref #'free-running-voice) target)
-          guarded (one-slot-artifact (comb/guard (deref #'free-running-voice)) target)]
+          guarded (one-slot-artifact (comb/gate-latch (deref #'free-running-voice)) target)]
       (run-gates guarded [1.0])
       (dsp/reset! guarded)
       (run-gates plain [1.0])
@@ -287,7 +293,7 @@
 (deftest guard-needs-a-gate-control
   (let [voice (dsp/fn [frequency] {:process {:input false}} frequency)]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"gate control"
-                          (comb/guard voice)))))
+                          (comb/gate-latch voice)))))
 
 ;; A stereo voice returns its two lanes as a tuple (N6), so a skipped slot is a
 ;; tuple of zeros and an open one forwards the plain voice's tuple: `guard`
@@ -326,7 +332,7 @@
   (doseq [target [:interpreter :jvm]]
     (let [plain (one-slot-stereo-artifact (deref #'free-running-stereo-voice) target)
           guarded (one-slot-stereo-artifact
-                   (comb/guard (deref #'free-running-stereo-voice)) target)
+                   (comb/gate-latch (deref #'free-running-stereo-voice)) target)
           [plain-block] (run-stereo-gates plain [0.0])
           [guarded-block] (run-stereo-gates guarded [0.0])]
       (is (pos? (peak (first plain-block)))
@@ -344,11 +350,11 @@
     (let [make (fn [voice] (one-slot-stereo-artifact voice target))
           voice (deref #'free-running-stereo-voice)]
       (is (= (run-stereo-gates (make voice) [1.0])
-             (run-stereo-gates (make (comb/guard voice)) [1.0]))
+             (run-stereo-gates (make (comb/gate-latch voice)) [1.0]))
           (str (name target) ": an open guarded stereo voice renders the plain voice"))
       (let [gates (concat (repeat 3 1.0) (repeat 8 0.0))
             plain (run-stereo-gates (make voice) gates)
-            guarded (run-stereo-gates (make (comb/guard voice)) gates)]
+            guarded (run-stereo-gates (make (comb/gate-latch voice)) gates)]
         (is (= plain guarded)
             (str (name target)
                  ": closing the gate does not clear the latch, so the tail is identical"))
@@ -360,7 +366,7 @@
   ;; zeros in the other -- must lower and emit on all four backends.
   (doseq [target [:interpreter :jvm :js :wasm]]
     (let [artifact (one-slot-stereo-artifact
-                    (comb/guard (deref #'free-running-stereo-voice)) target)]
+                    (comb/gate-latch (deref #'free-running-stereo-voice)) target)]
       (is (= :process (:entry artifact)) (str (name target) ": entry"))
       (is (= target (:target artifact)) (str (name target) ": target")))))
 
@@ -372,15 +378,15 @@
                               :return-type :void}
                 (buffer-store :output 0 0 gate))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
-                          (comb/guard voice)))
+                          (comb/gate-latch voice)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
                           (comb/poly voice {:count 2})))))
 
 (deftest tuple-voices-compose-with-every-combinator
   ;; N6/R7d: a stereo voice written returning `[left right]` composes with every
-  ;; value combinator. `mix`/`sum`/`unison` sum the lanes component-wise, `guard`
-  ;; selects a tuple of zeros for a slot that has never been gated, and `poly`
-  ;; sums the fused slots lane by lane.
+  ;; value combinator. `sum` adds the lanes component-wise, `mix` crossfades them,
+  ;; `unison` sums, `guard` selects a tuple of zeros for a slot that has never
+  ;; been gated, and `poly` sums the fused slots lane by lane.
   (let [a (dsp/fn [g] {:process {:input false :controls [{:name g}]}
                        :return-type [:tuple 2 :float]}
             [g (* 2.0 g)])
@@ -411,17 +417,58 @@
                        (str (name target) ": a constant block"))
                    [(first left) (first right)]))]
     (doseq [target [:interpreter :jvm]]
-      (is (= [4.0 6.0] (expect (comb/mix a b) target [1.0])) (str (name target) ": mix"))
+      (is (= [1.0 2.0] (expect (comb/mix a b 0.0) target [1.0]))
+          (str (name target) ": mix all a"))
+      (is (= [3.0 4.0] (expect (comb/mix a b 1.0) target [1.0]))
+          (str (name target) ": mix all b"))
+      (is (= [2.0 3.0] (expect (comb/mix a b 0.5) target [1.0]))
+          (str (name target) ": mix half"))
       (is (= [4.0 6.0] (expect (comb/sum [a b]) target [1.0])) (str (name target) ": sum"))
       (is (= [200.0 -200.0]
              (expect (comb/unison detuned {:count 2 :detune 10.0}) target [100.0]))
           (str (name target) ": unison"))
       (is (= [1.0 -2.0] (expect (comb/through a invert) target [1.0]))
           (str (name target) ": through a tuple-taking effect"))
-      (is (= [1.0 1.0] (expect (comb/guard gated) target [1.0]))
+      (is (= [1.0 1.0] (expect (comb/gate-latch gated) target [1.0]))
           (str (name target) ": an open guard"))
-      (is (= [0.0 0.0] (expect (comb/guard gated) target [0.0]))
+      (is (= [0.0 0.0] (expect (comb/gate-latch gated) target [0.0]))
           (str (name target) ": a closed guard")))))
+
+(deftest mono-and-stereo-combinators-change-width
+  ;; N11: `mono->stereo`/`stereo->mono` are the width bridges, and `sum`/`mix`
+  ;; widen a scalar `1 -> n` rather than silently downmixing.
+  (let [mono (dsp/fn [g] {:process {:input false :controls [{:name g}]}} g)
+        pair (dsp/fn [g] {:process {:input false :controls [{:name g}]}
+                          :return-type [:tuple 2 :float]}
+               [g (* 2.0 g)])
+        render-stereo (fn [value target controls]
+                        (let [artifact (dsp/compile value {:target target :entry :process})
+                              frames 2
+                              output (make-array Float/TYPE 2 frames)]
+                          (dsp/process! artifact {:output output :frames frames
+                                                  :sample-rate 48000.0 :controls controls})
+                          [(aget output 0 0) (aget output 1 0)]))
+        render-mono (fn [value target controls]
+                      (let [artifact (dsp/compile value {:target target :entry :process})
+                            frames 2
+                            output (float-array frames)]
+                        (dsp/process! artifact {:output output :frames frames
+                                                :sample-rate 48000.0 :controls controls})
+                        (aget output 0)))]
+    (doseq [target [:interpreter :jvm]]
+      (is (= [1.0 1.0] (render-stereo (comb/mono->stereo mono) target [1.0]))
+          (str (name target) ": mono->stereo duplicates"))
+      (is (= 1.5 (render-mono (comb/stereo->mono pair) target [1.0]))
+          (str (name target) ": stereo->mono averages"))
+      (is (= [2.0 3.0] (render-stereo (comb/sum [mono pair]) target [1.0]))
+          (str (name target) ": sum widens a scalar 1 -> 2"))
+      (is (= [1.0 1.5] (render-stereo (comb/mix mono pair 0.5) target [1.0]))
+          (str (name target) ": mix widens a scalar 1 -> 2")))
+    (testing "a bridge refuses a voice already at its width"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"scalar"
+                            (comb/mono->stereo pair)))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"tuple 2"
+                            (comb/stereo->mono mono))))))
 
 (deftest a-fused-stereo-voice-is-called-not-copied
   ;; N6/R7d: a tuple-returning voice returns through caller-owned out-slots

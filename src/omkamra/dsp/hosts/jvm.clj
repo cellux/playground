@@ -40,7 +40,7 @@
   [artifact fusion]
   (fusion/runtime-mapping (get-in artifact [:abi :controls]) fusion))
 
-(defn host-kernel
+(defn voice-kernel
   "The JVM-side `Kernel` for a compiled artifact's target.
 
   Only the JVM and the reference interpreter can host a pool here. A JavaScript
@@ -51,7 +51,7 @@
   silences and resets a voice whose block is non-finite and counts it;
   `:sanitize` contains each sample instead (non-finite -> 0, finite runaway
   clamped, no reset); `:off` skips containment for the plain, faster loop."
-  ([artifact] (host-kernel artifact {}))
+  ([artifact] (voice-kernel artifact {}))
   ([artifact {:keys [containment fusion] :or {containment :reset}}]
    (let [containment (mixing/check-containment containment)]
      (case (:target artifact)
@@ -74,7 +74,7 @@
   "The JVM-side bus kernel for a compiled bus artifact's target.
 
   The post-mix chain is one mono processor compiled like a voice, so the bus
-  kernel is chosen by the same target axis `host-kernel` uses. A JavaScript or
+  kernel is chosen by the same target axis `voice-kernel` uses. A JavaScript or
   Wasm bus kernel is built by its own host in the browser, from the bus
   artifact's ABI.
 
@@ -105,9 +105,9 @@
    (let [compiled (bundle/synth-bundle description
                                        (merge {:target :jvm} compile-options))]
      (assoc compiled
-            :kernel (host-kernel (:artifact compiled)
-                                 {:containment (:containment compiled)
-                                  :fusion (:fusion (:runtime compiled))})))))
+            :kernel (voice-kernel (:artifact compiled)
+                                  {:containment (:containment compiled)
+                                   :fusion (:fusion (:runtime compiled))})))))
 
 (defn synth-pool
   "Create the live pool for a compiled synth."

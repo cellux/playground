@@ -293,13 +293,9 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- acceptance-query
-  ([c precision] (acceptance-query c precision false))
-  ([c precision optimize?]
-   (str "?case=" (name (:id c)) "&precision=" (name precision)
-        (when *wasm-math* (str "&wasm-math=" (name *wasm-math*)))
-        ;; A second compile of the same case with the optimizer on (P15). The
-        ;; endpoints read this and compile accordingly; the plan is the same.
-        (when optimize? "&optimize=true"))))
+  [c precision]
+  (str "?case=" (name (:id c)) "&precision=" (name precision)
+       (when *wasm-math* (str "&wasm-math=" (name *wasm-math*)))))
 
 (defn- js-process-outputs
   "Import a JS source string and run the plan, returning the raw outputs."
@@ -310,8 +306,8 @@
          (replay-process plan (js-process-runner module precision plan))))))
 
 (defn- run-process-case-on-js
-  [c precision optimize?]
-  (let [query (acceptance-query c precision optimize?)
+  [c precision]
+  (let [query (acceptance-query c precision)
         source-url (str "/omkamra/dsp/harness/testbed/source" query)
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)]
     (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
@@ -330,10 +326,9 @@
 (defn- wasm-process-outputs
   "Instantiate a Wasm module and run its plan, returning the raw outputs.
 
-  The outputs are returned uncompared, because there are two callers with two
-  different standards: the conformance check compares them with the interpreter
-  under the documented Wasm tolerance (D14), while the optimizer differential
-  compares two runs of the same case bit for bit."
+  The outputs are returned uncompared, so a caller compares them with whatever
+  standard it holds: the conformance check does so with the interpreter under the
+  documented Wasm tolerance (D14)."
   [wat metadata plan precision]
   (-> (browser-host/assemble-wasm! wat)
       (.then
@@ -419,8 +414,8 @@
                    [] (:invocations plan))))))))))
 
 (defn- run-process-case-on-wasm
-  [c precision optimize?]
-  (let [query (acceptance-query c precision optimize?)
+  [c precision]
+  (let [query (acceptance-query c precision)
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)
         wat-url (str "/omkamra/dsp/harness/testbed/wasm-source" query)
         ;; The linear-memory layout is the module's, so read it from the module
@@ -441,14 +436,14 @@
                     {:target :wasm :passed? true})))))))))
 
 (defn- run-process-case!
-  [c precision optimize?]
+  [c precision]
   (-> (js/Promise.all
-       #js [(-> (run-process-case-on-js c precision optimize?)
+       #js [(-> (run-process-case-on-js c precision)
                 (.catch (fn [error]
                           {:target :js :passed? false
                            :detail (str (:id c) " | " (or (.-message error) (str error))
                                         " | " (or (.-stack error) ""))})))
-            (-> (run-process-case-on-wasm c precision optimize?)
+            (-> (run-process-case-on-wasm c precision)
                 (.catch (fn [error]
                           {:target :wasm :passed? false
                            :detail (str (:id c) " | " (or (.-message error) (str error))
@@ -482,8 +477,8 @@
                  (:vectors plan)))))))
 
 (defn- run-function-case!
-  [c precision optimize?]
-  (let [query (acceptance-query c precision optimize?)
+  [c precision]
+  (let [query (acceptance-query c precision)
         source-url (str "/omkamra/dsp/harness/testbed/source" query)
         plan-url (str "/omkamra/dsp/harness/testbed/plan" query)]
     (-> (js/Promise.all #js [(response-text source-url) (fetch-json plan-url)])
@@ -547,19 +542,19 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- run-process-matrix-precision!
-  [precision cases optimize?]
+  [precision cases]
   (letfn [(run [remaining results]
             (if-let [c (first remaining)]
-              (-> (run-process-case! c precision optimize?)
+              (-> (run-process-case! c precision)
                   (.then #(run (next remaining) (conj results %))))
               (js/Promise.resolve results)))]
     (run cases [])))
 
 (defn- run-function-matrix-precision!
-  [precision cases optimize?]
+  [precision cases]
   (letfn [(run [remaining results]
             (if-let [c (first remaining)]
-              (-> (run-function-case! c precision optimize?)
+              (-> (run-function-case! c precision)
                   (.then (fn [result]
                            (run (next remaining)
                                 (conj results
@@ -596,15 +591,13 @@
                   cases)}))
 
 (defn- run-process-matrix!
-  ([cases] (run-process-matrix! cases false))
-  ([cases optimize?]
-   (let [label (if optimize? "optimized process matrix" "shared process matrix")]
-     (-> (run-process-matrix-precision! :f32 cases optimize?)
-         (.then (fn [f32]
-                  (-> (run-process-matrix-precision! :f64 cases optimize?)
-                      (.then (fn [f64]
-                               [(matrix-result (str label " f32") [:js :wasm] f32)
-                                (matrix-result (str label " f64") [:js :wasm] f64)])))))))))
+  [cases]
+  (-> (run-process-matrix-precision! :f32 cases)
+      (.then (fn [f32]
+               (-> (run-process-matrix-precision! :f64 cases)
+                   (.then (fn [f64]
+                            [(matrix-result "shared process matrix f32" [:js :wasm] f32)
+                             (matrix-result "shared process matrix f64" [:js :wasm] f64)])))))))
 
 (defn- run-vector-matrix!
   "The systematic operator vectors, on JavaScript and Wasm at both precisions.
@@ -616,25 +609,23 @@
   [\"operator vectors\"]` runs the sweep alone and `:only [\"vector-mul\"]` runs
   one operator through it."
   [cases]
-  (-> (run-process-matrix-precision! :f32 cases false)
+  (-> (run-process-matrix-precision! :f32 cases)
       (.then
        (clojure.core/fn [f32]
-         (-> (run-process-matrix-precision! :f64 cases false)
+         (-> (run-process-matrix-precision! :f64 cases)
              (.then
               (clojure.core/fn [f64]
                 [(matrix-result "operator vectors f32" [:js :wasm] f32)
                  (matrix-result "operator vectors f64" [:js :wasm] f64)])))))))
 
 (defn- run-function-matrix!
-  ([cases] (run-function-matrix! cases false))
-  ([cases optimize?]
-   (let [label (if optimize? "optimized function matrix" "shared function matrix")]
-     (-> (run-function-matrix-precision! :f32 cases optimize?)
-         (.then (fn [f32]
-                  (-> (run-function-matrix-precision! :f64 cases optimize?)
-                      (.then (fn [f64]
-                               [(matrix-result (str label " f32") [:js] f32)
-                                (matrix-result (str label " f64") [:js] f64)])))))))))
+  [cases]
+  (-> (run-function-matrix-precision! :f32 cases)
+      (.then (fn [f32]
+               (-> (run-function-matrix-precision! :f64 cases)
+                   (.then (fn [f64]
+                            [(matrix-result "shared function matrix f32" [:js] f32)
+                             (matrix-result "shared function matrix f64" [:js] f64)])))))))
 
 ;; ---------------------------------------------------------------------------
 ;; DOM
@@ -1024,7 +1015,7 @@
   (let [c (catalog/case-by-id :sin)
         name "Wasm sin lookup table f32"]
     (-> (binding [*wasm-math* :table]
-          (run-process-case-on-wasm c :f32 false))
+          (run-process-case-on-wasm c :f32))
         (.then (fn [_]
                  {:name name
                   :passed? true
@@ -1678,7 +1669,7 @@
 
   This is the check that proves the browser host assembler itself: the artifact
   is the one `dsp/compile` produced (served whole, not reconstructed from
-  flattened pieces), and `host-kernel!` is what builds the kernel over it —
+  flattened pieces), and `voice-kernel!` is what builds the kernel over it —
   importing a JavaScript module, or assembling WAT with WABT."
   [target artifact runtime]
   (let [label (if (= :wasm target) "Wasm" "JavaScript")
@@ -1688,7 +1679,7 @@
                   (interpreter-kernels/interpreter-kernel
                    (:ir artifact) (:abi artifact) {:containment :off}))
         nm (str label " browser host assembly")]
-    (-> (browser-host/host-kernel! artifact {:containment :off})
+    (-> (browser-host/voice-kernel! artifact {:containment :off})
         (.then
          (clojure.core/fn [kernel]
            (let [actual (play-browser-host-block runtime channels kernel)]
@@ -1720,7 +1711,7 @@
         play (clojure.core/fn [k]
                (let [p (pool/voice-pool runtime k)
                      block (render-block channels 4)]
-                 (pool/set-lane! p "amount" lane)
+                 (pool/set-shared-lane! p "amount" lane)
                  (pool/note-on! p 60 1.0)
                  (pool/render! p block 4 48000.0)
                  (block->vectors block channels)))
@@ -1899,7 +1890,7 @@
   interpreter pool: one parameter, two voices, one block.
 
   A shared control is not a voice's storage — the kernel owns one region for the
-  whole pool — so one `set-parameter!` reaches both voices, including a voice that
+  whole pool — so one `set-shared-parameter!` reaches both voices, including a voice that
   starts after it (M5). The numbers are literal as well as differential, so a
   comparison of two blocks of nothing cannot pass.
   "
@@ -1911,7 +1902,7 @@
                  (pool/note-on! p 60 1.0)
                  (pool/note-on! p 64 1.0)
                  (pool/render! p default-block 4 48000.0)
-                 (pool/set-parameter! p "amount" 0.5)
+                 (pool/set-shared-parameter! p "amount" 0.5)
                  (pool/render! p block 4 48000.0)
                  [(block->vectors default-block channels)
                   (block->vectors block channels)]))
@@ -2242,7 +2233,7 @@
 (defn- check-stateless-fused-pool
   "H4: a fused pool whose slots have no state at all.
 
-  `:guard false` means nothing supplies a per-call-site latch, so each slot owns an
+  `:gate-latch false` means nothing supplies a per-call-site latch, so each slot owns an
   *empty* call partition: a slot is only an identity, and a reset is a no-op
   because there is nothing of its own to restore. The interpreter pool over the
   base voice is the oracle, and the samples are literal too — 60*1.0 + 64*0.5 is
@@ -2489,7 +2480,7 @@
            (doseq [{:keys [lane scope channel voices values]} lanes]
              (let [array (values (mod frame block-frames) length)]
                (case scope
-                 :shared (pool/set-lane! pool lane array)
+                 :shared (pool/set-shared-lane! pool lane array)
                  :channel (pool/set-channel-lane! pool channel lane array)
                  (doseq [voice voices]
                    (pool/set-voice-lane! pool voice lane array)))))
@@ -3404,8 +3395,8 @@
                            (:runtime bundle) abi ir channels
                            pool-split-timeline pool-split-block-frames
                            (clojure.core/fn [voice-pool]
-                             (pool/set-parameter! voice-pool "shared"
-                                                  pool-region-shared-value))
+                             (pool/set-shared-parameter! voice-pool "shared"
+                                                         pool-region-shared-value))
                            (pool-region-lanes capacity stride)))
                  prepared (case target
                             :interpreter (js/Promise.resolve nil)
@@ -5742,116 +5733,6 @@
                    :cases rows
                    :detail (or (.-message error) (str error))})))))
 
-(defn- bitwise-equal?
-  "True when two outputs have the same bits.
-
-  Exact -- the sign of zero is compared, and NaN equals NaN -- which is the
-  standard `:optimize true` promises: never different numbers."
-  [a b]
-  (if (and (sequential? a) (sequential? b))
-    (and (= (count a) (count b))
-         (every? true? (map bitwise-equal? a b)))
-    (compare/matches? a b)))
-
-(defn- optimize-process-case!
-  "Run one process case with and without the optimizer and compare the kernels'
-  own outputs, bit for bit, on JavaScript and Wasm both."
-  [c precision]
-  (let [plain (acceptance-query c precision false)
-        optimized (acceptance-query c precision true)
-        url (fn [endpoint query] (str "/omkamra/dsp/harness/testbed/" endpoint query))]
-    (-> (js/Promise.all
-         #js [(response-text (url "source" plain))
-              (response-text (url "source" optimized))
-              (response-text (url "wasm-source" plain))
-              (response-text (url "wasm-source" optimized))
-              (fetch-json (url "wasm-metadata" plain))
-              (fetch-json (url "wasm-metadata" optimized))
-              (fetch-json (url "plan" plain))])
-        (.then
-         (clojure.core/fn [[js-a-src js-b-src wat-a wat-b meta-a meta-b plan]]
-           (-> (js/Promise.all
-                #js [(js/Promise.all #js [(js-process-outputs js-a-src plan precision)
-                                          (js-process-outputs js-b-src plan precision)])
-                     (js/Promise.all #js [(wasm-process-outputs wat-a meta-a plan precision)
-                                          (wasm-process-outputs wat-b meta-b plan precision)])])
-               (.then
-                (clojure.core/fn [[[js-a js-b] [wasm-a wasm-b]]]
-                  (let [js? (bitwise-equal? js-a js-b)
-                        wasm? (bitwise-equal? wasm-a wasm-b)]
-                    {:case (:id c)
-                     :precision precision
-                     :javascript js?
-                     :wasm wasm?
-                     :passed? (and js? wasm?)
-                     :detail (when-not (and js? wasm?)
-                               (str (:id c) " " (name precision)
-                                    " optimized differs from unoptimized"))})))))))))
-
-(defn- optimize-function-case!
-  "Run one function case both ways and compare the JS module's outputs, bitwise."
-  [c precision]
-  (let [plain (acceptance-query c precision false)
-        optimized (acceptance-query c precision true)
-        url (fn [endpoint query] (str "/omkamra/dsp/harness/testbed/" endpoint query))]
-    (-> (js/Promise.all
-         #js [(response-text (url "source" plain))
-              (response-text (url "source" optimized))
-              (fetch-json (url "plan" plain))])
-        (.then
-         (clojure.core/fn [[a b plan]]
-           (-> (js/Promise.all #js [(js-function-outputs a plan)
-                                    (js-function-outputs b plan)])
-               (.then
-                (clojure.core/fn [[x y]]
-                  (let [ok (bitwise-equal? x y)]
-                    {:case (:id c)
-                     :precision precision
-                     :javascript ok
-                     :passed? ok
-                     :detail (when-not ok
-                               (str (:id c) " " (name precision)
-                                    " optimized function differs"))})))))))))
-
-(defn- run-optimize-matrix!
-  [cases runner label targets]
-  (letfn [(at [precision]
-            (letfn [(run [remaining results]
-                      (if-let [c (first remaining)]
-                        (-> (runner c precision)
-                            (.then #(run (next remaining) (conj results %))))
-                        (js/Promise.resolve results)))]
-              (run (filterv #(some #{precision} (:precisions %)) cases) [])))]
-    (-> (at :f32)
-        (.then
-         (clojure.core/fn [f32]
-           (-> (at :f64)
-               (.then
-                (clojure.core/fn [f64]
-                  [(matrix-result (str label " f32") targets f32)
-                   (matrix-result (str label " f64") targets f64)]))))))))
-
-(defn- optimize-differential-test
-  "Compile every shared case a second time with `:optimize true` and compare the
-  two kernels' own outputs, bit for bit (P15).
-
-  Not against the interpreter: the plain and optimized kernels are compared with
-  each other, because that is the claim. The unoptimized matrices already showed
-  the plain kernels match the reference, so a bitwise match here is the whole
-  contract, on JavaScript and Wasm, at both precisions."
-  []
-  (let [process (filterv process-case? catalog/cases)
-        functions (filterv catalog/function-case? catalog/all-cases)]
-    (-> (run-optimize-matrix! process optimize-process-case!
-                              "optimized process matrix" [:js :wasm])
-        (.then
-         (clojure.core/fn [process-results]
-           (-> (run-optimize-matrix! functions optimize-function-case!
-                                     "optimized function matrix" [:js])
-               (.then
-                (clojure.core/fn [function-results]
-                  (into process-results function-results)))))))))
-
 (defn- run-suite!
   ([summary results-list] (run-suite! summary results-list nil))
   ([summary results-list selection]
@@ -5906,8 +5787,6 @@
                      (when (seq refusals)
                        (fn [] (-> (refusals-test refusals)
                                   (.then (clojure.core/fn [r] [r]))))))
-                   (when (selected? selection "optimized")
-                     (fn [] (optimize-differential-test)))
                    ;; The reference instrument: the large, real case. The page
                    ;; compiles its *own* capture of the voice — the one Shadow
                    ;; compiled from `dsp/defn` — and the bus definition the JVM

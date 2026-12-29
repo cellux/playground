@@ -1,7 +1,6 @@
 (ns omkamra.dsp.library.envelope
   "Envelope generators."
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+  (:require [omkamra.dsp :as dsp]))
 
 (dsp/defn adsr-coefficient
   "One-pole approach factor for an exponential segment of `time` seconds.  The

@@ -35,9 +35,21 @@
   [text]
   (some-> text str/trim (str/replace #"\s+" " ")))
 
+(defn- tuple-text
+  "A canonical tuple type as the `[:tuple n :float]` shorthand an author writes."
+  [{:keys [count element]}]
+  (str "[:tuple " count " " (name (or element :float)) "]"))
+
+(defn- tuple-type?
+  [type]
+  (and (map? type) (= :tuple (:type type))))
+
 (defn- scalar-name
   [type]
-  (if (keyword? type) (name type) (str type)))
+  (cond
+    (tuple-type? type) (tuple-text type)
+    (keyword? type) (name type)
+    :else (str type)))
 
 (defn- state-text
   [state]
@@ -79,9 +91,14 @@
                  (str/join ", " (map state-text states))
                  "none (stateless)"))
        (bullet "Return"
-               (if-let [record (:return-record definition)]
-                 (str "record `" (:struct-name record) "`")
-                 (scalar-name (:return-type definition))))
+               (let [record (:return-record definition)]
+                 (cond
+                   (and record (:struct-name record))
+                   (str "record `" (:struct-name record) "`")
+                   ;; A tuple return carries no struct name (N11): format it as
+                   ;; the shorthand rather than as its raw canonical map.
+                   (and record (:tuple record)) (tuple-text record)
+                   :else (scalar-name (:return-type definition)))))
        (bullet "Entry"
                (if (:process definition)
                  "process entry and callable module"

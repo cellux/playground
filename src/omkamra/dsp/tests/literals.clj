@@ -142,7 +142,7 @@
     (is false (str id " has a bare float " (pr-str value) " at " (pr-str path)))))
 
 (deftest every-description-transformer-boxes-its-floats
-  (let [guarded (combinators/guard probe-voice {:gate 'detune})
+  (let [guarded (combinators/gate-latch probe-voice {:gate 'detune})
         unisoned (combinators/unison probe-voice {:count 3 :detune 20.0 :gain 2.0})]
     (doseq [[id definition] [['guard guarded] ['unison unisoned]]
             [path value] (definition-floats definition)]

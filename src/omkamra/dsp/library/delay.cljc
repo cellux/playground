@@ -4,11 +4,10 @@
   ;; analyzer records them in `:uses`: a static `.cljc` definition resolves an
   ;; unqualified call through them (N1/R6c). The `dsp/defn` clj-kondo hook reads
   ;; the body's symbols, so the refers are not reported unused.
-  (:require [omkamra.dsp.library.math
+  (:require [omkamra.dsp :as dsp]
+            [omkamra.dsp.library.math
              :refer [allpass-coefficient linear-interpolate]]
-            [omkamra.dsp.library.oscillator :refer [lfo]])
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+            [omkamra.dsp.library.oscillator :refer [lfo]]))
 
 (dsp/defn delay-line
   "Circular delay line of 64 samples with a linearly interpolated fractional
@@ -26,7 +25,8 @@
   [sample delay]
   {:state [{:name line
             :fields [{:name buffer :type :float :size 64}
-                     {:name cursor :type :int :init 0}]}]}
+                     {:name cursor :type :int :init 0}]}]
+   :process {:controls [{:name delay}]}}
   (let [cursor (:cursor line)]
     (do
       (aset line cursor sample)
@@ -37,20 +37,6 @@
         (do (set! (:cursor line) (mod (+ cursor 1) 64))
             (linear-interpolate x0 x1 frac))))))
 
-;; The module used as a process: the control is the port.
-(dsp/defn delay-line-voice
-  [sample delay]
-  {:process {:controls [{:name delay}]}}
-  (delay-line sample delay))
-
-;; Two independent lines with different delays, proving the call sites do not
-;; share the buffer.
-(dsp/defn delay-line-pair-voice
-  [sample delay]
-  {:process {:controls [{:name delay}]}}
-  (* 0.5 (+ (delay-line sample delay)
-            (delay-line sample (* 2.0 delay)))))
-
 (dsp/defn allpass-delay-line
   "The same line with a first-order allpass fractional tap; the recursion is the
   standard `y = a * (x - previous) + x-below`. The record owns the buffer, the
@@ -60,7 +46,8 @@
   {:state [{:name line
             :fields [{:name buffer :type :float :size 64}
                      {:name cursor :type :int :init 0}
-                     {:name previous :type :float :init 0.0}]}]}
+                     {:name previous :type :float :init 0.0}]}]
+   :process {:controls [{:name delay}]}}
   (let [cursor (:cursor line)]
     (do
       (aset line cursor sample)
@@ -73,11 +60,6 @@
         (do (set! (:cursor line) (mod (+ cursor 1) 64))
             (set! (:previous line) y)
             y)))))
-
-(dsp/defn allpass-delay-line-voice
-  [sample delay]
-  {:process {:controls [{:name delay}]}}
-  (allpass-delay-line sample delay))
 
 (dsp/defn chorus
   "Chorus: a delay line whose tap is swept by a sine LFO, mixed with the dry

@@ -1,9 +1,8 @@
 (ns omkamra.dsp.library.effect
   "Waveshaping and other effects."
   ;; Unconditional for the ClojureScript analyzer's `:uses` (N1/R6c).
-  (:require [omkamra.dsp.library.delay :refer [delay-line]])
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+  (:require [omkamra.dsp :as dsp]
+            [omkamra.dsp.library.delay :refer [delay-line]]))
 
 ;; Soft saturation: `tanh` under a drive control, normalised so that a full-scale
 ;; input reaches +-1 at any drive. Stateless, and `tanh` is a builtin on every
@@ -15,32 +14,29 @@
   (let [d (max drive 1.0e-4)]
     (/ (tanh (* d sample)) (tanh d))))
 
-(dsp/defstruct stereo-pair
-  [left right])
-
 (dsp/defn stereo-spread
   "Haas-style stereo spreading: a delayed copy becomes the side signal, which
   widens a mono input without decorrelating it. `width` 0 is mono and 1 is fully
-  spread. Both outputs share one delay line, so they stay consistent; note that
-  this returns a record, so it is a module rather than a process entry — writing
-  two channels needs a multi-channel process (`:process {:channels 2}`).
-"
+  spread. Both outputs share one delay line, so they stay consistent. Returns a
+  `[:tuple 2 :float]` (N11), so it is a module rather than a process entry —
+  writing two channels needs a multi-channel process (`:process {:channels 2}`)."
   [sample width delay]
-  {:return-type stereo-pair}
+  {:return-type [:tuple 2 :float]}
   (let [side (- (delay-line sample delay) sample)]
-    {:left (+ sample (* width side))
-     :right (- sample (* width side))}))
+    [(+ sample (* width side))
+     (- sample (* width side))]))
 
 (dsp/defn pan
   "Equal-power pan of a mono `sample` to a stereo pair.
 
   `position` runs -1 (hard left) to 1 (hard right), 0 centre, and the channel
   gains keep total power constant (`left^2 + right^2 = sample^2`). Returns a
-  `stereo-pair`, so it is a module: a process entry projects it and writes the
-  two channels (D40). Pair it with a `:pan` control (`set-pan!`) to let the host
-  place a voice, or call it with a computed position to pan inside the DSP."
+  `[:tuple 2 :float]` (N11), so it is a module: a process entry projects it and
+  writes the two channels (D40). Pair it with a `:pan` control (`set-pan!`) to
+  let the host place a voice, or call it with a computed position to pan inside
+  the DSP."
   [sample position]
-  {:return-type stereo-pair}
+  {:return-type [:tuple 2 :float]}
   (let [t (* 0.5 (+ (clamp position -1.0 1.0) 1.0))]
-    {:left (* sample (sqrt (- 1.0 t)))
-     :right (* sample (sqrt t))}))
+    [(* sample (sqrt (- 1.0 t)))
+     (* sample (sqrt t))]))

@@ -1,8 +1,8 @@
 (ns omkamra.dsp.tests.composition
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
+            [omkamra.dsp.harness.library-fixtures :as library-fixtures]
             [omkamra.dsp.ir :as ir]
-            [omkamra.dsp.library.delay :as delay]
             [omkamra.dsp.library.envelope]
             [omkamra.dsp.library.filter :as filter]
             [omkamra.dsp.library.oscillator]
@@ -53,9 +53,9 @@
 (deftest record-owning-modules-compose
   ;; A module that owns a record/buffer composes like any other: each call site
   ;; gets its own line, so two lines with different delays stay independent.
-  (let [interpreter (dsp/compile #'delay/delay-line-pair-voice
+  (let [interpreter (dsp/compile #'library-fixtures/delay-line-pair-voice
                                  {:target :interpreter :entry :process})
-        jvm (dsp/compile #'delay/delay-line-pair-voice
+        jvm (dsp/compile #'library-fixtures/delay-line-pair-voice
                          {:target :jvm :entry :process})
         frames 8
         input (float-array (assoc (vec (repeat frames 0.0)) 0 1.0))
@@ -75,9 +75,9 @@
 (deftest stateful-module-composition
   ;; A stateful module called twice: each call site owns its own partition, so
   ;; the two one-poles inside `one-pole-voice` are independent (D19).
-  (let [interpreter (dsp/compile #'filter/one-pole-voice
+  (let [interpreter (dsp/compile #'library-fixtures/one-pole-voice
                                  {:target :interpreter :entry :process})
-        jvm (dsp/compile #'filter/one-pole-voice
+        jvm (dsp/compile #'library-fixtures/one-pole-voice
                          {:target :jvm :entry :process})
         input (float-array [1.0 0.0 0.0 0.0 0.0]) output (float-array 5)
         jvm-output (float-array 5)]
@@ -94,9 +94,9 @@
            (map double (vec output)))))
   ;; Nested ownership: a state-free module that owns two one-poles, called twice
   ;; from the process, gives four independent partitions.
-  (let [interpreter (dsp/compile #'filter/one-pole-pair-voice
+  (let [interpreter (dsp/compile #'library-fixtures/one-pole-pair-voice
                                  {:target :interpreter :entry :process})
-        jvm (dsp/compile #'filter/one-pole-pair-voice
+        jvm (dsp/compile #'library-fixtures/one-pole-pair-voice
                          {:target :jvm :entry :process})
         input (float-array [1.0 0.0 0.0 0.0]) output (float-array 4)
         jvm-output (float-array 4)]
@@ -110,7 +110,7 @@
   ;; The P6 done-when: a stateful biquad and a stateful exponential ADSR composed
   ;; into one voice module, identical on the interpreter and the JVM.
   (let [render (fn [target]
-                 (let [artifact (dsp/compile #'filter/filter-voice
+                 (let [artifact (dsp/compile #'library-fixtures/filter-voice
                                              {:target target :entry :process})
                        frames 24
                        gate (float-array (concat (repeat 4 0.0) (repeat 20 1.0)))
@@ -122,7 +122,7 @@
                    (vec output)))
         interpreter (render :interpreter)
         jvm (render :jvm)
-        artifact (dsp/compile #'filter/filter-voice
+        artifact (dsp/compile #'library-fixtures/filter-voice
                               {:target :interpreter :entry :process})]
     ;; Biquad history (4 fields, one record) plus the ADSR's level and stage.
     (is (= 6 (count (:state (:ir artifact)))))
@@ -138,7 +138,7 @@
   ;; lanes into the out-slots of its call partition, which the caller reads back
   ;; (R7c).
   (let [render (fn [target]
-                 (let [artifact (dsp/compile #'filter/svf-voice
+                 (let [artifact (dsp/compile #'library-fixtures/svf-voice
                                              {:target target :entry :process})
                        frames 16
                        input (float-array (assoc (vec (repeat frames 0.0)) 0 1.0))
@@ -149,7 +149,7 @@
                    (vec output)))
         interpreter (render :interpreter)
         jvm (render :jvm)
-        artifact (dsp/compile #'filter/svf-voice
+        artifact (dsp/compile #'library-fixtures/svf-voice
                               {:target :interpreter :entry :process})]
     ;; The callee owns the filter record (two slots) plus one out-slot per
     ;; returned field, all in the call site's partition, and it stays a call.

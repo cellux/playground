@@ -68,11 +68,6 @@
   [request]
   (keyword (or (request-parameter request "wasm-math") "polynomial")))
 
-(defn- requested-optimize
-  "Whether this request asks for a second, optimized compile (P15)."
-  [request]
-  (= "true" (request-parameter request "optimize")))
-
 (defn- javascript-response
   [body]
   {:status 200
@@ -93,24 +88,22 @@
   (if (catalog/function-case? case) :function :process))
 
 (defn- js-source
-  [case precision optimize float->int]
+  [case precision float->int]
   (let [{:keys [source]} (dsp/compile (conformance/case-definition case)
                                       (cond-> {:target :js
                                                :entry (js-entry case)
-                                               :precision precision
-                                               :optimize optimize}
+                                               :precision precision}
                                         float->int (assoc :float->int float->int)))]
     (javascript-response source)))
 
 (defn source
   [request]
   (js-source (requested-case request) (requested-precision request)
-             (requested-optimize request) (requested-float->int request)))
+             (requested-float->int request)))
 
 (defn source-f64
   [request]
-  (js-source (requested-case request) :f64 (requested-optimize request)
-             (requested-float->int request)))
+  (js-source (requested-case request) :f64 (requested-float->int request)))
 
 (defn plan
   "Serve the target-neutral conformance plan for a case and precision.
@@ -210,35 +203,31 @@
      :body (pr-str payload)}))
 
 (defn- wasm-artifact
-  ([case precision] (wasm-artifact case precision :polynomial false))
-  ([case precision wasm-math] (wasm-artifact case precision wasm-math false))
-  ([case precision wasm-math optimize]
+  ([case precision] (wasm-artifact case precision :polynomial))
+  ([case precision wasm-math]
    (dsp/compile (conformance/case-definition case)
                 {:target :wasm
                  :entry :process
                  :precision precision
-                 :wasm-math wasm-math
-                 :optimize optimize})))
+                 :wasm-math wasm-math})))
 
 (defn wasm-source
   [request]
   (let [{:keys [wat]} (wasm-artifact (requested-case request)
                                      (requested-precision request)
-                                     (requested-wasm-math request)
-                                     (requested-optimize request))]
+                                     (requested-wasm-math request))]
     {:status 200
      :headers {"content-type" "application/wat; charset=utf-8"
                "cache-control" "no-store"}
      :body wat}))
 
 (defn- wasm-metadata-response
-  ([case precision] (wasm-metadata-response case precision :polynomial false))
-  ([case precision wasm-math] (wasm-metadata-response case precision wasm-math false))
-  ([case precision wasm-math optimize]
+  ([case precision] (wasm-metadata-response case precision :polynomial))
+  ([case precision wasm-math]
    ;; The artifact's `:memory` is the canonical layout (`:regions`); the page
    ;; reads region offsets from it, so the old wrapping `:metadata` map is gone
    ;; (P14).
-   (let [{:keys [memory]} (wasm-artifact case precision wasm-math optimize)]
+   (let [{:keys [memory]} (wasm-artifact case precision wasm-math)]
      {:status 200
       :headers {"content-type" "application/json; charset=utf-8"
                 "cache-control" "no-store"}
@@ -248,13 +237,11 @@
   [request]
   (wasm-metadata-response (requested-case request)
                           (requested-precision request)
-                          (requested-wasm-math request)
-                          (requested-optimize request)))
+                          (requested-wasm-math request)))
 
 (defn wasm-source-f64
   [request]
-  (let [{:keys [wat]} (wasm-artifact (requested-case request) :f64 :polynomial
-                                     (requested-optimize request))]
+  (let [{:keys [wat]} (wasm-artifact (requested-case request) :f64 :polynomial)]
     {:status 200
      :headers {"content-type" "application/wat; charset=utf-8"
                "cache-control" "no-store"}
@@ -262,8 +249,7 @@
 
 (defn wasm-metadata-f64
   [request]
-  (wasm-metadata-response (requested-case request) :f64 :polynomial
-                          (requested-optimize request)))
+  (wasm-metadata-response (requested-case request) :f64 :polynomial))
 
 (defn- bounded-loop-artifact
   [_precision]
@@ -400,7 +386,7 @@
   `synth-bundle` flattens an artifact into the pieces the older checks read, and
   a page that consumed those had to reconstruct the artifact itself. This serves
   the artifact as `dsp/compile` produced it, so
-  `omkamra.dsp.hosts.browser/host-kernel!` is exercised on exactly the data the
+  `omkamra.dsp.hosts.browser/voice-kernel!` is exercised on exactly the data the
   compiler yields (P14)."
   [request]
   (let [target (requested-target request)
@@ -529,14 +515,15 @@
                             :memory (:memory fused-artifact))))}))
 
 (defn- browser-unguarded-fused-pair
-  "A fused pair for a voice that must fuse *without* a guard: `:guard false` means
-  nothing supplies a per-call-site latch, so a voice with no state of its own has
-  slots that are only identities (H4)."
+  "A fused pair for a voice that must fuse *without* a gate latch: `:gate-latch
+  false` means nothing supplies a per-call-site latch, so a voice with no state of
+  its own has slots that are only identities (H4)."
   [target precision slots description]
   (let [description (assoc description :capacity slots :max-block-frames 16)]
     {:base (bundle/synth-bundle description {:target target :precision precision})
      :fused (bundle/synth-bundle description {:target target :precision precision
-                                              :fusion {:slots slots :guard false}})}))
+                                              :fusion {:slots slots
+                                                       :gate-latch false}})}))
 
 (def ^:private stateless-fused-slots 2)
 

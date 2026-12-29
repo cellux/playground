@@ -661,7 +661,7 @@
     ;; same name as a child namespace overwrites the child's object and every
     ;; call into it fails at runtime -- on the JVM the suite stays green, which is
     ;; how `ir/lower` against `omkamra.dsp.ir.lower` got through.
-    (let [children #{"lowering" "inline" "canonical" "policy" "optimize"}
+    (let [children #{"lowering" "inline" "canonical" "policy"}
           clash (filter children (map (comp name key) (ns-publics 'omkamra.dsp.ir)))]
       (is (empty? clash)
           (str "these facade names collide with a child namespace: " (vec clash))))))

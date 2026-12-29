@@ -66,7 +66,7 @@
                                                              {:definition definition})
                         :sci (source/evaluate source-text
                                               {:definition definition
-                                               :library library/library-definitions}))
+                                               :namespaces library/library-bundle}))
                       unit (source/link-definition evaluated {:definitions definitions})]
                   (ir/canonical-text (ir/lower-process unit {:channels 2}))))]
     (is (= (build :native) (build :sci))
@@ -231,10 +231,10 @@
   ;; setting one is setting the same cell the pool holds for its voices.
   (let [instrument (ref/reference-synth {:target :interpreter})
         pool (:pool instrument)]
-    (is (= 0.35 (pool/parameter-value pool :chorus-mix)))
+    (is (= 0.35 (pool/shared-parameter-value pool :chorus-mix)))
     (is (= :shared (:scope (pool/parameter-slot pool :chorus-mix))))
     (ref/set-effect-control! instrument 'chorus-mix 0.9)
-    (is (= 0.9 (pool/parameter-value pool :chorus-mix))
+    (is (= 0.9 (pool/shared-parameter-value pool :chorus-mix))
         "the post-mix control is the pool's shared parameter")))
 
 (deftest a-post-mix-control-changes-the-output
@@ -312,18 +312,29 @@
     (is (< (reduce max 0.0 (map #(Math/abs (double %)) values)) 8.0)
         "and must not run away")))
 
-(deftest the-reference-voice-smoothes-its-modulated-controls
+(deftest the-reference-voice-ramps-its-modulated-controls
   ;; Zipper noise is a discontinuity when a control steps at a block boundary.
-  ;; The voice declares per-frame smoothing (D27) on every *continuous* control
-  ;; the matrix modulates, so a block-rate change becomes a ramp inside the
-  ;; kernel; the ramp mechanism itself is tested by the automation suite.
-  (let [controls (get-in @#'omkamra.dsp.examples.reference-synth/reference-voice
-                         [:process :controls])]
+  ;; N9 moved the ramp out of the kernel and into `comb/smooth` wrappers: the
+  ;; reference voice is a chain of derived definitions, each owning one
+  ;; `<control>-ramped` float state slot the matrix's block-rate change moves one
+  ;; step per frame. The ramp mechanism itself is tested by the automation suite.
+  (let [state-names
+        (fn state-names [definition seen]
+          (when (and (map? definition)
+                     (not (contains? seen (graph/definition-id definition))))
+            (let [seen (conj seen (graph/definition-id definition))]
+              (concat (map :name (:state definition))
+                      (mapcat #(state-names % seen)
+                              (vals (:dsp/dependencies definition)))))))
+        states (set (remove nil? (state-names @#'ref/reference-voice #{})))
+        controls (map :name (get-in @#'ref/reference-voice [:process :controls]))]
     (doseq [target [:cutoff :resonance :pulse-width]]
-      (let [control (first (filter #(= (name target) (name (:name %))) controls))]
-        (is (:smooth control) (str target " declares per-frame smoothing"))))
-    (is (nil? (:smooth (first (filter #(= "pan" (name (:name %))) controls))))
-        "pan is host-set and left bare, so a hard pan reaches silence")))
+      (is (contains? states (symbol (str (name target) "-ramped")))
+          (str target " is wrapped by a comb/smooth state slot")))
+    (is (not (contains? states 'pan-ramped))
+        "pan is host-set and left bare, so a hard pan reaches silence")
+    (is (some #{'cutoff} controls)
+        "the raw control is still the target a host sets")))
 
 (deftest control-names-normalize-to-symbols
   ;; The spelling question — symbol or keyword? — is answered by accepting both
@@ -593,13 +604,13 @@
         voice (ref/note-on! live 60 0.8)]
     (ref/set-controller! live 1 0.7)
     (let [cutoff-before (pool/voice-parameter-value instrument-pool voice :cutoff)
-          wheel-before (pool/parameter-value instrument-pool :mod-wheel)]
+          wheel-before (pool/shared-parameter-value instrument-pool :mod-wheel)]
       (reference/apply-modulation! live)
       (reference/apply-modulation! live)
       (reference/apply-modulation! live)
       (is (= cutoff-before (pool/voice-parameter-value instrument-pool voice :cutoff))
           "the base cutoff parameter is untouched by three steps")
-      (is (= wheel-before (pool/parameter-value instrument-pool :mod-wheel))
+      (is (= wheel-before (pool/shared-parameter-value instrument-pool :mod-wheel))
           "and so is the shared source the matrix reads"))))
 
 (deftest a-matrix-name-that-is-not-a-pool-name-is-refused

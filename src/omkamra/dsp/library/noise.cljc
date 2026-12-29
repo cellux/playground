@@ -6,8 +6,7 @@
   the same seed. `seed` decorrelates instances, which is what a voice needs; it is
   a control rather than state because a compile-time state initialiser cannot
   vary per instance."
-  #?(:clj (:require [omkamra.dsp :as dsp])
-     :cljs (:require-macros [omkamra.dsp :as dsp])))
+  (:require [omkamra.dsp :as dsp]))
 
 ;; White noise in [-1, 1).
 ;;

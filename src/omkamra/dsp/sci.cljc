@@ -26,18 +26,16 @@
             [omkamra.dsp.source-reader :as source-reader]
             [sci.core :as sci]))
 
-(def ^:private host-namespaces
-  "Host namespaces a source may *call*, as namespace values (not descriptors).
+(def combinators-bundle
+  "The combinators as a standard namespace bundle (N1).
 
   The DSP library is seeded as descriptors, because a library call is linked
   rather than run. A combinator is the other kind: `(comb/unison voice {...})`
   runs while the source is evaluated and builds a derived definition, so what SCI
   needs is the namespace's functions themselves. They are ordinary data
   transformers, so a sandbox can have them the way it has arithmetic."
-  {'omkamra.dsp.combinators
-   (into {}
-         (map (fn [[name var]] [name (deref var)]))
-         (ns-publics 'omkamra.dsp.combinators))})
+  (registry/bundle 'omkamra.dsp.combinators
+                   (registry/values-of (ns-publics 'omkamra.dsp.combinators))))
 
 (def ^:private bootstrap
   "The SCI-source macros a DSP definition is written with.
@@ -107,17 +105,6 @@
          stamped#))))
 ")
 
-(defn- library-namespaces
-  "The library grouped into the `{namespace {name descriptor}}` shape SCI's
-  `:namespaces` option takes, so a source can `require` a library namespace."
-  [library]
-  (reduce-kv (fn [namespaces id definition]
-               (assoc-in namespaces
-                         [(symbol (namespace id)) (symbol (name id))]
-                         definition))
-             {}
-             library))
-
 (defn- annotated-source
   "The source with each form's own text attached, printed back for SCI.
 
@@ -134,21 +121,21 @@
 (defn evaluate-source
   "Evaluate `source` (a string of forms) and return the definition it names.
 
-  `library` is a map of `{qualified-id descriptor}` — the definitions the source
-  may call — and `definition` is the name to return. The result is
+  `namespaces` is a namespace bundle (or a sequence of them) — the definitions
+  the source may call — and `definition` is the name to return. The result is
   `{:definition descriptor :definitions {id descriptor}}`, where `:definitions`
   is everything the source defined, so a call from the entry to another of the
   source's own definitions links.
 
   The evaluator is fresh per call: no state carries between two sources, so a
   re-evaluated source replaces its definitions rather than accumulating."
-  [source {:keys [definition library]}]
+  [source {:keys [definition namespaces]}]
   (let [captured (atom [])
         context (sci/init
                  {:namespaces
                   (merge
-                   host-namespaces
-                   (library-namespaces library)
+                   (registry/bundle-namespaces combinators-bundle)
+                   (registry/bundle-namespaces namespaces)
                    {'omkamra.dsp.capture
                     {'function capture/capture-function
                      'struct capture/capture-struct

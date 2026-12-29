@@ -118,9 +118,7 @@
       (omkamra.dsp.library.pitch/pitch->frequency note 0.0 detune 440.0 69.0))))
 
 (dsp/def three-oscillator
-  (-> saw-tone
-      (comb/mix square-tone)
-      (comb/mix triangle-tone)))
+  (comb/sum [saw-tone square-tone triangle-tone]))
 
 (dsp/defn three-oscillator-by-hand
   "The mixed synth written out, as the oracle for `mix`."
@@ -162,14 +160,6 @@
 
 ;; Sharing one voice between a dry path and a filtered path: the voice is
 ;; evaluated once, not twice.
-
-(dsp/def shared-dry-wet
-  (comb/share saw-tone
-              (fn [dry]
-                (list '+
-                      dry
-                      (list '* 0.5
-                            (list 'omkamra.dsp.library.filter/one-pole dry 0.5))))))
 
 (dsp/defn shared-dry-wet-by-hand
   [gate note detune]

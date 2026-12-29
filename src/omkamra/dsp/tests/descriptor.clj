@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.descriptor :as descriptor]
-            [omkamra.dsp.harness.fixtures :refer [declared-development-gain explicit-gain gain]]))
+            [omkamra.dsp.harness.fixtures :refer [declared-native-gain explicit-gain gain]]))
 
 (deftest definition-is-captured-as-data
   (is (= :function (:dsp/kind gain)))
@@ -23,8 +23,7 @@
     (is (integer? (:line (:source explicit-gain))))
     (is (integer? (:column (:source explicit-gain))))
     (is (= [{:name 'amount :type :float}]
-           (get-in explicit [:process :controls])))
-    (is (= :none (get-in explicit [:options :checks])))))
+           (get-in explicit [:process :controls])))))
 
 (deftest shorthand-and-explicit-descriptors-normalize-identically
   (is (= (descriptor/normalize gain)
@@ -43,8 +42,6 @@
             :entry :function
             :precision :f32
             :channels 1
-            :checks :development
-            :optimize false
             :strict-safety? false
             :loop-bound nil
             :frame-capacity 1024
@@ -87,13 +84,6 @@
       (is (some? (-> error ex-data :malli/explanation))))))
 
 (deftest capability-diagnostics-name-what-a-target-serves
-  (testing "a default is always something the target actually serves"
-    (is (= :development (get-in (dsp/compile gain) [:options :checks]))
-        "the interpreter implements runtime validation")
-    (doseq [target [:jvm :js :wasm]]
-      (is (= :none (get-in (dsp/compile gain {:target target :entry :process})
-                           [:options :checks]))
-          (str target " must not claim validation it does not implement"))))
   (testing "the entry default is not derived from the target"
     ;; Deliberate: the same definition compiled for JS and for Wasm must not
     ;; quietly become a function on one and a process on the other. Wasm serves
@@ -104,17 +94,6 @@
          (dsp/compile gain {:target :wasm})))
     (is (= :function (:entry (dsp/compile gain)))
         "the default entry is unchanged, and still valid where it is served"))
-  (testing "runtime validation is an interpreter-only capability"
-    (doseq [target [:jvm :js :wasm]]
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo
-           #"it serves :checks :none, not :development"
-           (dsp/compile gain {:target target :checks :development}))
-          (name target)))
-  ;; The positive twin. Without it the loop above would pass if the check
-  ;; rejected every target, or if :development were unsupported everywhere.
-    (is (= :development (:checks (:options (dsp/compile gain {:target :interpreter
-                                                              :checks :development}))))))
   (testing "the Wasm lookup table exists only at f32"
     (is (= :table (:wasm-math (:options (dsp/compile gain {:target :wasm
                                                            :entry :process
@@ -156,14 +135,13 @@
   (testing "a definition may declare an option a target cannot serve"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
-         #"it serves :checks :none, not :development"
-         (dsp/compile declared-development-gain {:target :js :entry :process})))
+         #"it serves :float->int :saturating, not :native"
+         (dsp/compile declared-native-gain {:target :interpreter :entry :process})))
     ;; The positive twin: the same declaration is honoured where it can be, so
     ;; the error above is about the target rather than about the declaration.
-    (is (= :development (:checks (:options (dsp/compile declared-development-gain)))))
-    ;; A definition declaring something its target does serve is fine.
-    (is (= :none (:checks (:options (dsp/compile explicit-gain
-                                                 {:target :js :entry :process})))))))
+    (is (= :native (:float->int (:options (dsp/compile declared-native-gain
+                                                       {:target :jvm
+                                                        :entry :process})))))))
 
 (deftest float-to-int-is-a-closed-option
   (testing "the default is the bitwise-exact mode"

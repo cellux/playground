@@ -2,9 +2,9 @@
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.descriptor :as descriptor]
-            [omkamra.dsp.library.control :as control]
+            [omkamra.dsp.harness.library-fixtures :as library-fixtures]
             [omkamra.dsp.event :as event]
-            [omkamra.dsp.instance.jvm :as instance-jvm]
+            [omkamra.dsp.targets.jvm :as jvm]
             [omkamra.dsp.schedule :as schedule]
             #_{:clj-kondo/ignore [:unused-referred-var]}
             [omkamra.dsp.harness.fixtures :refer [abi-controls allocated-bytes first-difference lane-carried-control lane-carrying-caller lane-gain lane-smoothed-gain one-pole one-pole-samples render-automation render-gain render-lane render-manual-split render-on render-single-parameter-event render-timeline shared-gain smoothed-targets thread-allocation-meter two-lane-mix]]))
@@ -148,57 +148,42 @@
                  "segment"))))
     (is true "thread allocation counters are unavailable on this JVM")))
 
-(deftest declared-control-modes-are-carried-by-the-kernel
-  (testing "a `:smooth` control is a one-pole filter, one step per frame"
+(deftest control-ramping-is-a-pure-value-combinator
+  (testing "smooth is a one-pole filter, one step per frame"
     (is (= (one-pole-samples 1.0 0.01 8)
-           (render-gain #'control/smoothed-gain 1.0 8)))
+           (render-gain #'library-fixtures/smoothed-gain 1.0 8)))
     ;; A coefficient of 1 would reach the target immediately, so the smoothing
     ;; is genuinely rate-limited rather than a pass-through.
-    (is (not= (render-gain #'control/smoothed-gain 1.0 8)
+    (is (not= (render-gain #'library-fixtures/smoothed-gain 1.0 8)
               (vec (repeat 8 1.0)))))
-  (testing "a `:slew` control moves a bounded step per frame and lands on target"
-    (let [output (render-gain #'control/slewed-gain 1.0 200)
+  (testing "slew moves a bounded step per frame and lands on target"
+    (let [output (render-gain #'library-fixtures/slewed-gain 1.0 200)
           steps (map - (rest output) output)]
       (is (every? #(<= 0.0 % 0.0100001) steps))
       (is (apply <= output))
       (is (= 1.0 (last output)))))
-  (testing "the ABI describes the mode, so a host knows setting it is a target"
-    (is (= [{:name 'amount :type :float :smooth 0.01}]
-           (abi-controls #'control/smoothed-gain)))
-    (is (= [{:name 'amount :type :float :slew 0.01}]
-           (abi-controls #'control/slewed-gain))))
-  (testing "invalid declared modes are rejected"
-    (is (thrown-with-msg?
-         clojure.lang.ExceptionInfo
-         #"must have type :float"
-         (descriptor/normalize {:dsp/kind :function
-                                :name 'bad-smooth
-                                :params ['sample 'count]
-                                :process {:controls [{:name 'count :type :int
-                                                      :smooth 0.5}]}
-                                :body [1.0]})))
-    (is (thrown-with-msg?
-         clojure.lang.ExceptionInfo
-         #"alternatives"
-         (descriptor/normalize {:dsp/kind :function
-                                :name 'bad-both
-                                :params ['sample 'amount]
-                                :process {:controls [{:name 'amount :smooth 0.5
-                                                      :slew 0.5}]}
-                                :body [1.0]})))
-    (is (thrown-with-msg?
-         clojure.lang.ExceptionInfo
-         #"invalid shape"
-         (descriptor/normalize {:dsp/kind :function
-                                :name 'bad-amount
-                                :params ['sample 'amount]
-                                :process {:controls [{:name 'amount :smooth :fast}]}
-                                :body [1.0]})))))
+  (testing "the wrapper owns the ramped state; the ABI carries the raw control"
+    (is (= [{:name 'amount :type :float}]
+           (abi-controls #'library-fixtures/smoothed-gain)))
+    (is (= [{:name 'amount :type :float}]
+           (abi-controls #'library-fixtures/slewed-gain)))
+    (let [abi (:abi (dsp/compile #'library-fixtures/smoothed-gain
+                                 {:target :interpreter :entry :process}))]
+      (is (= [{:name 'amount-ramped :type :float}]
+             (mapv #(select-keys % [:name :type]) (:state abi))))))
+  (testing "a declared :smooth is no longer a control key"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (descriptor/normalize {:dsp/kind :function
+                                        :name 'bad-smooth
+                                        :params ['sample 'amount]
+                                        :process {:controls [{:name 'amount
+                                                              :smooth 0.5}]}
+                                        :body [1.0]})))))
 
 (deftest smoothed-and-slewed-controls-are-partition-independent
   (doseq [[label definition-var control-name]
-          [["smoothed" #'control/smoothed-gain :amount]
-           ["slewed" #'control/slewed-gain :amount]]
+          [["smoothed" #'library-fixtures/smoothed-gain :amount]
+           ["slewed" #'library-fixtures/slewed-gain :amount]]
           [target precision] [[:interpreter :f32] [:jvm :f32] [:jvm :f64]]
           :let [reference (render-automation definition-var control-name smoothed-targets
                                              200 target precision)]]
@@ -314,32 +299,25 @@
           "one lane is one channel stride")
       (is (= 8192 (get-in wasm [:memory :regions :lanes :offset]))
           "the lane region follows the input and output ports")))
-  (testing "the raw JVM ABI takes the lane region and validates it"
+  (testing "the JVM ABI takes the lane region"
     (let [artifact (dsp/compile #'lane-gain {:target :jvm :entry :process})
           region (float-array 1024)
           out (float-array 2)]
       (aset region 0 (float 0.5))
       (aset region 1 (float 0.25))
-      (instance-jvm/process-checked! artifact (float-array [1.0 1.0]) out 2 48000.0
-                                     (float-array 0) (int-array 0) region)
+      ;; The context adapter `dsp/process!` flattens a host's region and hands
+      ;; it to the kernel; a region already built is passed through untouched.
+      (dsp/process! artifact {:input (float-array [1.0 1.0]) :output out :frames 2
+                              :sample-rate 48000.0 :controls [] :lanes region})
       (is (= [0.5 0.25] (vec out)))
-      (instance-jvm/process-unchecked! artifact (float-array [1.0 1.0]) out 2 48000.0
-                                       (float-array 0) (int-array 0) region)
+      (jvm/process-unchecked! artifact (float-array [1.0 1.0]) out 2 48000.0
+                              (float-array 0) (int-array 0) region)
       (is (= [0.5 0.25] (vec out)))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shorter than the lane layout"
-                            (instance-jvm/process-checked! artifact (float-array 2) (float-array 2) 2
-                                                           48000.0 (float-array 0) (int-array 0)
-                                                           (float-array 10))))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"wrong primitive type"
-                            (instance-jvm/process-checked! artifact (float-array 2) (float-array 2) 2
-                                                           48000.0 (float-array 0) (int-array 0)
-                                                           (double-array 1024))))
+      ;; A mandatory lane has no valid block without its region, and the raw
+      ;; unchecked ABI says so rather than reading an out-of-bounds region.
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"declares per-frame lanes"
-                            (instance-jvm/process-checked! artifact (float-array 2) (float-array 2) 2
-                                                           48000.0 (float-array 0) (int-array 0))))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"declares per-frame lanes"
-                            (instance-jvm/process-unchecked! artifact (float-array 2) (float-array 2) 2
-                                                             48000.0 (float-array 0) (int-array 0)))))))
+                            (jvm/process-unchecked! artifact (float-array 2) (float-array 2) 2
+                                                    48000.0 (float-array 0) (int-array 0)))))))
 
 (deftest a-control-carries-an-optional-lane-beside-its-scalar
   ;; `:additive-lane` is the additive counterpart of `:lane`: the control keeps

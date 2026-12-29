@@ -17,7 +17,6 @@
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]
-            [omkamra.dsp.ir.optimize :as optimize]
             [omkamra.dsp.literals :as literals]
             [omkamra.dsp.names :as names]))
 
@@ -2266,14 +2265,10 @@
 (defn- context-bindings
   "The per-instance context values every definition may reference, whether it is
   lowered as an entry or as a module: the frame count and the sample rate."
-  [definition]
-  (let [process (:process definition)
-        frames (or (get-in process [:frames]) {:name 'frames :type :int})
-        sample-rate (or (get-in process [:sample-rate])
-                        {:name 'sample-rate :type :float})]
-    (into {}
-          [[(:name frames) (assoc frames :kind :frames)]
-           [(:name sample-rate) (assoc sample-rate :kind :sample-rate)]])))
+  [_definition]
+  (into {}
+        [['frames {:name 'frames :type :int :kind :frames}]
+         ['sample-rate {:name 'sample-rate :type :float :kind :sample-rate}]]))
 
 (defn- base-bindings
   [definition state-bindings]
@@ -2523,11 +2518,6 @@
                  transitions
                  out-stores
                  (when return-value [{:op :return :value return-value}]))))
-         ;; `:optimize true` runs here, before the body's effects and diagnostics
-         ;; are derived, so those describe the emitted code (P15).
-         body (if (:optimize options)
-                (optimize/optimize-block body (:precision options))
-                body)
          ir {:op :function
              :name (:name definition)
              :id (or definition-id (:name definition))
@@ -2820,9 +2810,7 @@
                               (if (some? index)
                                 (update-in acc [index :required?] #(or % (= :lane (:mode binding))))
                                 (conj acc (cond-> {:name base :type :float
-                                                   :required? (= :lane (:mode binding))}
-                                            (:smooth control) (assoc :smooth (:smooth control))
-                                            (:slew control) (assoc :slew (:slew control)))))))))
+                                                   :required? (= :lane (:mode binding))})))))))
                       []
                       declared)
         lane-count (count lanes)
@@ -2868,7 +2856,7 @@
                                              (:params definition))]
                              ;; `:default` is exposed so a host can infer a
                              ;; parameter's default from the control's.
-                             (cond-> (merge param (select-keys control [:smooth :slew :default]))
+                             (cond-> (merge param (select-keys control [:default]))
                                ;; A control port that declares a non-default type
                                ;; (e.g. :int) types the local, since the shorthand
                                ;; parameter list can only express :float.
@@ -2883,9 +2871,8 @@
                                                         (filter (fn [[_ binding]]
                                                                   (lane-mode? binding))
                                                                 modes)))))))
-        frames (or (get-in process [:frames]) {:name 'frames :type :int})
-        sample-rate (or (get-in process [:sample-rate])
-                        {:name 'sample-rate :type :float})
+        frames {:name 'frames :type :int}
+        sample-rate {:name 'sample-rate :type :float}
         ;; One evaluation per frame (D40): there is no channel loop, so the
         ;; implicit channel is always 0. A multi-channel process indexes the
         ;; output buffer explicitly.
@@ -3238,11 +3225,6 @@
                 (remove nil? state-results))))
          frame-body (annotate-buffer-channeling (block frame-statements)
                                                 per-channel-buffers)
-         ;; `:optimize true` runs before memory, diagnostics, and effects are
-         ;; derived from the frame body, so all three describe what is emitted.
-         frame-body (if (:optimize options)
-                      (optimize/optimize-block frame-body (:precision options))
-                      frame-body)
          memory (memory-requirements buffers frame-body (:precision options))
          ;; The entry's own warnings, then every retained callee's, tagged with
          ;; the callee they came from: the same warnings a backend sees in the

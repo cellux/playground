@@ -242,8 +242,8 @@
   [position]
   {:process {:input false :controls [{:name position}]}}
   (let [pair (effect/pan 1.0 position)]
-    (buffer-store :output 0 0 (:left pair))
-    (buffer-store :output 1 0 (:right pair))))
+    (buffer-store :output 0 0 (nth pair 0))
+    (buffer-store :output 1 0 (nth pair 1))))
 
 (deftest pan-is-equal-power
   (doseq [target [:interpreter :jvm]]

@@ -947,21 +947,6 @@
         (aset-int ^ints (:int state) index (control-value type value)))))
   nil)
 
-(defn- check-controls!
-  [layout float-controls int-controls]
-  (check-float-array! float-controls :float-controls)
-  (when-not (instance? int-array-class int-controls)
-    (throw (ex-info "DSP process integer controls must be an int array"
-                    {:value int-controls})))
-  (when-not (= (:float-count layout) (real-array-length float-controls))
-    (throw (ex-info "DSP process float controls have the wrong size"
-                    {:expected (:float-count layout)
-                     :actual (real-array-length float-controls)})))
-  (when-not (= (:int-count layout) (alength ^ints int-controls))
-    (throw (ex-info "DSP process integer controls have the wrong size"
-                    {:expected (:int-count layout)
-                     :actual (alength ^ints int-controls)}))))
-
 (defn- unchecked-adapter
   [precision kernel multi-input? multi-output? state]
   (let [float-state (:float state)
@@ -994,60 +979,6 @@
   [ir input frames]
   (when (some #(= :input (:direction %)) (:buffers ir))
     (check-buffer! ir input :input frames (or (:input-channels ir) 1))))
-
-(defn- check-lanes!
-  "Validate the flat lane region against the artifact's lane layout.
-
-  Lane bases are compile-time constants (`i * frame-capacity`), so a host must
-  allocate the whole region even when it renders a short block. Validating that
-  here keeps a short region from becoming an out-of-bounds read inside the audio
-  callback."
-  [artifact lanes]
-  (let [ir (:process-ir artifact)
-        declared (count (:lanes ir))]
-    (when (pos? declared)
-      (when (nil? lanes)
-        (throw (ex-info "this DSP process declares per-frame lanes"
-                        {:lanes (mapv :name (:lanes ir))})))
-      (when-not (instance? (real-array-class) lanes)
-        (throw (ex-info "DSP lane region has the wrong primitive type"
-                        {:precision (:precision ir)
-                         :actual (class lanes)})))
-      (let [required (* declared (long (:frame-capacity ir))
-                        (long (or (:lane-slots ir) 1)))]
-        (when (< (real-array-length lanes) required)
-          (throw (ex-info "DSP lane region is shorter than the lane layout"
-                          {:expected required
-                           :actual (real-array-length lanes)
-                           :lane-count declared
-                           :lane-stride (:frame-capacity ir)}))))))
-  lanes)
-
-(defn- check-shared!
-  "Validate the flat shared region against the artifact's shared layout.
-
-  Shared bases are compile-time constants (`i * frame-capacity`), exactly like a
-  lane's, so the region is one `frame-capacity`-frame slice per shared control —
-  allocated once for the whole pool, not once per voice (M5)."
-  [artifact shared]
-  (let [ir (:process-ir artifact)
-        declared (count (:shared ir))]
-    (when (pos? declared)
-      (when (nil? shared)
-        (throw (ex-info "this DSP process declares shared controls"
-                        {:shared (mapv :name (:shared ir))})))
-      (when-not (instance? (real-array-class) shared)
-        (throw (ex-info "DSP shared region has the wrong primitive type"
-                        {:precision (:precision ir)
-                         :actual (class shared)})))
-      (let [required (* declared (long (:frame-capacity ir)))]
-        (when (< (real-array-length shared) required)
-          (throw (ex-info "DSP shared region is shorter than the shared layout"
-                          {:expected required
-                           :actual (real-array-length shared)
-                           :shared-count declared
-                           :shared-stride (:frame-capacity ir)}))))))
-  shared)
 
 (defn process-unchecked!
   "Run a JVM process artifact through its primitive, state-owning ABI.
@@ -1107,37 +1038,6 @@
               :else
               (.process ^DspProcessD64 adapter input output (int frames)
                         (double sample-rate) float-controls int-controls lanes shared))))))
-
-(defn process-checked!
-  "Validate and run the raw primitive JVM process ABI.
-
-  This has the same arguments as `process-unchecked!`, but verifies buffer
-  shapes and lengths, lane region storage, control storage, and
-  artifact-owned state before it delegates to the unchecked adapter."
-  ([holder input output frames sample-rate float-controls int-controls]
-   (process-checked! holder input output frames sample-rate float-controls
-                     int-controls nil nil))
-  ([holder input output frames sample-rate float-controls int-controls lanes]
-   (process-checked! holder input output frames sample-rate float-controls
-                     int-controls lanes nil))
-  ([holder input output frames sample-rate float-controls int-controls lanes
-    shared]
-   (binding [*precision* (:precision holder)]
-     (let [artifact (or (:artifact holder) holder)
-           frames (int frames)
-           ir (:process-ir artifact)]
-       (when (neg? frames)
-         (throw (ex-info "DSP process frame count must not be negative"
-                         {:frames frames})))
-       (check-input! ir input frames)
-       (check-buffer! ir output :output frames
-                      (or (:output-channels ir) (:channels ir) 1))
-       (check-controls! (:control-layout holder) float-controls int-controls)
-       (check-lanes! artifact lanes)
-       (check-shared! artifact shared)
-       (check-state! (:state-layout holder) (:state holder))
-       (process-unchecked! holder input output frames sample-rate
-                           float-controls int-controls lanes shared)))))
 
 (defn- kernel-process!
   [kernel multi-input? multi-output? input output frames sample-rate controls

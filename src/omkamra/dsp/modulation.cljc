@@ -385,7 +385,7 @@
                        {:readers (voice-source-readers pool per-voice positions)
                         :values (pool/make-doubles (pool/control-count pool))})))]
         {:shared (into {} (for [name shared]
-                            [name (pool/parameter-value pool name)]))
+                            [name (pool/shared-parameter-value pool name)]))
          :voices (mapv (fn [voice]
                          (pool/read-controls! pool voice values)
                          (into {}

@@ -42,21 +42,37 @@
     omkamra.dsp.library.control
     omkamra.dsp.library.effect])
 
+(def library-bundle
+  "The whole DSP library as one standard namespace bundle (N1/N2).
+
+  Built with the same `registry/bundle` helper user code uses, one `ns-publics`
+  per namespace in `library-namespaces` order. A source injects it as
+  `:namespaces`, and `library-definitions` is flattened back out of it."
+  (apply merge {}
+         [(registry/bundle 'omkamra.dsp.library.math
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.math)))
+          (registry/bundle 'omkamra.dsp.library.pitch
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.pitch)))
+          (registry/bundle 'omkamra.dsp.library.oscillator
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.oscillator)))
+          (registry/bundle 'omkamra.dsp.library.noise
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.noise)))
+          (registry/bundle 'omkamra.dsp.library.envelope
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.envelope)))
+          (registry/bundle 'omkamra.dsp.library.filter
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.filter)))
+          (registry/bundle 'omkamra.dsp.library.delay
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.delay)))
+          (registry/bundle 'omkamra.dsp.library.control
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.control)))
+          (registry/bundle 'omkamra.dsp.library.effect
+                           (registry/values-of (ns-publics 'omkamra.dsp.library.effect)))]))
+
 (def library-definitions
   "The whole DSP library, as `{qualified-id descriptor}`.
 
-  One `ns-publics` per namespace listed in `library-namespaces`, in that order."
-  (into {}
-        (mapcat registry/definitions-of
-                [(ns-publics 'omkamra.dsp.library.math)
-                 (ns-publics 'omkamra.dsp.library.pitch)
-                 (ns-publics 'omkamra.dsp.library.oscillator)
-                 (ns-publics 'omkamra.dsp.library.noise)
-                 (ns-publics 'omkamra.dsp.library.envelope)
-                 (ns-publics 'omkamra.dsp.library.filter)
-                 (ns-publics 'omkamra.dsp.library.delay)
-                 (ns-publics 'omkamra.dsp.library.control)
-                 (ns-publics 'omkamra.dsp.library.effect)])))
+  Flattened from `library-bundle`, so the inventory is written down once."
+  (registry/bundle-definitions library-bundle))
 
 (defn library-registry
   "A registry seeded with the whole DSP library."

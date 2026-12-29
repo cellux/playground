@@ -3,7 +3,7 @@
 
   `clojure.test` over `omkamra.dsp.harness.suites/jvm-namespaces`, plus the JVM
   budgets. The namespaces are the language's own: descriptors and literals, the
-  linker and the compiler, the IR and its optimizer, the interpreter (the oracle),
+  linker and the compiler, the IR, the interpreter (the oracle),
   the JVM backend, process/memory/ABI, the library check, the three domains, and
   the shared vectors and refusals. `tests.js` and `tests.wasm` are here rather
   than in their targets' suites: they test what the *compilers* emit, on the JVM,

@@ -170,7 +170,7 @@
   [artifact fusion]
   (fusion/runtime-mapping (get-in artifact [:abi :controls]) fusion))
 
-(defn host-kernel!
+(defn voice-kernel!
   "The browser-side `Kernel` for a compiled artifact's target, as a `Promise`.
 
   `:js` imports the artifact's `:source` and constructs the kernel over the
@@ -179,9 +179,9 @@
   resolves synchronously, because the portable oracle needs no host loader.
 
   `:containment` selects the non-finite policy, and `:fusion` (a
-  `{:slots n :guard? bool}` map from the bundle's `:runtime`) makes it a fused
-  kernel, exactly as on the JVM."
-  ([artifact] (host-kernel! artifact {}))
+  `{:slots n :gate-latch bool}` map from the bundle's `:runtime`) makes it a
+  fused kernel, exactly as on the JVM."
+  ([artifact] (voice-kernel! artifact {}))
   ([artifact {:keys [containment fusion] :or {containment :reset}}]
    (let [abi (:abi artifact)
          mapping (when fusion (fused-mapping artifact fusion))
@@ -218,7 +218,7 @@
   `Promise`.
 
   The post-mix chain is one mono processor compiled like a voice, so its kernel
-  is chosen by the same target axis `host-kernel!` uses and drives the same
+  is chosen by the same target axis `voice-kernel!` uses and drives the same
   `{:create-bus, :run-bus!, :reset-bus!, :write-lane!, :write-shared!}` map."
   [artifact]
   (case (:target artifact)
@@ -258,9 +258,9 @@
   ([description] (compile-synth! description {}))
   ([description compile-options]
    (let [compiled (bundle/synth-bundle description compile-options)]
-     (-> (host-kernel! (:artifact compiled)
-                       {:containment (:containment compiled)
-                        :fusion (:fusion (:runtime compiled))})
+     (-> (voice-kernel! (:artifact compiled)
+                        {:containment (:containment compiled)
+                         :fusion (:fusion (:runtime compiled))})
          (.then (fn [kernel] (assoc compiled :kernel kernel)))))))
 
 (defn synth-pool!
@@ -286,9 +286,9 @@
    (let [program (instrument-program/compile-instrument value compile-options)
          bundle (:bundle program)
          bus (:bus program)
-         voice! (host-kernel! (:artifact bundle)
-                              {:containment (:containment bundle)
-                               :fusion (:fusion (:runtime bundle))})]
+         voice! (voice-kernel! (:artifact bundle)
+                               {:containment (:containment bundle)
+                                :fusion (:fusion (:runtime bundle))})]
      (if bus
        (-> (js/Promise.all (js/Array. voice! (bus-kernel! bus)))
            (.then (clojure.core/fn [kernels]

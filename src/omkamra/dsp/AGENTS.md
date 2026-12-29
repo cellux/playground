@@ -53,7 +53,7 @@ Authoring, compiling, and inspecting:
 Hosting a voice or a synth:
 
 - `omkamra.dsp.hosts.jvm` — compile and host a synth or instrument on the JVM
-  (`compile-synth`, `compile-instrument`, `synth-pool`, `host-kernel`, `bus-kernel`).
+  (`compile-synth`, `compile-instrument`, `synth-pool`, `voice-kernel`, `bus-kernel`).
 - `omkamra.dsp.synth.pool` — the voice pool: notes, lanes, parameters, `render!`,
   stats, and voice snapshots, over the four kernels' one protocol.
 - `omkamra.dsp.modulation` — the modulation matrix: `instrument-step` is the

@@ -82,7 +82,7 @@
     `voice`'s own lane region (D28).
 
     Every voice has its own region, so a `:shared` parameter's lane is written
-    once per voice by `pool/set-lane!`, a `:per-voice` one for a single voice by
+    once per voice by `pool/set-shared-lane!`, a `:per-voice` one for a single voice by
     `pool/set-voice-lane!`, and a per-channel one for one channel's voices by
     `pool/set-channel-lane!`. `lane` may be spelled as a symbol, a keyword, or a
     string; a name the process does not declare is an error.
@@ -871,7 +871,7 @@
 
   A voice that is sounding re-resolves its controls immediately, so the change
   reaches the kernel on the next render. A `:shared` parameter belongs to
-  `set-parameter!`."
+  `set-shared-parameter!`."
   [^VoicePool pool index name value]
   (when (ensure-live! pool)
     (let [slot (parameter-slot! pool name)
@@ -890,7 +890,7 @@
             (write-controls! pool voice (if (== state voice-active) 1.0 0.0)))))))
   nil)
 
-(defn set-parameter!
+(defn set-shared-parameter!
   "Set a `:shared` parameter: one value every voice reads.
 
   A parameter bound to a `:shared` *control* is written once into the pool-wide
@@ -928,7 +928,7 @@
     (aget ^doubles (.-per-voice-params pool)
           (+ (* (long index) (long (.-pv-count pool))) (long (:index slot))))))
 
-(defn parameter-value
+(defn shared-parameter-value
   "The current value of a `:shared` parameter."
   [^VoicePool pool name]
   (let [slot (parameter-slot! pool name)]
@@ -1302,7 +1302,7 @@
         (synth/fail "this voice pool declares no such lane"
                     {:lane lane :lanes (vec (sort (keys scopes)))}))))
 
-(defn set-lane!
+(defn set-shared-lane!
   "Publish `values`, one real per frame of the next block, as the pool's `lane`.
 
   This is for a `:shared` lane: one curve every voice reads. Every voice has its
@@ -1335,8 +1335,9 @@
 
   `:per-voice` is the scope a control has by default, so this is the setter for
   most lanes: each voice gets its own curve, and an unsounding voice keeps the
-  values it was given until it sounds. A `:shared` lane belongs to `set-lane!`,
-  and a per-channel one (`:bend`) to `set-channel-lane!`."  [^VoicePool pool index lane values]
+  values it was given until it sounds. A `:shared` lane belongs to
+  `set-shared-lane!`, and a per-channel one (`:bend`) to `set-channel-lane!`."
+  [^VoicePool pool index lane values]
   (when (ensure-live! pool)
     (let [scope (lane-scope! pool lane)
           voice (long index)]
@@ -1541,6 +1542,6 @@
     ;; declare as `:shared` is a no-op rather than an error -- the sequencer
     ;; cannot ask each target what it knows (N3).
     (when (= :shared (:scope (parameter-slot pool name)))
-      (set-parameter! pool name value)))
+      (set-shared-parameter! pool name value)))
   (target-render! [pool output frames sample-rate]
     (render! pool output frames sample-rate)))

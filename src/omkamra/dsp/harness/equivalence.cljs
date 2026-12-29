@@ -25,6 +25,7 @@
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.harness.call-fixture]
             [omkamra.dsp.harness.diff :as diff]
+            [omkamra.dsp.harness.library-fixtures]
             [omkamra.dsp.harness.emission :as emission]
             [omkamra.dsp.ir :as ir]
             [omkamra.dsp.library-registry :as library]
@@ -35,12 +36,14 @@
 (def ^:private payload-url "/omkamra/dsp/harness/testbed/equivalence")
 
 (defonce definitions
-  ;; The library the page compiled, plus the call fixtures the catalog's
-  ;; call/partition cases reach for. This is the registry P13d adds: the page can
-  ;; now link a definition whose unit reaches beyond its own data.
+  ;; The library the page compiled, plus the call and library fixtures the
+  ;; catalog's cases reach for. This is the registry P13d adds: the page can now
+  ;; link a definition whose unit reaches beyond its own data.
   (registry/seed (merge library/library-definitions
                         (registry/definitions-of
-                          (ns-publics 'omkamra.dsp.harness.call-fixture)))))
+                          (ns-publics 'omkamra.dsp.harness.call-fixture))
+                        (registry/definitions-of
+                          (ns-publics 'omkamra.dsp.harness.library-fixtures)))))
 
 (defn- link-here
   "Link a definition in the page, resolving library and fixture calls through
@@ -219,7 +222,7 @@
                                     :entry (:entry entry)
                                     :precision precision
                                     :channels (:channels entry)
-                                    :library library/library-definitions
+                                    :namespaces library/library-bundle
                                     :target target}))
             compare-to (fn [target label actual expected]
                          (when-let [difference (diff/text-difference actual expected)]
@@ -249,7 +252,7 @@
     (let [{captured :definition captured-definitions :definitions}
           (source/evaluate (:source entry)
                            {:definition (:definition entry)
-                            :library library/library-definitions})
+                            :namespaces library/library-bundle})
           ;; The linked unit needs the library the source called as supplied
           ;; definitions, not only SCI's seed of it (N1/R6b).
           unit (source/link-definition captured

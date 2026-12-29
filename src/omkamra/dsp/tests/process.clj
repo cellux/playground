@@ -3,10 +3,10 @@
             [clojure.test :refer [deftest is]]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.instance :as instance]
-            [omkamra.dsp.instance.jvm :as instance-jvm]
             [omkamra.dsp.library.delay :as delay]
             [omkamra.dsp.library.noise :as noise]
             [omkamra.dsp.library.oscillator :as oscillator]
+            [omkamra.dsp.targets.jvm :as jvm]
             [omkamra.dsp.harness.fixtures :refer [gain gated-one-pole one-pole ramp-generator]]))
 
 (deftest facade-re-exports-the-instance-lifecycle
@@ -28,13 +28,12 @@
     (is (= (:doc (meta implementation)) (:doc (meta facade))))
     (is (= (:arglists (meta implementation)) (:arglists (meta facade))))))
 
-(deftest jvm-raw-abis-are-not-facade-vocabulary
-  ;; N5: `process-checked!` and `process-unchecked!` are the JVM target's raw
-  ;; ABIs. They are deliberately *not* re-exported on the portable facade —
-  ;; `dsp.clj` and `dsp.cljs` name the same lifecycle — but stay on
-  ;; `omkamra.dsp.instance.jvm`, where the JVM host and backend reach them.
-  (is (fn? instance-jvm/process-checked!))
-  (is (fn? instance-jvm/process-unchecked!))
+(deftest jvm-raw-abi-is-not-facade-vocabulary
+  ;; N5: `process-unchecked!` is the JVM target's raw ABI. It is deliberately
+  ;; *not* re-exported on the portable facade — `omkamra.dsp` names the same
+  ;; lifecycle on both sides — but stays on `omkamra.dsp.targets.jvm`, where the
+  ;; JVM host and backend reach it.
+  (is (fn? jvm/process-unchecked!))
   (is (nil? (ns-resolve 'omkamra.dsp 'process-checked!)))
   (is (nil? (ns-resolve 'omkamra.dsp 'process-unchecked!))))
 
@@ -199,20 +198,18 @@
                             {:name 'open :type :boolean :init false
                              :next 'enabled}]
                     :process {:input :sample
-                              :frames {:name :block-frames}
-                              :sample-rate {:name :hz}
                               :controls [{:name :enabled :type :boolean}
                                          {:name :step :type :int}]}
                     :return-type :float
                     :body ['(if open
                               (+ (int->float counter)
-                                 (/ hz (int->float block-frames)))
+                                 (/ sample-rate (int->float frames)))
                               sample)]}
         artifact (dsp/compile definition {:entry :process})
         input (float-array [1.0 2.0])
         output (float-array 2)]
-    (is (= {:name 'block-frames :type :int} (get-in artifact [:abi :frames])))
-    (is (= {:name 'hz :type :float} (get-in artifact [:abi :sample-rate])))
+    (is (= {:name 'frames :type :int} (get-in artifact [:abi :frames])))
+    (is (= {:name 'sample-rate :type :float} (get-in artifact [:abi :sample-rate])))
     (is (= [{:name 'enabled :type :boolean}
             {:name 'step :type :int}]
            (:controls (:abi artifact))))

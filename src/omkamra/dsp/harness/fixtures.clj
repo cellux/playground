@@ -154,17 +154,17 @@
             {:name amount :type :float}]
    :return-type :float
    :process {:input :sample
-             :controls ['amount]}
-   :options {:checks :none}}
+             :controls ['amount]}}
   (* sample amount))
 
-(omkamra.dsp/defn declared-development-gain
-  "A definition that asks for runtime validation, which only the interpreter
-  implements. Declaring it in the definition must count as asking for it."
+(omkamra.dsp/defn declared-native-gain
+  "A definition that declares a non-default narrowing policy, which the
+  interpreter cannot emit. Declaring it in the definition must count as asking
+  for it."
   {:params [{:name sample :type :float}]
    :return-type :float
    :process {}
-   :options {:checks :development}}
+   :options {:float->int :native}}
   sample)
 
 (omkamra.dsp/defn call-fixture-twice
@@ -218,7 +218,7 @@
   [sample width delay]
   {:process {:controls [{:name width} {:name delay}]}}
   (let [out (omkamra.dsp.library.effect/stereo-spread sample width delay)]
-    (+ (:left out) (:right out))))
+    (+ (nth out 0) (nth out 1))))
 
 (omkamra.dsp/defn ramp-generator
   "A generator: `:input false`, so every parameter is a control (D23)."
@@ -416,7 +416,7 @@
 
 (defn abi-controls
   [definition-var]
-  (mapv #(select-keys % [:name :type :smooth :slew])
+  (mapv #(select-keys % [:name :type])
         (:controls (:abi (omkamra.dsp/compile definition-var {:target :interpreter
                                                               :entry :process})))))
 
@@ -428,12 +428,16 @@
   (* sample amount))
 
 (omkamra.dsp/defn lane-smoothed-gain
-  "The same lane, additionally smoothed by the kernel: the smoother's target is
-  the per-frame lane value, so a host curve and kernel smoothing compose."
+  "The same lane, additionally smoothed by one pole: the ramp's target is the
+  per-frame lane value, so a host curve and smoothing compose. A single explicit
+  state slot, not `comb/smooth`, so the fixture stays a leaf while still proving
+  the composition (N9)."
   [sample amount]
-  {:process {:controls [{:name amount :smooth 0.5}]}
+  {:state [{:name amount-ramped :type :float :init 0.0
+            :next (+ amount-ramped (* (- amount amount-ramped) 0.5))}]
+   :process {:controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :lane}}}}
-  (* sample amount))
+  (* sample amount-ramped))
 
 (omkamra.dsp/defn smoothed-amount
   "A generator whose whole output *is* one smoothed control, so a duplicated ramp
@@ -441,10 +445,11 @@
   speed through the first frames. The control's `:default` is the ramp's start
   and the description's parameter is its target."
   [gate amount]
-  {:process {:input false
-             :controls [{:name gate}
-                        {:name amount :smooth 0.5 :default 0.0}]}}
-  amount)
+  {:state [{:name amount-ramped :type :float :init 0.0
+            :next (+ amount-ramped (* (- amount amount-ramped) 0.5))}]
+   :process {:input false
+             :controls [{:name gate} {:name amount :default 0.0}]}}
+  amount-ramped)
 
 (def smoothed-amount-description
   "A synth description over `smoothed-amount`: a module-shaped voice with a `gate`

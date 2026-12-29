@@ -80,10 +80,7 @@
   (let [buffers (:buffers ir)
         inputs (filterv #(= :input (:direction %)) buffers)
         outputs (filterv #(= :output (:direction %)) buffers)
-        ;; The declared smoothing mode is part of the ABI: it tells a host that
-        ;; this control's value is carried across frames by the kernel, so
-        ;; setting it is a target, not an instantaneous jump.
-        controls (mapv #(select-keys % [:name :type :default :smooth :slew])
+        controls (mapv #(select-keys % [:name :type :default])
                        (:controls ir))
         state (mapv #(select-keys % [:name :type :size :init :constant :special
                                      :special-bit])
@@ -192,7 +189,7 @@
      ;; voice, with one slice.
      :lane-slots (long (or (:lane-slots ir) 1))
      :lanes (mapv (fn [index lane]
-                    (assoc (select-keys lane [:name :type :smooth :slew :required?])
+                    (assoc (select-keys lane [:name :type :required?])
                            :role :lane
                            :index index
                            :buffer :lanes
@@ -283,7 +280,6 @@
   (let [problems (capability/problems {:target target
                                        :entry entry
                                        :precision precision
-                                       :checks (:checks options)
                                        :wasm-math (:wasm-math options)
                                        :float->int (:float->int options)})]
     (when (seq problems)
@@ -321,15 +317,6 @@
                    [:options])
           target (:target options)
           entry (:entry options)
-          ;; Runtime validation is a capability, and only the interpreter
-          ;; implements it, so its default has to follow the target. Otherwise
-          ;; every generated-target compile would carry `:development` in its
-          ;; effective options while honouring nothing, and an unsupported value
-          ;; could not be told apart from the default.
-          checks (if (or (contains? compile-options :checks)
-                         (contains? (:options definition) :checks))
-                   (:checks options)
-                   (capability/checks-default target))
           ;; `:wasm-math` is meaningful only where a target declares it. A
           ;; schema-default `:polynomial` left in the effective options would
           ;; look like an explicit request on every target, so the capability
@@ -337,7 +324,7 @@
           ;; serves none; keep an explicit request so it *is* refused.
           wasm-math-declared? (or (contains? compile-options :wasm-math)
                                   (contains? (:options definition) :wasm-math))
-          options (cond-> (assoc options :checks checks)
+          options (cond-> options
                     (and (not wasm-math-declared?) (not= :wasm target))
                     (dissoc :wasm-math))
           ;; An explicit `:channels` (compile option, definition option, or
@@ -471,8 +458,7 @@
                                  :target target
                                  :expected #{:function :process}
                                  :actual entry}))
-          lowered (ir/prepare-for-target (capability/calls? target) entry lowered
-                                         (boolean (:optimize options)))
+          lowered (ir/prepare-for-target (capability/calls? target) entry lowered)
           _ (check-strict-safety! entry lowered options)
           abi (if (= :function entry)
                 (function-abi lowered)

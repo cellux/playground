@@ -73,7 +73,6 @@
     omkamra.dsp.tests.library
     omkamra.dsp.tests.literals
     omkamra.dsp.tests.numbers
-    omkamra.dsp.tests.optimize
     omkamra.dsp.tests.conformance
     omkamra.dsp.tests.compare
     omkamra.dsp.tests.automation
@@ -115,10 +114,10 @@
 
   The shared matrices pair the interpreter with JavaScript *and* Wasm; compiler
   and source equivalence compare the JVM's compile with the page's; the vectors
-  sweep both targets; the refusal table is the pipeline both run; the optimized
-  differential compares the targeted code with itself; the reference instrument
-  is the large real case; the pool worklet, the worklet event transport and the
-  worker transport are host shapes both targets are built into.
+  sweep both targets; the refusal table is the pipeline both run; the reference
+  instrument is the large real case; the pool worklet, the worklet event
+  transport and the worker transport are host shapes both targets are built
+  into.
 
   Appearing in *both* suites is the point: this is the part of a suite that a
   change to the other target can break, and a release decision that did not see
@@ -129,7 +128,6 @@
    "compiler equivalence"
    "source equivalence"
    "refusals"
-   "optimized"
    "reference instrument equivalence"
    "pool worklet"
    "worker event transport"

@@ -6,11 +6,9 @@
   `inline-calls` performs the expansions, renaming a stateful module's locals and
   rebasing its state into the call site's partition (D19), so one composition
   implementation serves the JVM, JavaScript, and Wasm backends;
-  `prepare-for-target` decides what one entry on one target needs, including
-  P15's size-limited inlining (D112). Each carries its own contract, and
-  `omkamra.dsp.ir` re-exports all three."
-  (:require [omkamra.dsp.ir.lowering :as lowering]
-            [omkamra.dsp.ir.optimize :as optimize]))
+  `prepare-for-target` decides what one entry on one target needs. Each carries
+  its own contract, and `omkamra.dsp.ir` re-exports all three."
+  (:require [omkamra.dsp.ir.lowering :as lowering]))
 
 (def ^:private inlining-statement-limit
   "Conservative bound on the statements an expansion may add. Composition is
@@ -375,29 +373,6 @@
                   id)))
         (:definitions lowered)))
 
-(defn- small-definition-ids
-  "Definitions small enough to copy rather than call under `:optimize true`.
-
-  Measured on the lowered body, so the threshold is IR nodes, not source lines
-  (P15). Inlining is the one optimization that must go through `inline-calls`,
-  which knows how to rebase a callee's state into the call site's partition.
-
-  A definition that owns a *region* is excluded. A process-shaped callee writes
-  into a buffer region the caller binds with `with-buffers`; copying its body
-  would give the copy its own region, and the caller would read the wrong one.
-  The bitwise differential caught exactly this on the catalog's `region-buffers`
-  cases, so a region-owning callee stays a call."
-  [lowered]
-  (into #{}
-        (keep (fn [[id definition]]
-                (when (and (empty? (:buffers definition))
-                           (empty? (:region-slots definition))
-                           (empty? (:out-slots definition))
-                           (<= (optimize/node-count (:body definition))
-                               optimize/inline-node-threshold))
-                  id)))
-        (:definitions lowered)))
-
 (defn prepare-for-target
   "Prepare lowered IR for an entry, compiling the calls a target needs (D47).
 
@@ -413,21 +388,14 @@
   arrays — a function is a pure scalar expression — so there is no arena for a
   callee's partition to live in. D19's partitions exist on the process path.
 
-  `optimize?` adds the small callees (P15): a definition whose body is under
-  `optimize/inline-node-threshold` is copied into its call sites too, which trades
-  a call for a body. Inlining never changes the entry's own call sites, so the
-  call partitions the fused kernels count are untouched.
-
   This is the last thing the compiler does before a target sees the IR, and it is
   the *compiler's* step rather than the JVM entry point's: a backend emits from
   prepared IR whatever world it is running in."
-  ([calls? entry lowered] (prepare-for-target calls? entry lowered false))
-  ([calls? entry lowered optimize?]
-   (if-not calls?
-     lowered
-     (if (= :process entry)
-       (inline-calls lowered
-                     (cond-> (into (uncallable-definition-ids lowered)
-                                   (requested-inline-ids lowered))
-                       optimize? (into (small-definition-ids lowered))))
-       (inline-calls lowered)))))
+  [calls? entry lowered]
+  (if-not calls?
+    lowered
+    (if (= :process entry)
+      (inline-calls lowered
+                    (into (uncallable-definition-ids lowered)
+                          (requested-inline-ids lowered)))
+      (inline-calls lowered))))

@@ -7,13 +7,11 @@
   - `omkamra.dsp.ir.lowering` -- lowering, which is most of the IR;
   - `omkamra.dsp.ir.inline` -- inlining and target preparation (D47, D112);
   - `omkamra.dsp.ir.canonical` -- the canonical form (P13c, D77);
-  - `omkamra.dsp.ir.policy` -- the static real-time policy (P15, D107);
-  - `omkamra.dsp.ir.optimize` -- the passes and their bounds (P15, D111/D112).
+  - `omkamra.dsp.ir.policy` -- the static real-time policy (P15, D107).
 
   Everything public is re-exported here -- re-exports, not wrappers, so the names
   callers know *are* the implementations' own functions -- which keeps this the
-  one namespace to read and to call. `omkamra.dsp.ir.optimize` is the exception:
-  its passes were always reached qualified, by this namespace among others.
+  one namespace to read and to call.
 
   One naming rule comes with being a facade. In ClojureScript a namespace is a
   property of its parent, so a re-exported `lower` would overwrite the

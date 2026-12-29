@@ -5,6 +5,7 @@
             [omkamra.dsp.harness.fixtures :refer [call-fixture-chain]]
             [omkamra.dsp.library.delay]
             [omkamra.dsp.library.effect]
+            [omkamra.dsp.library.filter]
             [omkamra.dsp.linker :as linker]))
 
 ;; A self-recursive definition: the macro must not name it as its own
@@ -55,11 +56,13 @@
   ;; N1/R6b: a static definition carries the external definitions it references,
   ;; so a ClojureScript build can reach them without a manual `:definitions`
   ;; map. On the JVM each reference is a Var.
-  (let [dependencies (get-in @#'omkamra.dsp.library.effect/stereo-spread
+  (is (contains? (get-in @#'omkamra.dsp.library.effect/stereo-spread
+                         [:dsp/dependencies])
+                 'omkamra.dsp.library.delay/delay-line)
+      "a cross-namespace callee is named")
+  (let [dependencies (get-in @#'omkamra.dsp.library.filter/state-variable-filter
                              [:dsp/dependencies])]
-    (is (contains? dependencies 'omkamra.dsp.library.delay/delay-line)
-        "a cross-namespace callee is named")
-    (is (contains? dependencies 'omkamra.dsp.library.effect/stereo-pair)
+    (is (contains? dependencies 'omkamra.dsp.library.filter/svf-output)
         "a struct-typed return reference is named")
     (is (every? var? (vals dependencies))
         "the JVM emits Vars, so a redefinition is seen live"))
