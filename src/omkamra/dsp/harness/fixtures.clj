@@ -423,7 +423,7 @@
 (omkamra.dsp/defn lane-gain
   "Gain whose amount arrives one float per frame from a host-supplied lane."
   {:process {:controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :replace}}}}
   [sample amount]
   (* sample amount))
 
@@ -435,7 +435,7 @@
   {:state [{:name amount-ramped :type :float :init 0.0
             :next (+ amount-ramped (* (- amount amount-ramped) 0.5))}]
    :process {:controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :replace}}}}
   [sample amount]
   (* sample amount-ramped))
 
@@ -465,7 +465,7 @@
 (omkamra.dsp/defn two-lane-mix
   "Two independent lanes in one region."
   {:process {:controls [{:name a} {:name b}]}
-   :options {:control-bindings {a {:mode :lane} b {:mode :lane}}}}
+   :options {:control-bindings {a {:scope :voice :rate :frame :combine :replace} b {:scope :voice :rate :frame :combine :replace}}}}
   [sample a b]
   (* sample (+ a b)))
 
@@ -474,7 +474,7 @@
   it that the kernel composes through its control. With no
   lane data the lane reads zero, so the scalar stands unchanged."
   {:process {:input false :controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :additive-lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :add}}}}
   [amount]
   amount)
 
@@ -482,7 +482,7 @@
   "A lane beside a *runtime* control: the pool resolves `frequency` per voice, so
   its lane is per voice too (M4c)."
   {:process {:input false :controls [{:name frequency}]}
-   :options {:control-bindings {frequency {:mode :additive-lane}}}}
+   :options {:control-bindings {frequency {:scope :voice :rate :frame :combine :add}}}}
   [frequency]
   frequency)
 
@@ -491,7 +491,7 @@
   source bank indexed by channel, so its lane is a curve per channel and each
   voice reads the curve of the channel it is on (H3)."
   {:process {:input false :controls [{:name bend}]}
-   :options {:control-bindings {bend {:mode :additive-lane}}}}
+   :options {:control-bindings {bend {:scope :voice :rate :frame :combine :add}}}}
   [bend]
   bend)
 
@@ -501,7 +501,7 @@
   (M5). The region has the same shape as a lane region, so a host may also write
   a per-frame global curve."
   {:process {:input false :controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :shared}}}}
+   :options {:control-bindings {amount {:scope :pool :rate :frame :combine :replace}}}}
   [amount]
   (+ amount 1.0))
 
@@ -510,7 +510,7 @@
   not among the scalar controls, so a host's parameter declaration is the only
   thing that says whose curve it is."
   {:process {:input false :controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :replace}}}}
   [amount]
   (* 2.0 amount))
 
@@ -521,7 +521,7 @@
   the only thing that can is which slice of the lane region a call site reads."
   {:process {:input false
              :controls [{:name gate} {:name amount}]}
-   :options {:control-bindings {amount {:mode :lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :replace}}}}
   [gate amount]
   (* 2.0 amount))
 
@@ -536,13 +536,13 @@
 
 (omkamra.dsp/defn gated-lane-carried
   "A `gate` beside a control that keeps its scalar *and* carries a lane
-  (`:additive-lane`), which is the per-slot case: the control is expanded per
+  (`:combine :add`), which is the per-slot case: the control is expanded per
   slot, so each slot has its own scalar, while the lane is one lane the slots read
   from their own slices (F4). The `gate` is also what `guard` latches on, so the
   voice has state of its own to fuse with."
   {:process {:input false
              :controls [{:name gate} {:name amount}]}
-   :options {:control-bindings {amount {:mode :additive-lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :add}}}}
   [gate amount]
   amount)
 
@@ -578,7 +578,7 @@
   reaches the chain's one instance without a per-channel write (M5,
   one level up from the voices)."
   {:process {:controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :shared}}}}
+   :options {:control-bindings {amount {:scope :pool :rate :frame :combine :replace}}}}
   [sample amount]
   (* sample amount))
 
@@ -801,7 +801,7 @@
 (omkamra.dsp/defn lane-carrying-caller
   "Calls `lane-in-callee`, so a lane's value has to cross a call boundary."
   {:process {:input false :controls [{:name amount}]}
-   :options {:control-bindings {amount {:mode :additive-lane}}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :add}}}}
   [amount]
   (lane-in-callee amount))
 
@@ -1038,7 +1038,7 @@
 (dsp/defn pool-split-voice
   "A planar voice whose output follows a per-voice lane curve."
   {:process {:input false :controls [{:name gate} {:name amount}]}
-   :options {:control-bindings {amount {:mode :lane}}}
+   :options {:control-bindings {amount {:scope :voice :rate :frame :combine :replace}}}
    :return-type [:tuple 2 :float]
    :state [{:name phase :type :float :init 0.0
             :next (+ phase 1.0)}]}
@@ -1078,10 +1078,10 @@
                         {:name shared-amount}
                         {:name bend}
                         {:name shared}]}
-   :options {:control-bindings {voice-amount {:mode :lane}
-                                shared-amount {:mode :lane}
-                                bend {:mode :additive-lane}
-                                shared {:mode :shared}}}
+   :options {:control-bindings {voice-amount {:scope :voice :rate :frame :combine :replace}
+                                shared-amount {:scope :voice :rate :frame :combine :replace}
+                                bend {:scope :voice :rate :frame :combine :add}
+                                shared {:scope :pool :rate :frame :combine :replace}}}
    :return-type [:tuple 2 :float]
    :state [{:name phase :type :float :init 0.0
             :next (+ phase 1.0)}]}

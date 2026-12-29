@@ -1864,11 +1864,11 @@
          (synth/control-bindings
           {:id :bindings
            :voice {:definition 'omkamra.dsp.examples.demo-synth/voice}
-           :parameters {:cutoff {:lane :lane}
-                        :tilt {:lane :additive-lane}
+           :parameters {:cutoff {:lane true}
+                        :tilt {:lane :add}
                         :pool-gain {:scope :shared}
                         :resonance {}}
-           :runtime-lanes {:bend :additive-lane}}))
+           :runtime-lanes {:bend :add}}))
       "an undeclared mode is absent, so a scalar control is a plain argument")
   (is (= {}
          (synth/control-bindings
@@ -1879,35 +1879,34 @@
 
 (deftest the-same-voice-compiles-under-every-binding
   ;; The point of moving the binding out of the definition: one voice, four ways
-  ;; to drive it, no edit between them. A `:scalar` control is an argument; a
-  ;; `:lane` one is a region read and leaves the argument list; an
-  ;; `:additive-lane` one is both; a `:shared` one leaves the list for the pool.
+  ;; to drive it, no edit between them. A block-rate scalar is an argument; a
+  ;; per-frame `:voice` region leaves the argument list; a `:combine :add` one is
+  ;; both; a `:pool` region leaves the list for the pool (N5).
   (let [voice (dsp/fn
                 {:process {:controls [{:name amount}]}} [sample amount]
                 (* sample amount))
-        shape (fn [mode]
+        shape (fn [binding]
                 (let [abi (:abi (dsp/compile voice {:target :interpreter
                                                     :entry :process
-                                                    :control-bindings {'amount mode}}))]
+                                                    :control-bindings {'amount binding}}))]
                   {:controls (count (:controls abi))
                    :lanes (count (:lanes abi))
                    :shared (count (:shared abi))}))]
-    (is (= {:controls 1 :lanes 0 :shared 0} (shape :scalar)))
-    (is (= {:controls 0 :lanes 1 :shared 0} (shape :lane)))
-    (is (= {:controls 1 :lanes 1 :shared 0} (shape :additive-lane)))
-    (is (= {:controls 0 :lanes 0 :shared 1} (shape :shared)))
-    (testing "the orthogonal axes spell the same four bindings (N5)"
-      (is (= {:controls 1 :lanes 0 :shared 0}
-             (shape {:scope :voice :rate :block :combine :replace})))
+    (is (= {:controls 1 :lanes 0 :shared 0}
+           (shape {:scope :voice :rate :block :combine :replace})))
+    (is (= {:controls 0 :lanes 1 :shared 0}
+           (shape {:scope :voice :rate :frame :combine :replace})))
+    (is (= {:controls 1 :lanes 1 :shared 0}
+           (shape {:scope :voice :rate :frame :combine :add})))
+    (is (= {:controls 0 :lanes 0 :shared 1}
+           (shape {:scope :pool :rate :frame :combine :replace})))
+    (is (= {:controls 1 :lanes 0 :shared 0}
+           (shape {:scope :pool :rate :block :combine :replace}))
+        "a pool block-rate binding is a scalar broadcast, not a region")
+    (testing "the axes default, so a partial map is a valid binding"
       (is (= {:controls 0 :lanes 1 :shared 0}
-             (shape {:scope :voice :rate :frame :combine :replace})))
-      (is (= {:controls 1 :lanes 1 :shared 0}
-             (shape {:scope :voice :rate :frame :combine :add})))
-      (is (= {:controls 0 :lanes 0 :shared 1}
-             (shape {:scope :pool :rate :frame :combine :replace})))
-      (is (= {:controls 1 :lanes 0 :shared 0}
-             (shape {:scope :pool :rate :block :combine :replace}))
-          "a pool block-rate binding is a scalar broadcast, not a region"))))
+             (shape {:rate :frame}))
+          "`{:rate :frame}` defaults to `:scope :voice`, `:combine :replace`"))))
 
 (deftest a-binding-can-add-a-pool-wide-frame-region
   ;; N5 makes a combination newly expressible: a scalar control *and* a
@@ -1964,10 +1963,10 @@
    :capacity 1
    :max-block-frames 8
    :voice {:definition #'description-bound-voice}
-   :parameters {:cutoff {:lane :lane}
-                :tilt {:lane :additive-lane}
+   :parameters {:cutoff {:lane true}
+                :tilt {:lane :add}
                 :pool-gain {:scope :shared}}
-   :runtime-lanes {:bend :lane}})
+   :runtime-lanes {:bend true}})
 
 (deftest a-descriptions-bindings-reach-the-bundled-abi
   ;; N7: how a control is bound is a *description* decision, and the bundle is
@@ -2013,15 +2012,19 @@
                           (= :invalid-definition (:dsp/error (ex-data e))))))
         typed '[sample {:name mode :type :int}]]
     ;; The *parameter* says :int, the control is shorthand (so it says :float).
-    (doseq [controls [[{:name 'mode :type :int}] [{:name 'mode}]]]
-      (doseq [binding [:lane :additive-lane :shared]]
+    (let [regions [{:scope :voice :rate :frame :combine :replace}
+                   {:scope :voice :rate :frame :combine :add}
+                   {:scope :pool :rate :frame :combine :replace}]]
+      (doseq [controls [[{:name 'mode :type :int}] [{:name 'mode}]]
+              binding regions]
         (is (refused? typed controls binding)
-            (str "an :int parameter cannot be " binding " in " controls))))
-    ;; The mirror: the *control port* says :int and the parameter is shorthand.
-    (doseq [binding [:lane :additive-lane :shared]]
-      (is (refused? '[sample mode] [{:name 'mode :type :int}] binding)
-          (str "an :int control port cannot be " binding)))
-    (is (false? (refused? typed [{:name 'mode :type :int}] :scalar))
+            (str "an :int parameter cannot be " binding " in " controls)))
+      ;; The mirror: the *control port* says :int and the parameter is shorthand.
+      (doseq [binding regions]
+        (is (refused? '[sample mode] [{:name 'mode :type :int}] binding)
+            (str "an :int control port cannot be " binding))))
+    (is (false? (refused? typed [{:name 'mode :type :int}]
+                          {:scope :voice :rate :block :combine :replace}))
         "a scalar block-rate control may be an int: it is an argument, not a
          region")))
 

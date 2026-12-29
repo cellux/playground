@@ -146,16 +146,16 @@
   bind each call to a local once (so a stateful voice has one call site, D19) and
   add lane by lane."
   [calls widths width]
-  (let [names (mapv #(symbol (str "sum-" %)) (range (count calls)))]
+  (let [locals (mapv (fn [_] (names/fresh "sum-")) (range (count calls)))]
     (list 'let
-          (vec (mapcat vector names calls))
+          (vec (mapcat vector locals calls))
           (if (= 1 width)
-            (reduce (fn [left right] (list '+ left right)) names)
+            (reduce (fn [left right] (list '+ left right)) locals)
             (mapv (fn [lane]
                     (reduce (fn [left right] (list '+ left right))
                             (mapv (fn [name value-width]
                                     (lane-value name value-width lane))
-                                  names widths)))
+                                  locals widths)))
                   (range width))))))
 
 (defn smooth
@@ -350,24 +350,29 @@
                one (literals/float-literal 1.0)
                zero (literals/float-literal 0.0)
                r (literals/float-literal ratio)
-               [ratio-bindings r-ref] (if (= curve :equal-power)
-                                        [['mix-ratio (list 'clamp r zero one)]
-                                         'mix-ratio]
-                                        [nil r])
+               ;; Fresh, collision-safe locals: a wrapped voice may have a
+               ;; parameter named `mix-a` or `sum-1` (N12/D79).
+               ratio-name (names/fresh "mix-ratio")
+               a-name (names/fresh "mix-a")
+               b-name (names/fresh "mix-b")
+               weight-a-name (names/fresh "mix-weight-a")
+               weight-b-name (names/fresh "mix-weight-b")
+               r-ref (if (= curve :equal-power) ratio-name r)
                [weight-a weight-b] (if (= curve :equal-power)
                                      [(list 'sqrt (list '- one r-ref))
                                       (list 'sqrt r-ref)]
                                      [(list '- one r-ref) r-ref])
-               bindings (vec (concat ['mix-a (graph/definition-call a params-a)
-                                      'mix-b (graph/definition-call b params-b)]
-                                     ratio-bindings
-                                     ['mix-weight-a weight-a
-                                      'mix-weight-b weight-b]))
+               bindings (vec (concat [a-name (graph/definition-call a params-a)
+                                      b-name (graph/definition-call b params-b)]
+                                     (when (= curve :equal-power)
+                                       [ratio-name (list 'clamp r zero one)])
+                                     [weight-a-name weight-a
+                                      weight-b-name weight-b]))
                blended (fn [lane]
-                         (list '+ (list '* 'mix-weight-a
-                                        (lane-value 'mix-a width-a lane))
-                               (list '* 'mix-weight-b
-                                     (lane-value 'mix-b width-b lane))))
+                         (list '+ (list '* weight-a-name
+                                        (lane-value a-name width-a lane))
+                               (list '* weight-b-name
+                                     (lane-value b-name width-b lane))))
                body (list 'let bindings
                           (if (= 1 width)
                             (blended nil)
@@ -418,13 +423,14 @@
     (throw (ex-info "mono->stereo needs a scalar (:float) voice"
                     {:voice (graph/definition-id voice)
                      :return-type (:return-type voice)})))
-  (graph/derived-definition
-   voice
-   (list 'let ['mono-signal (graph/definition-call voice
-                              (graph/parameter-symbols voice))]
-         ['mono-signal 'mono-signal])
-   {:return-type [:tuple 2 :float]
-    :name (symbol (str (clojure.core/name (:name voice)) "-mono-stereo"))}))
+  (let [signal (names/fresh "mono-")]
+    (graph/derived-definition
+     voice
+     (list 'let [signal (graph/definition-call voice
+                          (graph/parameter-symbols voice))]
+           [signal signal])
+     {:return-type [:tuple 2 :float]
+      :name (symbol (str (clojure.core/name (:name voice)) "-mono-stereo"))})))
 
 (defn stereo->mono
   "Wrap a `[:tuple 2 :float]` voice into a `:float` voice returning
@@ -435,15 +441,16 @@
     (throw (ex-info "stereo->mono needs a [:tuple 2 :float] voice"
                     {:voice (graph/definition-id voice)
                      :return-type (:return-type voice)})))
-  (graph/derived-definition
-   voice
-   (list 'let ['stereo-pair (graph/definition-call voice
-                              (graph/parameter-symbols voice))]
-         (list '* (literals/float-literal 0.5)
-               (list '+ (list 'nth 'stereo-pair 0)
-                     (list 'nth 'stereo-pair 1))))
-   {:return-type :float
-    :name (symbol (str (clojure.core/name (:name voice)) "-stereo-mono"))}))
+  (let [pair (names/fresh "stereo-")]
+    (graph/derived-definition
+     voice
+     (list 'let [pair (graph/definition-call voice
+                        (graph/parameter-symbols voice))]
+           (list '* (literals/float-literal 0.5)
+                 (list '+ (list 'nth pair 0)
+                       (list 'nth pair 1))))
+     {:return-type :float
+      :name (symbol (str (clojure.core/name (:name voice)) "-stereo-mono"))})))
 
 (defn poly
   "Return a fixed-`count` polyphonic voice: `count` independent copies of

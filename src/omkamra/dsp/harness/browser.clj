@@ -366,12 +366,13 @@
 
   A *fraction of the control*, not an absolute number of bytes, and that is a
   measurement talking. This instrument resolves tens of bytes per block and not
-  single bytes: the same adapter measures 0 on one run and 4 to 9 bytes per block on
-  the next, with the page otherwise idle, and the swings are V8's own bookkeeping
+  single bytes: the same adapter measures 0 on one run and 10 to 15 bytes per block
+  on the next, with the page otherwise idle, and the swings are V8's own bookkeeping
   rather than the loop's. An absolute limit in that range would fail on drift. The
   control is one typed array per block, retained, and reads 136 to 166 bytes per
-  block; a tenth of it is therefore 14 to 17 bytes -- a boxed number's worth -- while
-  the worst ratio measured on a clean adapter is 0.07.
+  block, so even a fraction is a moving target: a bound of a tenth sits at 14 to 17
+  bytes -- a boxed number's worth -- and the drifted runs reach 0.11 of it, which is
+  why the bound is 0.15 rather than 0.1.
 
   What that buys and what it costs are both worth stating: a view, a closure or an
   array per block is an order of magnitude over this bound and cannot hide, and a
@@ -379,7 +380,7 @@
   syntactic half of the check -- `harness.worklet` scanning the emitted adapter for
   a view, a literal, a spread or a bound function -- is the half that is
   deterministic, and it is why a marginal runtime bound is acceptable."
-  0.1)
+  0.15)
 
 (defn- adapter-figure
   "One measured adapter figure for `target` at `precision`, with its guards.

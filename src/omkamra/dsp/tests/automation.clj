@@ -320,9 +320,10 @@
                                                     48000.0 (float-array 0) (int-array 0)))))))
 
 (deftest a-control-carries-an-optional-lane-beside-its-scalar
-  ;; `:additive-lane` is the additive counterpart of `:lane`: the control keeps
-  ;; its block-rate scalar and gains a per-frame lane beside it in the ABI, and
-  ;; the entry *sums* the two before the body reads the control (N7). Because the
+  ;; `:combine :add` is the additive counterpart of `:combine :replace`: the
+  ;; control keeps its block-rate scalar and gains a per-frame lane beside it in
+  ;; the ABI, and the entry *sums* the two before the body reads the control
+  ;; (N5). Because the
   ;; region is optional, a host that never sends automation gets the scalar.
   (let [render (fn [target controls lanes frames]
                  (let [artifact (dsp/compile #'lane-carried-control

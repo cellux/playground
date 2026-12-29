@@ -2871,7 +2871,10 @@
                                           (when (seq sources)
                                             [name
                                              {:name name :type type :kind :buffer
-                                              :required? (not (add-binding? binding))
+                                              ;; Only a region can be required; a
+                                              ;; block-rate binding has none.
+                                              :required? (and (frame-binding? binding)
+                                                              (not (add-binding? binding)))
                                               :expression (sum-expression
                                                            (map #(source-expression name type %)
                                                                 sources))}]))))

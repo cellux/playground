@@ -35,7 +35,7 @@ edits a smaller tree.
 **Gate:** full JVM suite green; `clj-kondo` and `cljfmt` clean on
 `src/omkamra/dsp`.
 
-### P2 — Moves & API prep before the N7 rewrite
+### P2 — Moves & API prep before the N7 rewrite *(done)*
 
 - N6 — drop the custom `:frames`/`:sample-rate` renaming in `:process`.
 - N9 — move `:smooth`/`:slew` into deterministic combinators; remove

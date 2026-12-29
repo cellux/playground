@@ -292,7 +292,7 @@
                            (seq lanes)
                            (assoc :controls (mapv (fn [lane] {:name lane}) lanes)))
                 :options (when (seq lanes)
-                           {:control-bindings (into {} (map (fn [lane] [lane :lane]))
+                           {:control-bindings (into {} (map (fn [lane] [lane {:scope :voice :rate :frame :combine :replace}]))
                                                     lanes)})
                 :return-type return
                 :body (vec body)}

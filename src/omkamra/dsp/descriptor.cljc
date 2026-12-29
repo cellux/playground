@@ -198,28 +198,17 @@
 ;;   :rate    :block (one value per block)  | :frame (one value per frame)
 ;;   :combine :replace (the region replaces the scalar) | :add (scalar + region)
 ;;
-;; plus the lane a fused entry's slot reads and which slice of it (`F4`). The four
-;; historical modes are the shorthand keywords below; `normalize-control-binding`
-;; folds either spelling onto the axes.
-(def ^:private ControlBindingAxes
+;; plus the lane a fused entry's slot reads and which slice of it (`F4`). Every
+;; axis is optional: `normalize-control-binding` fills the defaults
+;; `:scope :voice`, `:rate :block`, `:combine :replace`, so a partial map is a
+;; binding.
+(def ^:private ControlBinding
   (into [:map {:closed true}]
-        [[:scope [:enum :voice :pool]]
-         [:rate [:enum :block :frame]]
-         [:combine [:enum :replace :add]]
+        [[:scope {:optional true} [:enum :voice :pool]]
+         [:rate {:optional true} [:enum :block :frame]]
+         [:combine {:optional true} [:enum :replace :add]]
          [:lane {:optional true} Name]
          [:slot {:optional true} nat-int?]]))
-
-(def ^:private ControlBindingMode
-  [:enum :scalar :lane :additive-lane :shared])
-
-(def ^:private ControlBinding
-  [:or
-   ControlBindingMode
-   ControlBindingAxes
-   [:map {:closed true}
-    [:mode ControlBindingMode]
-    [:lane {:optional true} Name]
-    [:slot {:optional true} nat-int?]]])
 
 (def ^:private CompilerOptions
   [:map {:closed true}
@@ -228,9 +217,9 @@
    [:precision {:optional true} [:enum :f32 :f64]]
    [:channels {:optional true} int?]
    ;; `{control {:scope :voice | :pool, :rate :block | :frame,
-   ;;            :combine :replace | :add, :lane?, :slot?}}`, or one of the
-   ;; shorthand keywords `:scalar`/`:lane`/`:additive-lane`/`:shared`.
-   ;; Only meaningful for `:entry :process`.
+   ;;            :combine :replace | :add, :lane?, :slot?}}`; every axis
+   ;; defaults, so a partial map is a binding. Only meaningful for
+   ;; `:entry :process`.
    [:control-bindings {:optional true} [:map-of Name ControlBinding]]
    ;; Reject an unbounded loop or a dynamic array/state index at compile time
    ;; with `:dsp/error :unsafe-audio-path`. Off by default: such an index is a
@@ -988,29 +977,14 @@
   [name]
   (if (keyword? name) (symbol (clojure.core/name name)) name))
 
-(def ^:private legacy-binding-axes
-  "The axes each historical shorthand mode stands for (N5)."
-  {:scalar        {:scope :voice :rate :block :combine :replace}
-   :lane          {:scope :voice :rate :frame :combine :replace}
-   :additive-lane {:scope :voice :rate :frame :combine :add}
-   :shared        {:scope :pool  :rate :frame :combine :replace}})
-
 (defn normalize-control-binding
   "A control binding as the orthogonal axes, so every consumer reads one shape.
 
-  Accepts the canonical `{:scope :rate :combine :lane? :slot?}` map as well as the
-  historical shorthand — a bare mode keyword (`:scalar`, `:lane`,
-  `:additive-lane`, `:shared`) or a `{:mode … :lane … :slot …}` map — and folds
-  both onto the axes. A bare mode keyword names the control's own lane, in slice
-  0."
+  Every axis defaults (`:scope :voice`, `:rate :block`, `:combine :replace`), so
+  a partial `{:scope :rate :combine :lane? :slot?}` map normalizes to a complete
+  one; a bare `{:lane … :slot …}` names the control's own lane, in slice 0."
   [binding]
-  (let [base (cond
-               (keyword? binding) (get legacy-binding-axes binding)
-               (contains? binding :mode)
-               (merge (get legacy-binding-axes (:mode binding))
-                      (select-keys binding [:lane :slot]))
-               :else binding)
-        axes (merge {:scope :voice :rate :block :combine :replace} base)]
+  (let [axes (merge {:scope :voice :rate :block :combine :replace} binding)]
     (cond-> (select-keys axes [:scope :rate :combine])
       (:lane axes) (assoc :lane (control-name (:lane axes)))
       (some? (:slot axes)) (assoc :slot (long (:slot axes))))))
@@ -1018,8 +992,8 @@
 (defn normalize-control-bindings
   "Normalize a `:control-bindings` option, keyed by control symbol.
 
-  The value is either a bare mode keyword or a `{:mode ...}` map; both become
-  the map form, so lowering never has to branch on the two."
+  Each value is a partial axes map; the defaults are filled in, so lowering
+  never has to branch on which axes a caller wrote."
   [bindings]
   (into {}
         (map (fn [[name binding]]

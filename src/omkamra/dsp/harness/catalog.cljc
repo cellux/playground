@@ -178,7 +178,7 @@
                   :params ['sample 'amount]
                   :return-type :float
                   :process {:controls [{:name 'amount}]}
-                  :options {:control-bindings {'amount :lane}}
+                  :options {:control-bindings {'amount {:scope :voice :rate :frame :combine :replace}}}
                   :body ['(* sample amount)]}
      :precisions [:f32 :f64]
      :controls []
@@ -191,7 +191,7 @@
                   :params ['sample 'amount]
                   :return-type :float
                   :process {:controls [{:name 'amount}]}
-                  :options {:control-bindings {'amount :lane}}
+                  :options {:control-bindings {'amount {:scope :voice :rate :frame :combine :replace}}}
                   :body ['(omkamra.dsp.harness.call-fixture/lane-in-callee
                            sample amount)]}
      :precisions [:f32 :f64]
@@ -662,9 +662,10 @@
      :precisions [:f32 :f64]
      :controls [0.7 8.0]
      :input-samples sine-input-samples}
-    ;; P11: the reference voice's stereo stage. `pan` returns a `stereo-pair`
-    ;; module, so each channel is projected into the single-float process shape
-    ;; the shared catalog carries, exactly as `:stereo-spread` does above. The
+    ;; P11: the reference voice's stereo stage. `pan` returns a `[:tuple 2
+    ;; :float]` module (N11), so each channel is projected into the single-float
+    ;; process shape the shared catalog carries, exactly as `:stereo-spread` does
+    ;; above. The
     ;; position rides the *input* trace (the default `builtin-input-samples`),
     ;; so the sweep crosses -1..1 and beyond, exercising the clamp, instead of
     ;; pinning it to one control value. Two cases, one per channel, so a swap or

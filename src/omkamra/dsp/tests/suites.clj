@@ -228,7 +228,7 @@
   A fixture for the same reason the measurements are one: the numbers come from a
   real page run, and what these tests are about is what a verdict does with them."
   {:passed? true
-   :limit 0.1
+   :limit 0.15
    :figures [{:target :js :precision :f32 :bytes-per-block 4.6
               :control-bytes-per-block 136.3 :fraction 0.034 :failures []}
              {:target :wasm :precision :f32 :bytes-per-block 9.5
@@ -294,7 +294,7 @@
   ;; to report, exactly as a row another arm owns is that arm's to fail on. The
   ;; umbrella arm runs both targets' shared checks, so it reports both.
   (let [wasm-failure {:passed? false
-                      :limit 0.1
+                      :limit 0.15
                       :figures []
                       :attachment {:types ["worklet"] :worklets ["a"]
                                    :addressable? false}

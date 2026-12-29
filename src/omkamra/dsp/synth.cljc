@@ -93,32 +93,36 @@
 
 (declare fail)
 
-(def lane-modes
-  "How a parameter's control is bound to the per-frame lane region (N7).
+(def lane-combines
+  "How a parameter's per-frame `:lane` region combines with its scalar (N5).
 
-  `:scalar` is the default block-rate parameter; `:lane` *replaces* the scalar
-  with a per-frame curve; `:additive-lane` keeps the scalar and adds an optional
-  curve, summed before the body reads the control. A lane belongs to the control,
-  not to a value, so it is declared beside the parameter, orthogonal to `:scope`."
-  #{:scalar :lane :additive-lane})
+  A `:lane` carries a per-frame curve (`:rate :frame`); its `:combine` axis says
+  whether that curve *replaces* the scalar (`:replace`, the default) or *adds* to
+  it (`:add`). `:scope` is the parameter's own, so the same declaration covers
+  the voice and pool regions."
+  #{:replace :add})
 
 (defn- lane-mode
-  "Normalize a parameter's `:lane` declaration to a binding mode.
+  "Normalize a parameter's `:lane` declaration to its `:combine` axis, or nil for
+  no curve (the block-rate default).
 
-  Accepts `false`/`:scalar` (the default), `true`/`:lane`, `:additive-lane`, and
-  the already-normalized `:lane-mode`, so normalizing twice changes nothing."
+  Accepts `false`/`nil` (no curve), `true`/`:replace` (a curve that replaces the
+  scalar), `:add` (a curve that adds to it), a `{:combine :replace|:add}` map,
+  and the already-normalized `:lane-mode`, so normalizing twice changes nothing."
   [lane lane? normalized context]
-  (cond
-    (contains? lane-modes normalized) normalized
-    (contains? #{false :scalar} lane) :scalar
-    (contains? #{true :lane} lane) :lane
-    (= :additive-lane lane) :additive-lane
-    (and (nil? lane) (some? lane?)) (if lane? :lane :scalar)
-    :else (if (nil? lane)
-            :scalar
-            (fail "a synth parameter lane mode is not supported"
+  (let [value (cond
+                (some? normalized) normalized
+                (some? lane?) (if lane? :replace nil)
+                :else lane)]
+    (cond
+      (contains? #{nil false} value) nil
+      (contains? #{true :replace} value) :replace
+      (= :add value) :add
+      (and (map? value) (contains? lane-combines (:combine value))) (:combine value)
+      (and (map? value) (nil? (:combine value))) :replace
+      :else (fail "a synth parameter lane is not supported"
                   (assoc context :lane lane
-                         :supported (vec (sort lane-modes)))))))
+                         :supported (into (sorted-set :replace :add)))))))
 
 (def runtime-parameters
   "The names the runtime itself supplies (`DECISIONS.md` D35), each with the
@@ -284,8 +288,10 @@
               (fail "a synth parameter step must be positive"
                     (assoc context :step (:step declaration))))]
       (cond-> {:name name :scope scope :default default :curve curve
+               ;; `:lane-mode` is the `:combine` axis when a curve is carried,
+               ;; else nil; `:lane?` is its boolean shadow.
                :lane-mode lane-mode
-               :lane? (not= :scalar lane-mode)}
+               :lane? (some? lane-mode)}
         minimum (assoc :min minimum)
         maximum (assoc :max maximum)
         enum (assoc :enum enum)
@@ -419,18 +425,19 @@
             (fail "synth runtime lanes must be a map"
                   {:runtime-lanes runtime-lanes}))
         runtime-lanes (reduce-kv
-                       (fn [result name mode]
+                       (fn [result name lane]
                          (let [name (parameter-name name)]
                            (when-not (contains? runtime-parameter-names name)
                              (fail (str "a synth runtime lane must name a runtime"
                                         " parameter")
                                    {:runtime-lane name
                                     :supported (vec (sort runtime-parameter-names))}))
-                           (when-not (contains? lane-modes mode)
-                             (fail "a synth runtime lane mode is not supported"
-                                   {:runtime-lane name :lane mode
-                                    :supported (vec (sort lane-modes))}))
-                           (assoc result name mode)))
+                           (let [combine (lane-mode lane nil nil {:runtime-lane name})]
+                             (when-not combine
+                               (fail (str "a synth runtime lane must carry a"
+                                          " per-frame curve")
+                                     {:runtime-lane name :lane lane}))
+                             (assoc result name combine))))
                        {}
                        (or runtime-lanes {}))]
     {:id (:id description)
@@ -587,26 +594,27 @@
 (defn control-bindings
   "How each control a description names is bound (N5).
 
-  A parameter's `:lane` mode *is* its binding; a parameter declared `:scope
+  A parameter's `:lane` axis *is* its binding; a parameter declared `:scope
   :shared` binds to the pool-wide region (a shared region is float-only, so an
   integer-valued control stays a scalar); `:runtime-lanes` adds the runtime names
   that carry a curve. Only declared names appear -- every other control is a
   plain block-rate scalar."
   [description]
   (let [description (normalize-description description)
-        ;; A per-frame binding names which region its curve lives in and whether
-        ;; it replaces the scalar or adds to it (`:combine`).
-        frame-axis (fn [scope mode]
+        ;; A per-frame binding names which region its curve lives in (the
+        ;; parameter's `:scope`) and whether it replaces the scalar or adds to it
+        ;; (`:lane-mode`, already normalized to the `:combine` axis).
+        frame-axis (fn [scope combine]
                      {:scope (if (= :shared scope) :pool :voice)
                       :rate :frame
-                      :combine (if (= :additive-lane mode) :add :replace)})]
+                      :combine combine})]
     (into {}
           (concat
            (keep (fn [[name declaration]]
-                   (let [mode (:lane-mode declaration)]
+                   (let [combine (:lane-mode declaration)]
                      (cond
-                       (not= :scalar mode)
-                       [name (frame-axis (:scope declaration) mode)]
+                       (some? combine)
+                       [name (frame-axis (:scope declaration) combine)]
 
                        (and (= :shared (:scope declaration))
                             (nil? (:enum declaration)))
@@ -614,7 +622,7 @@
 
                        :else nil)))
                  (:parameters description))
-           (map (fn [[name mode]] [name (frame-axis :per-voice mode)])
+           (map (fn [[name combine]] [name (frame-axis :per-voice combine)])
                 (:runtime-lanes description))))))
 
 (defn runtime-config
