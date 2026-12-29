@@ -46,21 +46,24 @@ edits a smaller tree.
 - N14 — clean up `omkamra.dsp.library.*`; move proof definitions into a `.cljc`
   fixture namespace registered in `harness/equivalence.cljs`.
 
-### P3 — Facade, dynamic source & defining forms (single tree-wide pass)
+### P3 — Facade, dynamic source & defining forms *(N1–N3 done; N7 open)*
 
-- N1 — unified `:namespaces` injection for dynamic source.
-- N2 — `library-registry` as a standard namespace bundle; simplify `registry.cljc`.
-- N3 — unify `dsp.clj` + `dsp.cljs` into `dsp.cljc`.
+- N1 — unified `:namespaces` injection for dynamic source. *(done)*
+- N2 — `library-registry` as a standard namespace bundle; simplify `registry.cljc`. *(done)*
+- N3 — unify `dsp.clj` + `dsp.cljs` into `dsp.cljc`. *(done)*
 - N7 — standardize defining forms so the options map precedes params/fields;
-  update `capture.cljc`, `sci.cljc`, the clj-kondo hook, and all callers.
+  update `capture.cljc`, `sci.cljc`, the clj-kondo hook, and all callers. *(open)*
 
-### P4 — Orthogonalization
+### P4 — Orthogonalization *(open)*
 
 - N5 — factor `:control-bindings` into `{:scope :rate :combine}`.
 - N17 — factor voice mode into `:mode` / `:held-notes` / `:retrigger?`.
 
-### P5 — Docs & full gate
+### P5 — Docs & full gate *(partly done)*
 
-- Regenerate `docs/omkamra/dsp/20261023-mvp/LIBRARY.md`.
-- Rebuild the three Shadow builds.
-- Run `omkamra.dsp.tests.suite/run-all!` and hold every acceptance criterion.
+- `LIBRARY.md` regenerated after each library change; regenerate again if N5/N7/N17
+  touch the library.
+- The three Shadow builds were compiled after P3 and are warning-free; recompile
+  after any further change.
+- `omkamra.dsp.tests.suite/run-all!` was green after P3 (JVM 411/0, page 77/77,
+  JS 54/54, Wasm 54/54, parity 353/0); run it again after N5/N7/N17.

@@ -38,26 +38,26 @@
 
 #?(:clj
    (do
-(clojure.core/defn- macro-source
-  [form]
-  (capture/source-of form (ns-name *ns*)))
+     (clojure.core/defn- macro-source
+       [form]
+       (capture/source-of form (ns-name *ns*)))
 
-(clojure.core/defn- var-symbol
-  [v]
-  (symbol (str (-> v meta :ns ns-name)) (str (-> v meta :name))))
+     (clojure.core/defn- var-symbol
+       [v]
+       (symbol (str (-> v meta :ns ns-name)) (str (-> v meta :name))))
 
-(clojure.core/defn- macro-aliases
-  [ns]
-  (into {} (map (clojure.core/fn [[alias target]] [alias (ns-name target)])) (ns-aliases ns)))
+     (clojure.core/defn- macro-aliases
+       [ns]
+       (into {} (map (clojure.core/fn [[alias target]] [alias (ns-name target)])) (ns-aliases ns)))
 
-(clojure.core/defn- macro-refers
-  [ns]
-  (into {}
-        (keep (clojure.core/fn [[reference v]]
-                (let [target-ns (-> v meta :ns ns-name)]
-                  (when-not (= 'clojure.core target-ns)
-                    [reference (var-symbol v)]))))
-        (ns-refers ns)))
+     (clojure.core/defn- macro-refers
+       [ns]
+       (into {}
+             (keep (clojure.core/fn [[reference v]]
+                     (let [target-ns (-> v meta :ns ns-name)]
+                       (when-not (= 'clojure.core target-ns)
+                         [reference (var-symbol v)]))))
+             (ns-refers ns)))
 
 ;; Under ClojureScript macroexpansion the definition site is not the JVM's
 ;; `*ns*`: the ClojureScript compiler passes the caller's namespace analysis in
@@ -65,32 +65,32 @@
 ;; static `.cljs`/`.cljc` definition needs (N1). `dsp.clj` does not require
 ;; `cljs.*`; it reads the maps the analyzer already built.
 
-(clojure.core/defn- cljs-capture-site
-  [ns-map]
-  (let [aliases (into {}
-                      (remove (clojure.core/fn [[alias target]]
-                                (or (= alias target)
-                                    (not (symbol? target)))))
-                      (:requires ns-map))
-        refers (into {}
-                     (keep (clojure.core/fn [[reference lib]]
-                             (when (and (symbol? reference)
-                                        (symbol? lib)
-                                        (not (contains? #{'cljs.core 'clojure.core} lib)))
-                               [reference (symbol (str lib) (str reference))])))
-                     (:uses ns-map))]
-    [(:name ns-map) aliases refers]))
+     (clojure.core/defn- cljs-capture-site
+       [ns-map]
+       (let [aliases (into {}
+                           (remove (clojure.core/fn [[alias target]]
+                                     (or (= alias target)
+                                         (not (symbol? target)))))
+                           (:requires ns-map))
+             refers (into {}
+                          (keep (clojure.core/fn [[reference lib]]
+                                  (when (and (symbol? reference)
+                                             (symbol? lib)
+                                             (not (contains? #{'cljs.core 'clojure.core} lib)))
+                                    [reference (symbol (str lib) (str reference))])))
+                          (:uses ns-map))]
+         [(:name ns-map) aliases refers]))
 
-(clojure.core/defn- capture-site
-  "The definition site's namespace, aliases and refers: the ClojureScript
+     (clojure.core/defn- capture-site
+       "The definition site's namespace, aliases and refers: the ClojureScript
   analyzer's `&env` when present, otherwise the JVM's own `*ns*`."
-  [env]
-  (if-let [ns-map (:ns env)]
-    (cljs-capture-site ns-map)
-    [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)]))
+       [env]
+       (if-let [ns-map (:ns env)]
+         (cljs-capture-site ns-map)
+         [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)]))
 
-(clojure.core/defn- capture-definition-form
-  "The macro's expansion for a captured definition: its quoted descriptor, or —
+     (clojure.core/defn- capture-definition-form
+       "The macro's expansion for a captured definition: its quoted descriptor, or —
   when it references external definitions — one that names them in
   `:dsp/dependencies`.
 
@@ -98,27 +98,27 @@
   live. In ClojureScript it is the namespace-qualified variable itself, which is
   also what makes the compiler include the namespace and report a missing
   require or a misspelling."
-  [env descriptor]
-  (let [dependencies (linker/external-dependencies descriptor)]
-    (if (empty? dependencies)
-      (list 'quote descriptor)
-      (let [cljs? (boolean (:ns env))
-            entries (into (array-map)
-                          (map (clojure.core/fn [[id reference]]
-                                 [(list 'quote id)
-                                  (if cljs? reference (list 'var reference))]))
-                          dependencies)]
-        (list 'assoc
-              (list 'quote descriptor)
-              :dsp/dependencies
-              entries)))))
+       [env descriptor]
+       (let [dependencies (linker/external-dependencies descriptor)]
+         (if (empty? dependencies)
+           (list 'quote descriptor)
+           (let [cljs? (boolean (:ns env))
+                 entries (into (array-map)
+                               (map (clojure.core/fn [[id reference]]
+                                      [(list 'quote id)
+                                       (if cljs? reference (list 'var reference))]))
+                               dependencies)]
+             (list 'assoc
+                   (list 'quote descriptor)
+                   :dsp/dependencies
+                   entries)))))
 
-(clojure.core/defn- macro-fail
-  [message form path data]
-  (capture/fail message (macro-source form) form path data))
+     (clojure.core/defn- macro-fail
+       [message form path data]
+       (capture/fail message (macro-source form) form path data))
 
-(clojure.core/defmacro defn
-  "Capture a DSP function definition as a descriptor.
+     (clojure.core/defmacro defn
+       "Capture a DSP function definition as a descriptor.
 
   The shorthand form is:
 
@@ -146,19 +146,19 @@
 
   Both forms capture source data; DSP bodies are never executed as ordinary
   Clojure expressions during definition or compilation."
-  [name & args]
-  (when-not (capture/valid-definition-name? name)
-    (macro-fail "dsp/defn name must be a non-blank symbol"
-                &form [:name] {:name name}))
-  (let [[ns-name aliases refers] (capture-site &env)]
-    (list 'def name
-          (capture-definition-form
-           &env
-           (capture/capture-function "dsp/defn" name &form ns-name
-                                     aliases refers args)))))
+       [name & args]
+       (when-not (capture/valid-definition-name? name)
+         (macro-fail "dsp/defn name must be a non-blank symbol"
+                     &form [:name] {:name name}))
+       (let [[ns-name aliases refers] (capture-site &env)]
+         (list 'def name
+               (capture-definition-form
+                &env
+                (capture/capture-function "dsp/defn" name &form ns-name
+                                          aliases refers args)))))
 
-(clojure.core/defmacro fn
-  "Capture an anonymous DSP definition as a value.
+     (clojure.core/defmacro fn
+       "Capture an anonymous DSP definition as a value.
 
   `dsp/fn` is to `dsp/defn` what `clojure.core/fn` is to `defn`: it captures the
   same descriptor but returns it as a value instead of binding a Var, so a
@@ -180,15 +180,15 @@
     (def clipper
       (-> (dsp/fn [sample] {:inline true} (max -1.0 (min 1.0 sample)))
           (unison {:count 3})))"
-  [& args]
-  (let [[ns-name aliases refers] (capture-site &env)]
-    (capture-definition-form
-     &env
-     (capture/capture-function "dsp/fn" (gensym "dsp-fn-") &form ns-name
-                               aliases refers args))))
+       [& args]
+       (let [[ns-name aliases refers] (capture-site &env)]
+         (capture-definition-form
+          &env
+          (capture/capture-function "dsp/fn" (gensym "dsp-fn-") &form ns-name
+                                    aliases refers args))))
 
-(clojure.core/defmacro defstruct
-  "Capture a DSP state-record shape as data bound to a Var.
+     (clojure.core/defmacro defstruct
+       "Capture a DSP state-record shape as data bound to a Var.
 
   Like `dsp/defn`, the shape takes a name followed by a body whose definitions
   and options are embedded DSP data rather than executable Clojure:
@@ -205,16 +205,16 @@
   biquad-state}`; the linker resolves the reference using the declaring
   namespace and inlines the fields. The description is portable data so a
   browser compiler can read the same forms."
-  [name params & body]
-  (when-not (capture/valid-definition-name? name)
-    (macro-fail "dsp/defstruct name must be a non-blank symbol"
-                &form [:name] {:name name}))
-  (let [[ns-name] (capture-site &env)]
-    (list 'def name
-          (list 'quote (capture/capture-struct name &form ns-name params body)))))
+       [name params & body]
+       (when-not (capture/valid-definition-name? name)
+         (macro-fail "dsp/defstruct name must be a non-blank symbol"
+                     &form [:name] {:name name}))
+       (let [[ns-name] (capture-site &env)]
+         (list 'def name
+               (list 'quote (capture/capture-struct name &form ns-name params body)))))
 
-(clojure.core/defmacro def
-  "Bind `name` to a DSP definition produced by a transformer.
+     (clojure.core/defmacro def
+       "Bind `name` to a DSP definition produced by a transformer.
 
   `dsp/defn` captures a definition from a source form; `dsp/def` takes an
   ordinary Clojure expression whose *value* is already a definition, so derived
@@ -227,19 +227,18 @@
   The Var holds the descriptor and is resolvable by the linker exactly like a
   `dsp/defn` Var. `:name` and `:source` are stamped here, so a transformer does
   not need to know where it is being defined."
-  [name definition]
-  (when-not (capture/valid-definition-name? name)
-    (macro-fail "dsp/def name must be a non-blank symbol"
-                &form [:name] {:name name}))
-  (let [[ns-name] (capture-site &env)
-        source (capture/source-of &form ns-name)]
-    `(~'def ~name
-            (let [definition# ~definition]
-              (when-not (and (map? definition#) (= :function (:dsp/kind definition#)))
-                (throw (ex-info "dsp/def expects a DSP definition value"
-                                {:name '~name :definition definition#})))
-              (assoc definition# :name '~name :source (quote ~source))))))
-))
+       [name definition]
+       (when-not (capture/valid-definition-name? name)
+         (macro-fail "dsp/def name must be a non-blank symbol"
+                     &form [:name] {:name name}))
+       (let [[ns-name] (capture-site &env)
+             source (capture/source-of &form ns-name)]
+         `(~'def ~name
+                 (let [definition# ~definition]
+                   (when-not (and (map? definition#) (= :function (:dsp/kind definition#)))
+                     (throw (ex-info "dsp/def expects a DSP definition value"
+                                     {:name '~name :definition definition#})))
+                   (assoc definition# :name '~name :source (quote ~source))))))))
 
 ;; The instance lifecycle is platform-neutral in shape but spelled differently:
 ;; the JVM re-exports the *same* Var through `defalias`, so `dsp/process!` keeps

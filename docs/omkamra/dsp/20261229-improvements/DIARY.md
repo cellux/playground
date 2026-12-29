@@ -82,3 +82,48 @@ Verification: JVM suite **411 tests, 3567 assertions, 0 failures**;
 Verification: JVM suite **411 tests, 0 failures**; all three Shadow builds
 (`:omkamra.dsp.harness.testbed` 196 files, `:omkamra.dsp.pool-worklet`,
 `:omkamra.dsp.worker`) compile with **0 warnings**.
+
+## HANDOFF
+
+**State.** P1, P2, and N1–N3 of P3 are done; the full gate
+(`omkamra.dsp.tests.suite/run-all!`) is green: JVM 411 tests / 0 failures, page
+77/77, JS 54/54, Wasm 54/54, parity 353 cases / 0 gaps, coverage total. All three
+Shadow builds compile warning-free. The work is committed at **`2c32c6c`**.
+
+**Open: N7, N5, N17** — in the plan's order N7 is the defining-form rewrite, then
+N5/N17. They were not started because each is large and tree-wide, and a partial
+attempt would leave the (now verified) tree broken. Start from `2c32c6c`.
+
+- **N7 (defining forms).** `capture/capture-function` currently parses
+  `doc? [{spec} | [params]] {opts}? body`; the target is `doc? {opts}? [params]
+  body` with `:params` never inside the spec map. Change `capture-function`,
+  `capture-struct` (`[name & args]`), `dsp.cljc`'s `defstruct` macro and the SCI
+  `defstruct` bootstrap, and `.clj-kondo/hooks/dsp.clj`. Then rewrite every
+  caller. An inventory script (`/tmp/analyze.py` in the session) classifies the
+  shapes: ~52 `defn` forms carry a spec map with `:params`, and the post-vector
+  options map appears on the order of dozens more; `dsp/defstruct` has 9 forms.
+  `rewrite-clj` is on the classpath and is the safe way to rewrite without losing
+  comments. The JVM suite plus the gate are the check; `cljfmt` restores
+  indentation.
+- **N5 (control bindings).** Replace the flat `:mode` enum with
+  `{:scope :rate :combine}` axes (defaults `:voice :block :replace`), mapping the
+  four legacy modes as the plan says. Touch `descriptor.cljc` (`ControlBinding`,
+  `normalize-control-binding`, new predicates), `ir/lowering.cljc`
+  (`control-binding`, `binding-sources`, lane/shared layout, `:required?`),
+  `synth.cljc` (`lane-mode`, `binding-plan` and its `:shared-plan` rule),
+  `combinators/poly`, `synth/bundle.cljc`, and the tests/fixtures. The clean way
+  to keep churn down is to accept the legacy keyword in
+  `normalize-control-binding` while normalizing to the axes.
+- **N17 (voice modes).** `synth.cljc` exposes `:mode` `#{:poly :mono}` plus
+  `:held-notes` (0 disables the stack; default 0 for `:poly`, 8 for `:mono`) and
+  `:retrigger?`; map `:legato`/`:retrigger` as the plan says. `synth/pool.cljc`
+  reads `synth/mode-codes` and dispatches on `mode-poly`/`mode-mono`; the stack
+  dispatch (`stack-note-on!`/`stack-note-off!`) becomes `stack?`-gated, with
+  `retrigger?` supplying the boolean the old `:legato`/`:retrigger` codes did.
+  Update `normalize-description`, `runtime-config`, and the tests in
+  `tests/synth.clj`.
+
+**Checks in use.** `clj-kondo --lint src/omkamra/dsp --cache false` and
+`cljfmt check src/omkamra/dsp`; the dev JVM's `omkamra.dev.tools/reload`,
+`shadow.cljs.devtools.server/start!` + `shadow.cljs.devtools.api/compile`, and
+`omkamra.dsp.tests.suite/run-all!`.
