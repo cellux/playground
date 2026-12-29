@@ -108,25 +108,46 @@ Verification: full gate green — JVM **411 tests / 0 failures**, page **77/77**
 JS **54/54**, Wasm **54/54**, shared **1/1**, parity **353 cases / 0 gaps**;
 `clj-kondo` and `cljfmt` clean; all three Shadow builds compile with 0 warnings.
 
+## 2026-12-29 — P4 part 1 (N5)
+
+A control binding is now the three orthogonal axes plus the fused-entry slice:
+`:scope` (`:voice` | `:pool`), `:rate` (`:block` | `:frame`), `:combine`
+(`:replace` | `:add`), and the optional `:lane`/`:slot`. The historical mode
+keyword and `{:mode …}` map are still accepted *inputs* and are folded onto the
+axes by `normalize-control-binding`, so existing fixtures and external callers
+keep working while the canonical value downstream is orthogonal.
+
+- `descriptor.cljc` gains `ControlBindingAxes`; `normalize-control-binding`
+  maps the shorthands (`:scalar`/`:lane`/`:additive-lane`/`:shared`) and passes a
+  canonical axes map through.
+- `ir/lowering.cljc` reads the axes (`frame-binding?`/`pool-binding?`/
+  `lane-binding?`/`shared-binding?`/`scalar-binding?`/`add-binding?`);
+  `binding-sources` is the sum of a `{:kind :scalar}` and/or a region; `:shared`
+  entries carry `:required? false` for a `:combine :add` binding. New validation:
+  `:combine :add` requires `:rate :frame`, and `:rate :frame` requires `:float`.
+- `combinators/poly` expands a `:voice`/`:frame` control per slot and rejects a
+  `:scope :pool` control in `:per-slot`.
+- `synth.cljc`'s `control-bindings` emits the axes, and `binding-plan` filters
+  `:shared-plan` to `:required?` controls, so a `:combine :add` shared control is
+  not written as a shared *parameter*. `synth/bundle.cljc`'s per-slot lane
+  detection reads the axes too.
+- New tests cover the four axes spellings, the newly expressible
+  `{:scope :pool :rate :frame :combine :add}` (scalar + optional pool region), a
+  `:pool`/`:block` scalar broadcast, and the two refusals.
+
+Verification: full gate green — JVM **413 tests / 0 failures**, page **77/77**,
+JS **54/54**, Wasm **54/54**, shared **1/1**, parity **353 cases / 0 gaps**.
+
 ## HANDOFF
 
-**State.** P1–P3 (N1–N4, N6–N16, N18, N19) are done; the full gate
-(`omkamra.dsp.tests.suite/run-all!`) is green: JVM 411 tests / 0 failures, page
+**State.** P1–P4/N5 (N1–N5, N6–N16, N18, N19) are done; the full gate
+(`omkamra.dsp.tests.suite/run-all!`) is green: JVM 413 tests / 0 failures, page
 77/77, JS 54/54, Wasm 54/54, parity 353 cases / 0 gaps, coverage total. All three
-Shadow builds compile warning-free. P1+P2 are committed at **`2c32c6c`**; N7
-follows it.
+Shadow builds compile warning-free. P1+P2 are committed at **`2c32c6c`**, N7 at
+its own commit, N5 follows.
 
-**Open: N5, N17** — the two orthogonalizations. Start from the N7 commit.
+**Open: N17** — the last item, voice modes.
 
-- **N5 (control bindings).** Replace the flat `:mode` enum with
-  `{:scope :rate :combine}` axes (defaults `:voice :block :replace`), mapping the
-  four legacy modes as the plan says. Touch `descriptor.cljc` (`ControlBinding`,
-  `normalize-control-binding`, new predicates), `ir/lowering.cljc`
-  (`control-binding`, `binding-sources`, lane/shared layout, `:required?`),
-  `synth.cljc` (`lane-mode`, `binding-plan` and its `:shared-plan` rule),
-  `combinators/poly`, `synth/bundle.cljc`, and the tests/fixtures. The clean way
-  to keep churn down is to accept the legacy keyword in
-  `normalize-control-binding` while normalizing to the axes.
 - **N17 (voice modes).** `synth.cljc` exposes `:mode` `#{:poly :mono}` plus
   `:held-notes` (0 disables the stack; default 0 for `:poly`, 8 for `:mono`) and
   `:retrigger?`; map `:legato`/`:retrigger` as the plan says. `synth/pool.cljc`

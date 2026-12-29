@@ -512,20 +512,28 @@
            (mapv (fn [control]
                    (let [control-name (name (:name control))
                          parameter (get bindings control-name (keyword control-name))
-                         declaration (get declared parameter)]
-                     (cond
-                       (and declaration (= :per-voice (:scope declaration)))
-                       (fail (str "a DSP shared control must bind to a :shared"
-                                  " parameter")
-                             {:control control-name :parameter parameter})
+                         declaration (get declared parameter)
+                         ;; A `:combine :add` shared control is optional: the
+                         ;; scalar alone stands when a host never writes the
+                         ;; region, so it is not a shared *parameter* the pool
+                         ;; writes (`set-shared-parameter!` would then sum the
+                         ;; value with itself).
+                         required? (not (false? (:required? control)))]
+                     (assoc
+                      (cond
+                        (and declaration (= :per-voice (:scope declaration)))
+                        (fail (str "a DSP shared control must bind to a :shared"
+                                   " parameter")
+                              {:control control-name :parameter parameter})
 
-                       declaration
-                       {:control control-name :parameter parameter}
+                        declaration
+                        {:control control-name :parameter parameter}
 
-                       :else
-                       {:control control-name :parameter parameter
-                        :inferred {:name parameter :scope :shared :curve :linear
-                                   :lane-mode :scalar :default 0.0}})))
+                        :else
+                        {:control control-name :parameter parameter
+                         :inferred {:name parameter :scope :shared :curve :linear
+                                    :lane-mode :scalar :default 0.0}})
+                      :required? required?)))
                  shared-controls)
            parameters (reduce (fn [acc {:keys [parameter inferred]}]
                                 (if inferred (assoc acc parameter inferred) acc))
@@ -551,13 +559,14 @@
         :per-voice-parameters per-voice-parameters
         :shared-parameters shared-parameters
         :plan plan
-        :shared-plan (mapv (fn [entry]
-                             (assoc entry
-                                    :storage
-                                    {:kind :shared
-                                     :index (long (get sh-index
-                                                       (:parameter entry)))}))
-                           shared-resolved)}))))
+        :shared-plan (->> shared-resolved
+                          (filter :required?)
+                          (mapv (fn [entry]
+                                  (assoc entry
+                                         :storage
+                                         {:kind :shared
+                                          :index (long (get sh-index
+                                                            (:parameter entry)))}))))}))))
 
 (defn control-plan
   "The ordered control plan for `description`, given the ABI's `controls`.
@@ -570,27 +579,36 @@
    (:plan (binding-plan description controls shared-controls))))
 
 (defn control-bindings
-  "How each control a description names is bound (N7).
+  "How each control a description names is bound (N5).
 
-  A parameter's `:lane` mode *is* its binding; a `:scope :shared` parameter with
-  no lane reads the pool-wide `:shared` region, unless it is an enum (a shared
-  region is float-only, so an integer-valued control stays a scalar);
-  `:runtime-lanes` adds the runtime names that carry a curve. Only declared names
-  appear -- every other control is a plain block-rate scalar."
+  A parameter's `:lane` mode *is* its binding; a parameter declared `:scope
+  :shared` binds to the pool-wide region (a shared region is float-only, so an
+  integer-valued control stays a scalar); `:runtime-lanes` adds the runtime names
+  that carry a curve. Only declared names appear -- every other control is a
+  plain block-rate scalar."
   [description]
-  (let [description (normalize-description description)]
+  (let [description (normalize-description description)
+        ;; A per-frame binding names which region its curve lives in and whether
+        ;; it replaces the scalar or adds to it (`:combine`).
+        frame-axis (fn [scope mode]
+                     {:scope (if (= :shared scope) :pool :voice)
+                      :rate :frame
+                      :combine (if (= :additive-lane mode) :add :replace)})]
     (into {}
           (concat
            (keep (fn [[name declaration]]
                    (let [mode (:lane-mode declaration)]
                      (cond
-                       (not= :scalar mode) [name {:mode mode}]
+                       (not= :scalar mode)
+                       [name (frame-axis (:scope declaration) mode)]
+
                        (and (= :shared (:scope declaration))
                             (nil? (:enum declaration)))
-                       [name {:mode :shared}]
+                       [name {:scope :pool :rate :frame :combine :replace}]
+
                        :else nil)))
                  (:parameters description))
-           (map (fn [[name mode]] [name {:mode mode}])
+           (map (fn [[name mode]] [name (frame-axis :per-voice mode)])
                 (:runtime-lanes description))))))
 
 (defn runtime-config

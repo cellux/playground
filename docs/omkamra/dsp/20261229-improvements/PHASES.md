@@ -54,9 +54,9 @@ edits a smaller tree.
 - N7 — standardize defining forms so the options map precedes params/fields;
   update `capture.cljc`, `sci.cljc`, the clj-kondo hook, and all callers. *(done)*
 
-### P4 — Orthogonalization *(open)*
+### P4 — Orthogonalization *(N5 done; N17 open)*
 
-- N5 — factor `:control-bindings` into `{:scope :rate :combine}`.
+- N5 — factor `:control-bindings` into `{:scope :rate :combine}`. *(done)*
 - N17 — factor voice mode into `:mode` / `:held-notes` / `:retrigger?`.
 
 ### P5 — Docs & full gate *(partly done)*

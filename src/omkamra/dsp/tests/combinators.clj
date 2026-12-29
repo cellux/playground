@@ -194,7 +194,7 @@
   ;; The interface of a polyphonic voice is the voice's interface with the
   ;; per-slot controls expanded, so how each control is bound has to travel with
   ;; the name: a shared control that arrived as an ordinary scalar, or a lane that
-  ;; lost its slice, would make a fused voice a different voice (N7, D50, D52).
+  ;; lost its slice, would make a fused voice a different voice (N5, D50, D52).
   (testing "a shared control cannot be expanded per slot"
     (is (thrown? clojure.lang.ExceptionInfo
                  (comb/poly (deref #'fixtures/shared-gain)
@@ -203,12 +203,14 @@
   (testing "a lane belongs to the control, so every slot names the one lane"
     ;; A per-slot control is expanded, but its lane is not: the slots read one base
     ;; lane, each from its own slice of the region, so the expanded copies all
-    ;; name the lane the voice carries (N7, F4).
+    ;; name the lane the voice carries (N5, F4).
     (let [fused (comb/poly (deref #'fixtures/lane-on-frequency)
                            {:count 2 :per-slot [:frequency]})]
       (is (= '[frequency_0 frequency_1] (mapv :name (get-in fused [:process :controls]))))
-      (is (= '{frequency_0 {:mode :additive-lane :lane frequency :slot 0}
-               frequency_1 {:mode :additive-lane :lane frequency :slot 1}}
+      (is (= '{frequency_0 {:scope :voice :rate :frame :combine :add
+                            :lane frequency :slot 0}
+               frequency_1 {:scope :voice :rate :frame :combine :add
+                            :lane frequency :slot 1}}
              (get-in fused [:options :control-bindings]))
           "both slots read the one lane the voice carries")))
   (testing "and an undeclared control is still just a name"

@@ -190,19 +190,32 @@
    [:buffers {:optional true} [:vector BufferSource]]
    [:lifecycle {:optional true} Lifecycle]])
 
-;; How a control is *bound* is a compile-time decision (N7), not a DSP fact: a
-;; control's `:process` declaration stays pure math, and the caller says how its
-;; value reaches the instance. `:scalar` is a block-rate parameter; `:lane`
-;; replaces it with a per-frame curve; `:additive-lane` keeps the scalar and adds
-;; an optional curve, summed before the body reads the control; `:shared` reads
-;; the one pool-wide region. The map form carries the lane a fused entry's slot
-;; reads and which slice of it (`F4`), so a per-slot control names one lane.
+;; How a control is *bound* is a compile-time decision (N5/N7), not a DSP fact:
+;; a control's `:process` declaration stays pure math, and the caller says how its
+;; value reaches the instance. A binding is three orthogonal axes:
+;;
+;;   :scope   :voice (this voice's region) | :pool (the one pool-wide region)
+;;   :rate    :block (one value per block)  | :frame (one value per frame)
+;;   :combine :replace (the region replaces the scalar) | :add (scalar + region)
+;;
+;; plus the lane a fused entry's slot reads and which slice of it (`F4`). The four
+;; historical modes are the shorthand keywords below; `normalize-control-binding`
+;; folds either spelling onto the axes.
+(def ^:private ControlBindingAxes
+  (into [:map {:closed true}]
+        [[:scope [:enum :voice :pool]]
+         [:rate [:enum :block :frame]]
+         [:combine [:enum :replace :add]]
+         [:lane {:optional true} Name]
+         [:slot {:optional true} nat-int?]]))
+
 (def ^:private ControlBindingMode
   [:enum :scalar :lane :additive-lane :shared])
 
 (def ^:private ControlBinding
   [:or
    ControlBindingMode
+   ControlBindingAxes
    [:map {:closed true}
     [:mode ControlBindingMode]
     [:lane {:optional true} Name]
@@ -214,7 +227,9 @@
    [:entry {:optional true} [:enum :function :process]]
    [:precision {:optional true} [:enum :f32 :f64]]
    [:channels {:optional true} int?]
-   ;; `{control (:scalar | :lane | :additive-lane | :shared) | {:mode ...}}`.
+   ;; `{control {:scope :voice | :pool, :rate :block | :frame,
+   ;;            :combine :replace | :add, :lane?, :slot?}}`, or one of the
+   ;; shorthand keywords `:scalar`/`:lane`/`:additive-lane`/`:shared`.
    ;; Only meaningful for `:entry :process`.
    [:control-bindings {:optional true} [:map-of Name ControlBinding]]
    ;; Reject an unbounded loop or a dynamic array/state index at compile time
@@ -973,15 +988,32 @@
   [name]
   (if (keyword? name) (symbol (clojure.core/name name)) name))
 
-(defn normalize-control-binding
-  "A control binding as a map with a mode, so every consumer reads one shape.
+(def ^:private legacy-binding-axes
+  "The axes each historical shorthand mode stands for (N5)."
+  {:scalar        {:scope :voice :rate :block :combine :replace}
+   :lane          {:scope :voice :rate :frame :combine :replace}
+   :additive-lane {:scope :voice :rate :frame :combine :add}
+   :shared        {:scope :pool  :rate :frame :combine :replace}})
 
-  A bare mode keyword names the control's own lane, in slice 0."
+(defn normalize-control-binding
+  "A control binding as the orthogonal axes, so every consumer reads one shape.
+
+  Accepts the canonical `{:scope :rate :combine :lane? :slot?}` map as well as the
+  historical shorthand — a bare mode keyword (`:scalar`, `:lane`,
+  `:additive-lane`, `:shared`) or a `{:mode … :lane … :slot …}` map — and folds
+  both onto the axes. A bare mode keyword names the control's own lane, in slice
+  0."
   [binding]
-  (let [[mode binding] (if (map? binding) [(:mode binding) binding] [binding {}])]
-    (cond-> {:mode mode}
-      (:lane binding) (assoc :lane (control-name (:lane binding)))
-      (contains? binding :slot) (assoc :slot (long (:slot binding))))))
+  (let [base (cond
+               (keyword? binding) (get legacy-binding-axes binding)
+               (contains? binding :mode)
+               (merge (get legacy-binding-axes (:mode binding))
+                      (select-keys binding [:lane :slot]))
+               :else binding)
+        axes (merge {:scope :voice :rate :block :combine :replace} base)]
+    (cond-> (select-keys axes [:scope :rate :combine])
+      (:lane axes) (assoc :lane (control-name (:lane axes)))
+      (some? (:slot axes)) (assoc :slot (long (:slot axes))))))
 
 (defn normalize-control-bindings
   "Normalize a `:control-bindings` option, keyed by control symbol.

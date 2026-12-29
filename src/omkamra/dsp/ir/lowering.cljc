@@ -2696,34 +2696,53 @@
           buffers)))
 
 (defn- control-binding
-  "How one control reaches the instance (N7).
+  "How one control reaches the instance (N5).
 
-  The mode is a compile-time decision the caller makes with `:control-bindings`;
-  a control with no binding is an ordinary block-rate scalar."
+  The binding is a compile-time decision the caller makes with
+  `:control-bindings`; a control with no binding is an ordinary block-rate
+  scalar in this voice."
   [control control-bindings]
   (or (get control-bindings (:name control))
-      {:mode :scalar}))
+      {:scope :voice :rate :block :combine :replace}))
 
-(defn- lane-mode?
+(defn- frame-binding? [binding] (= :frame (:rate binding)))
+(defn- pool-binding? [binding] (= :pool (:scope binding)))
+(defn- add-binding? [binding] (= :add (:combine binding)))
+
+(defn- lane-binding?
+  "A `:voice`/`:frame` binding reads a per-voice lane curve."
   [binding]
-  (contains? #{:lane :additive-lane} (:mode binding)))
+  (and (frame-binding? binding) (not (pool-binding? binding))))
+
+(defn- shared-binding?
+  "A `:pool`/`:frame` binding reads the one pool-wide shared region."
+  [binding]
+  (and (frame-binding? binding) (pool-binding? binding)))
+
+(defn- scalar-binding?
+  "Whether the control keeps an ABI scalar: a block-rate binding always does; a
+  per-frame one keeps it only to sum it with the region (`:combine :add`)."
+  [binding]
+  (or (not (frame-binding? binding)) (add-binding? binding)))
 
 (defn- binding-sources
   "The per-frame reads a bound control's value is the sum of.
 
   One source per way the value arrives: `{:kind :scalar}` is the block-rate
   parameter, `{:kind :lane :offset ...}` a slice of the lane region, and
-  `{:kind :shared :offset ...}` a slice of the pool-wide region. A `:lane`
-  control has the lane alone (it has no scalar parameter at all), an
-  `:additive-lane` control the scalar *and* the lane, and a `:scalar` or
-  `:shared` control exactly one. Keeping them as data is what lets a single
-  binding expression serve every mode: it is the sum of its sources."
+  `{:kind :shared :offset ...}` a slice of the pool-wide region. `:rate :block`
+  is the scalar alone; a `:combine :replace` frame binding is the region alone
+  (it has no scalar parameter at all); a `:combine :add` frame binding is the
+  scalar *and* the region. Keeping them as data is what lets a single binding
+  expression serve every combination: it is the sum of its sources."
   [binding lane-offset shared-index]
-  (case (:mode binding)
-    :scalar [{:kind :scalar}]
-    :lane [{:kind :lane :offset lane-offset}]
-    :additive-lane [{:kind :scalar} {:kind :lane :offset lane-offset}]
-    :shared [{:kind :shared :offset shared-index}]))
+  (let [region (when (frame-binding? binding)
+                 (if (pool-binding? binding)
+                   {:kind :shared :offset shared-index}
+                   {:kind :lane :offset lane-offset}))]
+    (cond-> []
+      (scalar-binding? binding) (conj {:kind :scalar})
+      region (conj region))))
 
 (defn- sum-expression
   "Fold a control's source expressions into one value, left to right."
@@ -2737,15 +2756,15 @@
 (defn- process-bindings
   "The entry process's control bindings, its lane/shared layout, and its ABI info.
 
-  How a control is bound is a compile-time decision (N7): the `:control-bindings`
-  option says each control is a block-rate `:scalar` (the default), a per-frame
-  `:lane` curve, a scalar plus an optional `:additive-lane` curve, or one
-  pool-wide `:shared` value. A value is the *sum of its sources*: a `:lane` leaves
-  the scalar control list entirely and its name names the lane read; an
-  `:additive-lane` keeps its scalar and sums the curve into it; a `:shared` reads
-  the one region the pool owns. A lane belongs to a *control*, so a fused entry's
-  expanded slots name one base lane and read it from their own slice (F4), which
-  is what the binding's `:lane` and `:slot` say."
+  How a control is bound is a compile-time decision (N5): the `:control-bindings`
+  option gives each control a `:scope` (`:voice` or `:pool`), a `:rate` (`:block`
+  or `:frame`), and a `:combine` (`:replace` or `:add`), defaulting to an
+  ordinary block-rate scalar in this voice. A value is the *sum of its sources*:
+  a `:combine :replace` frame binding leaves the scalar control list entirely and
+  its name names the region read; a `:combine :add` keeps its scalar and sums the
+  region into it; `:rate :block` never has a region. A voice lane belongs to a
+  *control*, so a fused entry's expanded slots name one base lane and read it
+  from their own slice (F4), which is what the binding's `:lane` and `:slot` say."
   [definition state-bindings frame-capacity input-channels control-bindings]
   (let [process (:process definition)
         input? (process-input? definition)
@@ -2780,14 +2799,20 @@
                            (if (and from-control (not= :float from-control))
                              from-control
                              from-params)))
-        ;; A binding may only name a control of *this* process, and a lane or a
-        ;; shared value must be a float: both regions are float-only.
+        ;; A binding may only name a control of *this* process; `:combine :add`
+        ;; needs a per-frame region to add to; and a per-frame lane or shared
+        ;; value must be a float, because both regions are float-only.
         _ (doseq [[name binding] control-bindings]
             (when-not (get by-name name)
               (fail "DSP control binding names an unknown control"
                     {:name (:name definition) :control name
                      :controls (vec (map :name declared))}))
-            (when (or (lane-mode? binding) (= :shared (:mode binding)))
+            (when (and (add-binding? binding) (not (frame-binding? binding)))
+              (fail "a DSP control binding may only :combine :add with :rate :frame"
+                    {:name (:name definition) :control name
+                     :scope (:scope binding) :rate (:rate binding)
+                     :combine (:combine binding)}))
+            (when (frame-binding? binding)
               (let [type (effective-type name)]
                 (when-not (= :float type)
                   (fail "DSP lane and shared controls must have type :float"
@@ -2795,12 +2820,13 @@
                          :type type})))))
         ;; One lane region: one slice of `frame-capacity` frames per *base* lane
         ;; name, however many per-slot controls read it. A base lane is named by
-        ;; the first control that reads it; `:lane` makes the region required, an
-        ;; `:additive-lane` leaves it optional (an untouched lane reads zero).
+        ;; the first control that reads it; `:combine :replace` makes the region
+        ;; required, `:combine :add` leaves it optional (an untouched lane reads
+        ;; zero).
         base-lane (fn [control binding] (or (:lane binding) (:name control)))
         lanes (reduce (fn [acc {:keys [name] :as control}]
                         (let [binding (get modes name)]
-                          (if-not (lane-mode? binding)
+                          (if-not (lane-binding? binding)
                             acc
                             (let [base (base-lane control binding)
                                   index (first (keep-indexed
@@ -2808,15 +2834,15 @@
                                                   (when (= base (:name lane)) index))
                                                 acc))]
                               (if (some? index)
-                                (update-in acc [index :required?] #(or % (= :lane (:mode binding))))
+                                (update-in acc [index :required?] #(or % (not (add-binding? binding))))
                                 (conj acc (cond-> {:name base :type :float
-                                                   :required? (= :lane (:mode binding))})))))))
+                                                   :required? (not (add-binding? binding))})))))))
                       []
                       declared)
         lane-count (count lanes)
         lane-index (zipmap (map :name lanes) (range))
         shared-names (vec (keep (fn [control]
-                                  (when (= :shared (:mode (get modes (:name control))))
+                                  (when (shared-binding? (get modes (:name control)))
                                     (:name control)))
                                 declared))
         shared-index (zipmap shared-names (range))
@@ -2839,13 +2865,13 @@
                                               type (effective-type name)
                                               sources (binding-sources
                                                        binding
-                                                       (when (lane-mode? binding)
+                                                       (when (lane-binding? binding)
                                                          (lane-offset control binding))
                                                        (get shared-index name))]
                                           (when (seq sources)
                                             [name
                                              {:name name :type type :kind :buffer
-                                              :required? (= :lane (:mode binding))
+                                              :required? (not (add-binding? binding))
                                               :expression (sum-expression
                                                            (map #(source-expression name type %)
                                                                 sources))}]))))
@@ -2861,15 +2887,14 @@
                                ;; (e.g. :int) types the local, since the shorthand
                                ;; parameter list can only express :float.
                                (and type (not= :float type)) (assoc :type type))))
-                         (remove #(contains? #{:lane :shared}
-                                             (:mode (get modes (:name %))))
+                         (remove #(not (scalar-binding? (get modes (:name %))))
                                  declared))
                    (vec (rest (:params definition))))
         lane-slots (long (max 1 (inc (long (reduce max
                                                    0
                                                    (map #(long (or (:slot (val %)) 0))
                                                         (filter (fn [[_ binding]]
-                                                                  (lane-mode? binding))
+                                                                  (lane-binding? binding))
                                                                 modes)))))))
         frames {:name 'frames :type :int}
         sample-rate {:name 'sample-rate :type :float}
@@ -2908,8 +2933,13 @@
      :frames frames
      :sample-rate sample-rate
      :lanes lanes
-     :shared (mapv #(assoc % :required? true)
-                   (keep by-name shared-names))
+     ;; A shared control is required unless it merely adds to a scalar
+     ;; (`:combine :add`), in which case an untouched region reads zero and the
+     ;; scalar alone stands.
+     :shared (mapv (fn [name]
+                     (assoc (by-name name)
+                            :required? (not (add-binding? (get modes name)))))
+                   shared-names)
      :lane-slots lane-slots
      :bindings (into
                 (if-not input?

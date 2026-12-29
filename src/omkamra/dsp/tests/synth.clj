@@ -1838,14 +1838,14 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest a-description-derives-how-its-controls-are-bound
-  ;; How a control is bound is a compile-time decision (N7), and a synth
+  ;; How a control is bound is a compile-time decision (N5), and a synth
   ;; description is where a patch makes it: a parameter's `:lane` mode, a
   ;; `:scope :shared` parameter, and a `:runtime-lanes` name. Only declared
   ;; names appear -- every other control is a plain block-rate scalar.
-  (is (= {:cutoff {:mode :lane}
-          :tilt {:mode :additive-lane}
-          :pool-gain {:mode :shared}
-          :bend {:mode :additive-lane}}
+  (is (= {:cutoff {:scope :voice :rate :frame :combine :replace}
+          :tilt {:scope :voice :rate :frame :combine :add}
+          :pool-gain {:scope :pool :rate :frame :combine :replace}
+          :bend {:scope :voice :rate :frame :combine :add}}
          (synth/control-bindings
           {:id :bindings
            :voice {:definition 'omkamra.dsp.examples.demo-synth/voice}
@@ -1880,7 +1880,61 @@
     (is (= {:controls 1 :lanes 0 :shared 0} (shape :scalar)))
     (is (= {:controls 0 :lanes 1 :shared 0} (shape :lane)))
     (is (= {:controls 1 :lanes 1 :shared 0} (shape :additive-lane)))
-    (is (= {:controls 0 :lanes 0 :shared 1} (shape :shared)))))
+    (is (= {:controls 0 :lanes 0 :shared 1} (shape :shared)))
+    (testing "the orthogonal axes spell the same four bindings (N5)"
+      (is (= {:controls 1 :lanes 0 :shared 0}
+             (shape {:scope :voice :rate :block :combine :replace})))
+      (is (= {:controls 0 :lanes 1 :shared 0}
+             (shape {:scope :voice :rate :frame :combine :replace})))
+      (is (= {:controls 1 :lanes 1 :shared 0}
+             (shape {:scope :voice :rate :frame :combine :add})))
+      (is (= {:controls 0 :lanes 0 :shared 1}
+             (shape {:scope :pool :rate :frame :combine :replace})))
+      (is (= {:controls 1 :lanes 0 :shared 0}
+             (shape {:scope :pool :rate :block :combine :replace}))
+          "a pool block-rate binding is a scalar broadcast, not a region"))))
+
+(deftest a-binding-can-add-a-pool-wide-frame-region
+  ;; N5 makes a combination newly expressible: a scalar control *and* a
+  ;; pool-wide per-frame region summed into it. The ABI carries the control once
+  ;; as a scalar and once as a `:shared` region, and the region is optional --
+  ;; `:required? false` -- so `set-shared-parameter!` never writes it and doubles
+  ;; the scalar.
+  (let [voice (dsp/fn
+                {:process {:controls [{:name amount}]}} [sample amount]
+                (* sample amount))
+        abi (:abi (dsp/compile voice
+                               {:target :interpreter :entry :process
+                                :control-bindings
+                                {'amount {:scope :pool :rate :frame
+                                          :combine :add}}}))]
+    (is (= '[amount] (mapv :name (:controls abi)))
+        "the scalar argument stays")
+    (is (= [] (mapv :name (:lanes abi)))
+        "the region is pool-wide, not per voice")
+    (is (= '[amount] (mapv :name (:shared abi))))
+    (is (false? (:required? (first (:shared abi))))
+        "an additive region is optional")))
+
+(deftest binding-axes-are-validated
+  ;; N5 refuses a binding whose axes cannot mean anything: only a per-frame
+  ;; region can be added to a scalar, and a per-frame control must be `:float`.
+  (let [voice (dsp/fn {:process {:controls [{:name amount}]}} [sample amount]
+                (* sample amount))
+        compile (fn [binding]
+                  (dsp/compile voice
+                               {:target :interpreter :entry :process
+                                :control-bindings {'amount binding}}))
+        refused? (fn [binding]
+                   (try (compile binding) false
+                        (catch clojure.lang.ExceptionInfo e
+                          (= :invalid-definition (:dsp/error (ex-data e))))))]
+    (is (refused? {:scope :voice :rate :block :combine :add})
+        "`:combine :add` needs a per-frame region")
+    (is (refused? {:scope :pool :rate :block :combine :add})
+        "and `:add` on a pool scalar is refused too")
+    (is (some? (compile {:scope :voice :rate :block :combine :replace}))
+        "a block-rate replace binding is an ordinary scalar")))
 
 (dsp/defn description-bound-voice
   "A plain voice with no bindings of its own, so a *description* is the only

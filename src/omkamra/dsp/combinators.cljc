@@ -467,9 +467,9 @@
       (throw (ex-info "poly needs a generator voice (`:input false`)"
                       {:voice (graph/definition-id voice)})))
     (let [per-slot (set (map control-name per-slot))
-          ;; A binding may be a bare mode keyword or a keyword-keyed map, and
-          ;; `poly` reads a binding's `:mode`, so both are folded to the
-          ;; normalized shape first (N7).
+          ;; A binding may be a shorthand keyword or a keyword-keyed map, and
+          ;; `poly` reads a binding's axes, so both are folded to the normalized
+          ;; shape first (N5).
           control-bindings (descriptor/normalize-control-bindings control-bindings)
           declared-bindings (descriptor/normalize-control-bindings
                              (get-in voice [:options :control-bindings]))
@@ -487,7 +487,7 @@
                     (or (get control-bindings param)
                         (get declared-bindings param)))
           _ (doseq [param slot-params]
-              (when (= :shared (:mode (binding param)))
+              (when (= :pool (:scope (binding param)))
                 (throw (ex-info (str "poly cannot expand a shared control per"
                                      " slot: it is one region for the whole"
                                      " process")
@@ -526,7 +526,8 @@
                            (keep (fn [param]
                                    (when-let [b (binding param)]
                                      (let [name (symbol (str (name param) "_" slot))]
-                                       (if (contains? #{:lane :additive-lane} (:mode b))
+                                       (if (and (= :frame (:rate b))
+                                                (not= :pool (:scope b)))
                                          [name (assoc b
                                                       :lane (or (:lane b) param)
                                                       :slot slot)]

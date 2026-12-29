@@ -125,10 +125,10 @@
   (let [abi (:abi artifact)
         lanes (:lanes abi)]
     (when (and (some :required? lanes) (nil? (:lanes context)))
-      ;; A process with a mandatory (`:lane`) lane has no valid block without
-      ;; its region, so say that here rather than letting a backend report an
-      ;; unknown buffer. An `:additive-lane` lane is optional: an absent region is
-      ;; built zeroed, so it reads as "no automation" and the scalar stands.
+      ;; A process with a mandatory (`:combine :replace`) lane has no valid block
+      ;; without its region, so say that here rather than letting a backend report
+      ;; an unknown buffer. A `:combine :add` lane is optional: an absent region
+      ;; is built zeroed, so it reads as "no automation" and the scalar stands.
       (throw (ex-info "this DSP process declares per-frame lanes"
                       {:lanes (mapv :name lanes)})))
     (cond

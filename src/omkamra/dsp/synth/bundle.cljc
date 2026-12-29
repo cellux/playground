@@ -149,8 +149,13 @@
                     (let [scope (fn [control]
                                   (:scope (get (:parameters normalized)
                                                (keyword (name control)))))
+                          ;; A `:lane` binding is a `:voice`/`:frame` one that
+                          ;; replaces its scalar (`:combine :replace`), so it has
+                          ;; no plan entry and must be expanded from here.
                           lane-only (keep (fn [[control binding]]
-                                            (when (and (= :lane (:mode binding))
+                                            (when (and (= :voice (:scope binding))
+                                                       (= :frame (:rate binding))
+                                                       (not= :add (:combine binding))
                                                        (not= :shared (scope control)))
                                               (keyword (name control))))
                                           bindings)]
