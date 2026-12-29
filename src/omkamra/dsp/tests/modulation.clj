@@ -188,8 +188,8 @@
           controls-seq)))
 
 (deftest the-kernel-reducer-carries-the-modulation-into-the-kernel
-  (let [voice (dsp/fn [cutoff]
-                {:process {:input false :controls [{:name cutoff}]}}
+  (let [voice (dsp/fn
+                {:process {:input false :controls [{:name cutoff}]}} [cutoff]
                 cutoff)
         derived ((modulation/kernel-reducer
                   [{:from :velocity :to :cutoff :depth 2.0}]
@@ -209,9 +209,9 @@
             (str "on " target))))))
 
 (deftest the-kernel-reducer-computes-a-chain-in-topological-order
-  (let [voice (dsp/fn [a b c]
+  (let [voice (dsp/fn
                 {:process {:input false
-                           :controls [{:name a} {:name b} {:name c}]}}
+                           :controls [{:name a} {:name b} {:name c}]}} [a b c]
                 c)
         matrix [{:from :a :to :b :depth 2.0}
                 {:from :b :to :c :depth 3.0}]
@@ -228,8 +228,8 @@
             (str "on " target))))))
 
 (deftest the-kernel-reducer-reads-a-delayed-source-from-an-earlier-frame
-  (let [voice (dsp/fn [a b]
-                {:process {:input false :controls [{:name a} {:name b}]}}
+  (let [voice (dsp/fn
+                {:process {:input false :controls [{:name a} {:name b}]}} [a b]
                 b)
         derived ((modulation/kernel-reducer
                   [{:from :a :to :b :depth 1.0 :delay 1}]
@@ -244,8 +244,8 @@
             (str "on " target))))))
 
 (deftest the-kernel-reducer-refuses-a-target-the-voice-does-not-read
-  (let [voice (dsp/fn [cutoff]
-                {:process {:input false :controls [{:name cutoff}]}}
+  (let [voice (dsp/fn
+                {:process {:input false :controls [{:name cutoff}]}} [cutoff]
                 cutoff)]
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo

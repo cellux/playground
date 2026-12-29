@@ -11,17 +11,16 @@
 ;; One-pole smoothing: approach `target` with the exponential coefficient for
 ;; `time` seconds. Returns the new value, so smoothings can be chained.
 (dsp/defn smoothing
-  [sample target time]
   {:state [{:name y
             :init 0.0
             :next (+ y (* (adsr-coefficient time sample-rate) (- target y)))}]
    :process {:controls [{:name target} {:name time}]}}
+  [sample target time]
   (+ y (* (adsr-coefficient time sample-rate) (- target y))))
 
 ;; Slew limiting: move toward `target` by at most `rate` units per second, so a
 ;; step input becomes a ramp of a bounded slope.
 (dsp/defn slew-limit
-  [sample target rate]
   {:state [{:name y
             :init 0.0
             :next (let [step (* rate (/ 1.0 sample-rate))
@@ -32,6 +31,7 @@
                         (- y step)
                         target)))}]
    :process {:controls [{:name target} {:name rate}]}}
+  [sample target rate]
   (let [step (* rate (/ 1.0 sample-rate))
         delta (- target y)]
     (if (> delta step)

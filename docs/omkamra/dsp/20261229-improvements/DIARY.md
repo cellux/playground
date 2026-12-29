@@ -83,28 +83,41 @@ Verification: JVM suite **411 tests, 0 failures**; all three Shadow builds
 (`:omkamra.dsp.harness.testbed` 196 files, `:omkamra.dsp.pool-worklet`,
 `:omkamra.dsp.worker`) compile with **0 warnings**.
 
+## 2026-12-29 — P3 part 2 (N7)
+
+All three defining forms now put the optional docstring and options map before
+the params/fields vector: `(dsp/defn name doc? opts? [params] body…)`,
+`(dsp/fn doc? opts? [params] body…)`, `(dsp/defstruct name doc? opts?
+[fields])`. The `{:params …}` replacement-map shape and the post-vector options
+map are gone. Typed parameters stay inside `[params]` as `{:name x :type :int}`.
+
+- `capture.cljc` parses the new order and gains `param-name`/`valid-param?`;
+  `capture-struct` takes `args`.
+- `dsp.cljc`'s `defstruct` macro is `[name & args]`; `sci.cljc`'s bootstrap
+  `defstruct` likewise. `defn`/`fn` signatures were already variadic.
+- `.clj-kondo/hooks/dsp.clj` has a `split-header` that knows the new order; the
+  options map is now included in `references-node` (so `:struct`/`:next`
+  references mark imports used) and `dsp-fn` no longer assumes a leading name.
+- The four non-trivial inline source strings in `harness/source_cases.cljc` and
+  the map-spec `box-body` case in `tests/source_reader.clj` were updated.
+- The ~21 files of call sites were rewritten with a `rewrite-clj` postwalk that
+  swaps the two header nodes in place, preserving surrounding newlines so the
+  diff is mostly a two-line move per definition. `cljfmt` cleaned the rest.
+
+Verification: full gate green — JVM **411 tests / 0 failures**, page **77/77**,
+JS **54/54**, Wasm **54/54**, shared **1/1**, parity **353 cases / 0 gaps**;
+`clj-kondo` and `cljfmt` clean; all three Shadow builds compile with 0 warnings.
+
 ## HANDOFF
 
-**State.** P1, P2, and N1–N3 of P3 are done; the full gate
+**State.** P1–P3 (N1–N4, N6–N16, N18, N19) are done; the full gate
 (`omkamra.dsp.tests.suite/run-all!`) is green: JVM 411 tests / 0 failures, page
 77/77, JS 54/54, Wasm 54/54, parity 353 cases / 0 gaps, coverage total. All three
-Shadow builds compile warning-free. The work is committed at **`2c32c6c`**.
+Shadow builds compile warning-free. P1+P2 are committed at **`2c32c6c`**; N7
+follows it.
 
-**Open: N7, N5, N17** — in the plan's order N7 is the defining-form rewrite, then
-N5/N17. They were not started because each is large and tree-wide, and a partial
-attempt would leave the (now verified) tree broken. Start from `2c32c6c`.
+**Open: N5, N17** — the two orthogonalizations. Start from the N7 commit.
 
-- **N7 (defining forms).** `capture/capture-function` currently parses
-  `doc? [{spec} | [params]] {opts}? body`; the target is `doc? {opts}? [params]
-  body` with `:params` never inside the spec map. Change `capture-function`,
-  `capture-struct` (`[name & args]`), `dsp.cljc`'s `defstruct` macro and the SCI
-  `defstruct` bootstrap, and `.clj-kondo/hooks/dsp.clj`. Then rewrite every
-  caller. An inventory script (`/tmp/analyze.py` in the session) classifies the
-  shapes: ~52 `defn` forms carry a spec map with `:params`, and the post-vector
-  options map appears on the order of dozens more; `dsp/defstruct` has 9 forms.
-  `rewrite-clj` is on the classpath and is the safe way to rewrite without losing
-  comments. The JVM suite plus the gate are the check; `cljfmt` restores
-  indentation.
 - **N5 (control bindings).** Replace the flat `:mode` enum with
   `{:scope :rate :combine}` axes (defaults `:voice :block :replace`), mapping the
   four legacy modes as the plan says. Touch `descriptor.cljc` (`ControlBinding`,

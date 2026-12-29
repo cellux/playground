@@ -130,12 +130,14 @@
       (buffer-store :output 0 0 sample)
       (buffer-store :output 1 0 sample))
 
-  A descriptor map may precede the body, for parameters that are not `:float`:
+  An options map may precede the params vector (N7), for parameters that are not
+  `:float` or for a non-default return type; typed parameters travel inside the
+  vector as maps:
 
     (dsp/defn gain
-      {:params [{:name sample :type :float}
-                {:name amount :type :float}]
-       :return-type :float}
+      {:return-type :float}
+      [{:name sample :type :float}
+       {:name amount :type :float}]
       (* sample amount))
 
   A definition asks to be **copied into its call sites** rather than called with
@@ -190,28 +192,29 @@
      (clojure.core/defmacro defstruct
        "Capture a DSP state-record shape as data bound to a Var.
 
-  Like `dsp/defn`, the shape takes a name followed by a body whose definitions
-  and options are embedded DSP data rather than executable Clojure:
+  Like `dsp/defn`, the shape takes a name followed by a docstring and options map
+  (both optional), then the field vector, whose definitions are embedded DSP data
+  rather than executable Clojure:
 
     (dsp/defstruct biquad-state
       [x1 x2 y1 y2])                     ; shorthand: :float fields, 0.0
 
     (dsp/defstruct biquad-state
+      {:constant true}                   ; optional options map
       [{:name x1 :type :float :init 0.0} ; explicit field descriptors
-       {:name taps :fields [{:name a} {:name b}]}]
-      {:constant true})                  ; optional options map
+       {:name taps :fields [{:name a} {:name b}]}])
 
   A process state declaration references the Var with `{:name z :struct
   biquad-state}`; the linker resolves the reference using the declaring
   namespace and inlines the fields. The description is portable data so a
   browser compiler can read the same forms."
-       [name params & body]
+       [name & args]
        (when-not (capture/valid-definition-name? name)
          (macro-fail "dsp/defstruct name must be a non-blank symbol"
                      &form [:name] {:name name}))
        (let [[ns-name] (capture-site &env)]
          (list 'def name
-               (list 'quote (capture/capture-struct name &form ns-name params body)))))
+               (list 'quote (capture/capture-struct name &form ns-name args)))))
 
      (clojure.core/defmacro def
        "Bind `name` to a DSP definition produced by a transformer.

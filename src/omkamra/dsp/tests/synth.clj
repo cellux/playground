@@ -945,14 +945,14 @@
 (dsp/defn level-voice
   "A generator whose output *is* its `level` control, so a parameter change is
   directly visible in the block and a per-voice value can be read per voice."
-  [gate note level]
   {:process {:input false}}
+  [gate note level]
   level)
 
 (dsp/defn defaulted-voice
   "A generator with a control default, so an inferred parameter inherits it."
-  [gate amount]
   {:process {:input false :controls [{:name amount :default 0.75}]}}
+  [gate amount]
   amount)
 
 (deftest a-parameter-defaults-from-its-declaration
@@ -1067,7 +1067,7 @@
 (deftest dsp-fn-is-an-anonymous-definition-value
   ;; `dsp/fn` is to `dsp/defn` what `clojure.core/fn` is to `defn`: the same
   ;; capture, returned as a value, so a definition composes with `->`.
-  (let [anonymous (dsp/fn [sample amount] {:process {:controls [{:name amount}]}}
+  (let [anonymous (dsp/fn {:process {:controls [{:name amount}]}} [sample amount]
                     (* sample amount))
         render (fn [value]
                  (let [artifact (dsp/compile value {:target :jvm :entry :process})
@@ -1086,16 +1086,16 @@
 ;; P10c: `activity` is a builtin slot the voice writes; the pool frees a released
 ;; voice when it reads <= 0. A voice that does not write it keeps until stolen.
 (dsp/defn countdown-voice
-  [gate note]
   {:process {:input false}
    :state [{:name remaining :type :int :init 3
             :next (max 0 (- remaining 1))}]}
+  [gate note]
   (do (store-special :activity (if (<= remaining 0) 0 1))
       (* gate 0.5)))
 
 (dsp/defn no-activity-voice
-  [gate note]
   {:process {:input false}}
+  [gate note]
   (* gate 0.5))
 
 (def activity-test-description
@@ -1137,10 +1137,10 @@
 ;; Declares `:activity` but writes it only when the countdown ends, so before that
 ;; the builtin slot keeps its non-zero default and the released voice stays alive.
 (dsp/defn default-activity-voice
-  [gate note]
   {:process {:input false}
    :state [{:name remaining :type :int :init 3
             :next (max 0 (- remaining 1))}]}
+  [gate note]
   (if (> remaining 0)
     (* gate 0.5)
     (do (store-special :activity 0)
@@ -1284,8 +1284,8 @@
 ;; D40/P10d: a stereo voice renders a *planar* block (two float arrays). The
 ;; pool sums voices plainly; panning is a voice-level concern, not the pool's.
 (dsp/defn stereo-gate-voice
-  [gate note]
   {:process {:input false}}
+  [gate note]
   (buffer-store :output 0 0 (* gate 0.5))
   (buffer-store :output 1 0 (* gate 0.25)))
 
@@ -1313,8 +1313,8 @@
 ;; `:detune`. A voice that binds it is host-panned; one that does not is free to
 ;; pan inside its own DSP.
 (dsp/defn pan-voice
-  [gate pan]
   {:process {:input false}}
+  [gate pan]
   (buffer-store :output 0 0 pan)
   (buffer-store :output 1 0 (* -1.0 pan)))
 
@@ -1867,8 +1867,8 @@
   ;; to drive it, no edit between them. A `:scalar` control is an argument; a
   ;; `:lane` one is a region read and leaves the argument list; an
   ;; `:additive-lane` one is both; a `:shared` one leaves the list for the pool.
-  (let [voice (dsp/fn [sample amount]
-                {:process {:controls [{:name amount}]}}
+  (let [voice (dsp/fn
+                {:process {:controls [{:name amount}]}} [sample amount]
                 (* sample amount))
         shape (fn [mode]
                 (let [abi (:abi (dsp/compile voice {:target :interpreter
@@ -1885,9 +1885,9 @@
 (dsp/defn description-bound-voice
   "A plain voice with no bindings of its own, so a *description* is the only
   place how its controls are bound can come from."
-  [cutoff tilt pool-gain]
   {:process {:input false
              :controls [{:name cutoff} {:name tilt} {:name pool-gain}]}}
+  [cutoff tilt pool-gain]
   (+ cutoff tilt pool-gain))
 
 (def description-bound-description

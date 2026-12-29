@@ -46,13 +46,13 @@ edits a smaller tree.
 - N14 — clean up `omkamra.dsp.library.*`; move proof definitions into a `.cljc`
   fixture namespace registered in `harness/equivalence.cljs`.
 
-### P3 — Facade, dynamic source & defining forms *(N1–N3 done; N7 open)*
+### P3 — Facade, dynamic source & defining forms *(done)*
 
 - N1 — unified `:namespaces` injection for dynamic source. *(done)*
 - N2 — `library-registry` as a standard namespace bundle; simplify `registry.cljc`. *(done)*
 - N3 — unify `dsp.clj` + `dsp.cljs` into `dsp.cljc`. *(done)*
 - N7 — standardize defining forms so the options map precedes params/fields;
-  update `capture.cljc`, `sci.cljc`, the clj-kondo hook, and all callers. *(open)*
+  update `capture.cljc`, `sci.cljc`, the clj-kondo hook, and all callers. *(done)*
 
 ### P4 — Orthogonalization *(open)*
 

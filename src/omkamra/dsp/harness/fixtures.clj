@@ -30,8 +30,8 @@
   A generator whose samples *are* the applied control value, so a timestamped
   control change is directly visible in the rendered output. It is the kernel
   the worker-to-worklet event-transport check renders."
-  [amount]
   {:process {:input false :controls [{:name amount}]}}
+  [amount]
   amount)
 
 (omkamra.dsp/defn follow-amount-stereo
@@ -40,8 +40,8 @@
   The stereo twin of `follow-amount`: it is the kernel a multi-channel
   event-splitting check renders, so an event that changes `amount` at frame `k`
   is visible in *both* output planes at exactly `k`."
-  [amount]
   {:process {:input false :channels 2 :controls [{:name amount}]}}
+  [amount]
   (do (buffer-store :output 0 0 amount)
       (buffer-store :output 1 0 amount)))
 
@@ -53,21 +53,21 @@
   [previous])
 
 (omkamra.dsp/defn struct-pole
-  [sample coefficient]
   {:state [{:name history :struct test-pole-state}]
    :process {:controls [{:name coefficient}]}}
+  [sample coefficient]
   (let [previous (get-field history :previous)]
     (do (set-field! history :previous (+ sample (* coefficient previous)))
         previous)))
 
 ;; A struct-level option is a default for every state slot that references it.
 (omkamra.dsp/defstruct constant-shape
-  [a]
-  {:constant true})
+  {:constant true}
+  [a])
 
 (omkamra.dsp/defn constant-shape-write
-  [sample]
   {:state [{:name z :struct constant-shape}] :process {}}
+  [sample]
   (do (set! (:a z) sample) (:a z)))
 
 (defn thread-allocation-meter
@@ -141,30 +141,30 @@
 ;; If the model looped channels, `counter` would advance once per channel; the
 ;; test asserts it advances once per frame instead.
 (omkamra.dsp/defn stereo-state-ramp
-  []
   {:process {:input false :controls []}
    :state [{:name counter :type :int :init 0
             :next (+ counter 1)}]}
+  []
   (do
     (buffer-store :output 0 0 (int->float counter))
     (buffer-store :output 1 0 (int->float (* 2 counter)))))
 
 (omkamra.dsp/defn explicit-gain
-  {:params [{:name sample :type :float}
-            {:name amount :type :float}]
-   :return-type :float
+  {:return-type :float
    :process {:input :sample
              :controls ['amount]}}
+  [{:name sample :type :float}
+   {:name amount :type :float}]
   (* sample amount))
 
 (omkamra.dsp/defn declared-native-gain
   "A definition that declares a non-default narrowing policy, which the
   interpreter cannot emit. Declaring it in the definition must count as asking
   for it."
-  {:params [{:name sample :type :float}]
-   :return-type :float
+  {:return-type :float
    :process {}
    :options {:float->int :native}}
+  [{:name sample :type :float}]
   sample)
 
 (omkamra.dsp/defn call-fixture-twice
@@ -181,50 +181,50 @@
   The entry's own state sits between the two `accumulate` partitions, so a base
   derived from the wrong index reads the *other* site's accumulator rather than
   merely something wrong, and the two storages are both in play."
-  [sample]
   {:state [{:name own :type :float :init 1.0 :next own}]}
+  [sample]
   (+ (+ own (omkamra.dsp.harness.call-fixture/accumulate sample))
      (+ (omkamra.dsp.harness.call-fixture/accumulate (* sample 0.5))
         (omkamra.dsp.harness.call-fixture/counting-bias sample))))
 
 (omkamra.dsp/defn call-fixture-nested
   "A callee that calls a stateful callee, so a method passes on a derived base."
-  [sample]
   {:state [{:name own :type :float :init 0.5 :next own}]}
+  [sample]
   (+ own (omkamra.dsp.harness.call-fixture/accumulate-twice sample)))
 
 (omkamra.dsp/defn call-fixture-int-led
   "An entry whose own int slot leaves the callee's partition four bytes into an f64
   arena (D47). `call-fixture/mixed-state` explains what that is for."
-  [sample]
   {:state [{:name ticks :type :int :init 0 :next (+ ticks 1)}]}
+  [sample]
   (+ (omkamra.dsp.harness.call-fixture/mixed-state sample 0.5)
      (int->float ticks)))
 
 (omkamra.dsp/defn call-fixture-inlined
   "A call site of an `^:inline` callee, which stays copied on every target."
-  [sample]
   {:state [{:name own :type :float :init 0.0 :next own}]}
+  [sample]
   (+ own (omkamra.dsp.harness.call-fixture/inlined-gain sample 2.0)))
 
 (omkamra.dsp/defn naive-saw
-  [sample frequency]
   {:state [{:name phase
             :init 0.0
             :next (fract (+ phase (/ frequency sample-rate)))}]}
+  [sample frequency]
   (- (* 2.0 phase) 1.0))
 
 (omkamra.dsp/defn stereo-sum
-  [sample width delay]
   {:process {:controls [{:name width} {:name delay}]}}
+  [sample width delay]
   (let [out (omkamra.dsp.library.effect/stereo-spread sample width delay)]
     (+ (nth out 0) (nth out 1))))
 
 (omkamra.dsp/defn ramp-generator
   "A generator: `:input false`, so every parameter is a control (D23)."
-  [increment]
   {:state [{:name s :type :float :init 0.0 :next (+ s increment)}]
    :process {:input false}}
+  [increment]
   s)
 
 ;; --- P9: timestamped events and block-relative scheduling -------------------
@@ -422,9 +422,9 @@
 
 (omkamra.dsp/defn lane-gain
   "Gain whose amount arrives one float per frame from a host-supplied lane."
-  [sample amount]
   {:process {:controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :lane}}}}
+  [sample amount]
   (* sample amount))
 
 (omkamra.dsp/defn lane-smoothed-gain
@@ -432,11 +432,11 @@
   per-frame lane value, so a host curve and smoothing compose. A single explicit
   state slot, not `comb/smooth`, so the fixture stays a leaf while still proving
   the composition (N9)."
-  [sample amount]
   {:state [{:name amount-ramped :type :float :init 0.0
             :next (+ amount-ramped (* (- amount amount-ramped) 0.5))}]
    :process {:controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :lane}}}}
+  [sample amount]
   (* sample amount-ramped))
 
 (omkamra.dsp/defn smoothed-amount
@@ -444,11 +444,11 @@
   is visible in the sample itself: two poles make the value move at roughly half
   speed through the first frames. The control's `:default` is the ramp's start
   and the description's parameter is its target."
-  [gate amount]
   {:state [{:name amount-ramped :type :float :init 0.0
             :next (+ amount-ramped (* (- amount amount-ramped) 0.5))}]
    :process {:input false
              :controls [{:name gate} {:name amount :default 0.0}]}}
+  [gate amount]
   amount-ramped)
 
 (def smoothed-amount-description
@@ -464,35 +464,35 @@
 
 (omkamra.dsp/defn two-lane-mix
   "Two independent lanes in one region."
-  [sample a b]
   {:process {:controls [{:name a} {:name b}]}
    :options {:control-bindings {a {:mode :lane} b {:mode :lane}}}}
+  [sample a b]
   (* sample (+ a b)))
 
 (omkamra.dsp/defn lane-carried-control
   "A control the host sets block-rate, with an *optional* per-frame lane beside
   it that the kernel composes through its control. With no
   lane data the lane reads zero, so the scalar stands unchanged."
-  [amount]
   {:process {:input false :controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :additive-lane}}}}
+  [amount]
   amount)
 
 (omkamra.dsp/defn lane-on-frequency
   "A lane beside a *runtime* control: the pool resolves `frequency` per voice, so
   its lane is per voice too (M4c)."
-  [frequency]
   {:process {:input false :controls [{:name frequency}]}
    :options {:control-bindings {frequency {:mode :additive-lane}}}}
+  [frequency]
   frequency)
 
 (omkamra.dsp/defn lane-on-bend
   "A lane beside a *per-channel* runtime control: `bend` is the pool's global
   source bank indexed by channel, so its lane is a curve per channel and each
   voice reads the curve of the channel it is on (H3)."
-  [bend]
   {:process {:input false :controls [{:name bend}]}
    :options {:control-bindings {bend {:mode :additive-lane}}}}
+  [bend]
   bend)
 
 (omkamra.dsp/defn shared-gain
@@ -500,18 +500,18 @@
   instance of the process, written once by the host rather than once per voice
   (M5). The region has the same shape as a lane region, so a host may also write
   a per-frame global curve."
-  [amount]
   {:process {:input false :controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :shared}}}}
+  [amount]
   (+ amount 1.0))
 
 (omkamra.dsp/defn lane-only-automation
   "A control that exists *only* as a lane: the ABI reports it under `:lanes` and
   not among the scalar controls, so a host's parameter declaration is the only
   thing that says whose curve it is."
-  [amount]
   {:process {:input false :controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :lane}}}}
+  [amount]
   (* 2.0 amount))
 
 (omkamra.dsp/defn gated-lane-only
@@ -519,10 +519,10 @@
   build tell its slots apart at all (F4). The automation has no scalar and is
   hoisted, so nothing about the *control* distinguishes one slot from another:
   the only thing that can is which slice of the lane region a call site reads."
-  [gate amount]
   {:process {:input false
              :controls [{:name gate} {:name amount}]}
    :options {:control-bindings {amount {:mode :lane}}}}
+  [gate amount]
   (* 2.0 amount))
 
 (def gated-lane-only-description
@@ -540,10 +540,10 @@
   slot, so each slot has its own scalar, while the lane is one lane the slots read
   from their own slices (F4). The `gate` is also what `guard` latches on, so the
   voice has state of its own to fuse with."
-  [gate amount]
   {:process {:input false
              :controls [{:name gate} {:name amount}]}
    :options {:control-bindings {amount {:mode :additive-lane}}}}
+  [gate amount]
   amount)
 
 (def gated-lane-carried-description
@@ -559,8 +559,8 @@
   "A voice whose whole output *is* its gate, so it renders exactly 1.0 for every
   frame it sounds. A post-mix stage's gain is then the output itself, which is
   what makes the chain's per-frame delivery legible in the samples (H2)."
-  [gate]
   {:process {:input false :controls [{:name gate}]}}
+  [gate]
   gate)
 
 (def bus-lane-description
@@ -577,9 +577,9 @@
   as a block-rate scalar: one region for the whole instrument, so a global curve
   reaches the chain's one instance without a per-channel write (M5,
   one level up from the voices)."
-  [sample amount]
   {:process {:controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :shared}}}}
+  [sample amount]
   (* sample amount))
 
 (def bus-lane-instrument
@@ -605,8 +605,8 @@
   that instantiated the module and never ran `reset` would render the state as
   zero -- which is `CURRENT_STATUS.md` bug 2. The voice renders exactly 1.0, so the
   samples are 1.25 for a correctly seeded stage."
-  [sample]
   {:state [{:name base :type :float :init 0.25 :next base}]}
+  [sample]
   (+ sample base))
 
 (def bus-initial-instrument
@@ -629,9 +629,9 @@
   "A stereo voice whose two channels are distinct and known: `[gate, 2*gate]`
   while it sounds. Two different signals are what a cross-channel stage has to
   mix, and what a per-channel bus could never see together (N2)."
-  [gate]
   {:process {:input false :controls [{:name gate}]}
    :return-type [:tuple 2 :float]}
+  [gate]
   [gate (* 2.0 gate)])
 
 (def stereo-unity-description
@@ -650,9 +650,9 @@
   Its signal is a `[:tuple 2 :float]`, so it takes the frame whole rather than as
   two independent channels -- which is exactly what a dual-mono bus cannot do.
   A tuple parameter is declared in the map-spec form, not the shorthand (N6)."
-  {:params [{:name frame :type [:tuple 2 :float]} {:name cross :type :float}]
-   :return-type [:tuple 2 :float]
+  {:return-type [:tuple 2 :float]
    :process {:controls [{:name cross}]}}
+  [{:name frame :type [:tuple 2 :float]} {:name cross :type :float}]
   (let [[left right] frame]
     [(+ (* (- 1.0 cross) left) (* cross right))
      (+ (* cross left) (* (- 1.0 cross) right))]))
@@ -669,9 +669,9 @@
   `spread` 0 is mono in both channels and 1 is anti-phase, so the stage *widens*
   a mono pool into a stereo output -- a widening no dual-mono bus has a place
   for, because a per-channel bus is handed one channel in and returns one out."
-  [sample spread]
   {:return-type [:tuple 2 :float]
    :process {:controls [{:name spread}]}}
+  [sample spread]
   [sample (* (- 1.0 (* 2.0 spread)) sample)])
 
 (def widen-description
@@ -715,9 +715,9 @@
   On a stereo bus it is *lifted*: one call site per channel, each with its own
   state partition. Two channels that shared one partition would show a single
   running total instead of two (N2)."
-  [sample]
   {:state [{:name total :type :float :init 0.0
             :next (+ total sample)}]}
+  [sample]
   total)
 
 (def lift-bus-instrument
@@ -738,11 +738,11 @@
   the right passes through, so one channel goes non-finite and the other stays
   finite. It is the fixture for the bus's one-decision containment policy: a
   per-channel bus would leave the healthy channel carrying the poison (N2)."
-  {:params [{:name frame :type [:tuple 2 :float]}]
-   :return-type [:tuple 2 :float]
+  {:return-type [:tuple 2 :float]
    :process {:controls []}
    :state [{:name runaway :type :float :init 1.0e30
             :next (* runaway runaway)}]}
+  [{:name frame :type [:tuple 2 :float]}]
   [(+ (nth frame 0) runaway) (nth frame 1)])
 
 (def stereo-runaway-instrument
@@ -754,9 +754,9 @@
   "A post-mix stage whose state squares itself every frame, so a few frames take
   it past the f32 and f64 ranges. It is the fixture for the bus's non-finite
   policy: under `:reset` the whole bus is re-seeded and the block counted (N2)."
-  [sample]
   {:state [{:name runaway :type :float :init 1.0e30
             :next (* runaway runaway)}]}
+  [sample]
   (+ sample runaway))
 
 (def bus-runaway-description
@@ -776,8 +776,8 @@
   "A voice with *no state at all*: it renders the note it was started on, scaled
   by its velocity, so a fused pool of them is legible in the samples and there is
   nothing a slot's reset could restore (H4)."
-  [note velocity]
   {:process {:input false}}
+  [note velocity]
   (* note velocity))
 
 (def stateless-voice-description
@@ -794,15 +794,15 @@
   A callee has no lane region and no binding of its own (N7): the entry reads the
   lane and passes the value as an ordinary argument, so the region lives in
   exactly one place."
-  [amount]
   {:process {:input false}}
+  [amount]
   amount)
 
 (omkamra.dsp/defn lane-carrying-caller
   "Calls `lane-in-callee`, so a lane's value has to cross a call boundary."
-  [amount]
   {:process {:input false :controls [{:name amount}]}
    :options {:control-bindings {amount {:mode :additive-lane}}}}
+  [amount]
   (lane-in-callee amount))
 
 (def lane-voice-description
@@ -887,8 +887,8 @@
   qualified symbol against the aliases of the namespace that *initiates the
   link* -- here a test namespace -- so an alias that only exists in this file
   would not resolve."
-  [gate frequency attack decay sustain release]
   {:process {:input false}}
+  [gate frequency attack decay sustain release]
   (* (omkamra.dsp.library.envelope/exponential-adsr gate attack decay sustain release)
      (omkamra.dsp.library.oscillator/sine-oscillator frequency)))
 
@@ -897,8 +897,8 @@
   it. The line's buffer is a record field — scratch — and D47 keeps scratch
   inlined, so `poly` has to copy the whole line into every slot. This is the voice
   the pool's `sine-voice` measurement cannot stand in for (M6, D45)."
-  [gate frequency delay mix]
   {:process {:input false}}
+  [gate frequency delay mix]
   (let [dry (omkamra.dsp.library.oscillator/sine-oscillator frequency)
         wet (omkamra.dsp.library.delay/delay-line dry delay)]
     (* (omkamra.dsp.library.envelope/exponential-adsr gate 0.005 0.1 0.7 0.2)
@@ -937,8 +937,8 @@
   per-slot readback from a readback that returned nothing (both read 0). `poly`
   can stack it because it returns a signal rather than writing the process's
   buffers."
-  [gate frequency]
   {:process {:input false}}
+  [gate frequency]
   (let [env (omkamra.dsp.library.envelope/linear-adsr gate 0.005 0.1 0.7 0.01)]
     (do
       (store-special :activity (if (<= env 0.0) 0 1))
@@ -961,11 +961,11 @@
 ;; channels, per-frame shared state, a readable special slot, and freeing a
 ;; voice after release.
 (dsp/defn browser-stereo-voice
-  [gate]
   {:process {:input false}
    :return-type [:tuple 2 :float]
    :state [{:name phase :type :float :init 0.0
             :next (+ phase 1.0)}]}
+  [gate]
   (do
     (store-special :activity (if (<= gate 0.0) 0 1))
     [(* gate (* 0.001 phase))
@@ -983,9 +983,9 @@
   control a pool opens: the fixture for a *fused* voice whose slots `guard` may
   skip (M6b, N6). A tuple return is what lets `guard` and `poly` skip it by
   selecting zeros rather than by binding and zeroing a written region."
-  [gate]
   {:process {:input false :controls [{:name gate}]}
    :return-type [:tuple 2 :float]}
+  [gate]
   (let [sample (omkamra.dsp.library.oscillator/sine-oscillator 440.0)]
     [sample sample]))
 
@@ -1006,8 +1006,8 @@
   interpreter is exact. Like the JVM fixture it publishes `:activity` from an
   envelope with a short tail, so a readback that returned nothing would free the
   released slot a block early."
-  [gate frequency delay mix]
   {:process {:input false}}
+  [gate frequency delay mix]
   (let [envelope (omkamra.dsp.library.envelope/linear-adsr gate 0.005 0.1 0.7 0.01)
         dry (* gate frequency)
         wet (omkamra.dsp.library.delay/delay-line dry delay)]
@@ -1037,12 +1037,12 @@
 
 (dsp/defn pool-split-voice
   "A planar voice whose output follows a per-voice lane curve."
-  [gate amount]
   {:process {:input false :controls [{:name gate} {:name amount}]}
    :options {:control-bindings {amount {:mode :lane}}}
    :return-type [:tuple 2 :float]
    :state [{:name phase :type :float :init 0.0
             :next (+ phase 1.0)}]}
+  [gate amount]
   (let [gain (+ 1.0 (* 2.0 amount))]
     [(* gate gain (* 0.001 phase))
      (* gate gain (- 0.0 (* 0.001 phase)))]))
@@ -1072,7 +1072,6 @@
   plain shared control, written once for the whole pool. `phase` is per-slot
   state, so a steal that failed to reset the stolen slot would show up in the
   samples."
-  [gate voice-amount shared-amount bend shared]
   {:process {:input false
              :controls [{:name gate}
                         {:name voice-amount}
@@ -1086,6 +1085,7 @@
    :return-type [:tuple 2 :float]
    :state [{:name phase :type :float :init 0.0
             :next (+ phase 1.0)}]}
+  [gate voice-amount shared-amount bend shared]
   (let [gain (+ voice-amount shared-amount bend shared)]
     (do
       ;; A released voice is freed from its *own* slot's `:activity` readback,
@@ -1115,24 +1115,24 @@
 ;; so the containment policies are exercised against the same voices everywhere.
 (dsp/defn containment-runaway-voice
   "Divides a constant by the gate, so a released voice produces an infinity."
-  [gate note]
   {:process {:input false}}
+  [gate note]
   (/ 1.0 gate))
 
 (dsp/defn containment-loud-voice
   "Multiplies by a huge constant, so a held voice produces a finite runaway."
-  [gate note]
   {:process {:input false}}
+  [gate note]
   (* gate 1.0e9))
 
 (dsp/defn containment-reset-voice
   "Divides by an ascending age starting at 0, so the first block is non-finite
   and later blocks are finite; `:reset` returns the age to 0, `:sanitize` does
   not."
-  [gate note]
   {:process {:input false}
    :state [{:name age :type :int :init 0
             :next (min 2 (+ age 1))}]}
+  [gate note]
   (/ 1.0 (int->float age)))
 
 (def containment-runaway-description

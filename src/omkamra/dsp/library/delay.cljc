@@ -22,11 +22,11 @@
   frames ago; delays of 64 or more alias around the buffer, and a negative
   delay is undefined.
 "
-  [sample delay]
   {:state [{:name line
             :fields [{:name buffer :type :float :size 64}
                      {:name cursor :type :int :init 0}]}]
    :process {:controls [{:name delay}]}}
+  [sample delay]
   (let [cursor (:cursor line)]
     (do
       (aset line cursor sample)
@@ -42,12 +42,12 @@
   standard `y = a * (x - previous) + x-below`. The record owns the buffer, the
   cursor, and the previous allpass output.
 "
-  [sample delay]
   {:state [{:name line
             :fields [{:name buffer :type :float :size 64}
                      {:name cursor :type :int :init 0}
                      {:name previous :type :float :init 0.0}]}]
    :process {:controls [{:name delay}]}}
+  [sample delay]
   (let [cursor (:cursor line)]
     (do
       (aset line cursor sample)
@@ -67,8 +67,8 @@
   0 or mix 0 leaves the signal untouched. The LFO is the ordinary oscillator
   module at a low rate, so the sweep needs no machinery of its own.
 "
-  [sample rate depth mix]
   {:process {:controls [{:name rate} {:name depth} {:name mix}]}}
+  [sample rate depth mix]
   (let [d (* depth (lfo rate 2))
         wet (delay-line sample d)]
     (+ (* (- 1.0 mix) sample) (* mix wet))))
@@ -86,11 +86,11 @@
   `mix` 0 leaves the signal untouched; `feedback` 0 is a single echo, and the
   line keeps ringing after its input stops — the effect tail.
 "
-  [sample time feedback mix]
   {:state [{:name line
             :fields [{:name buffer :type :float :size 48000}
                      {:name cursor :type :int :init 0}]}]
    :process {:controls [{:name time} {:name feedback} {:name mix}]}}
+  [sample time feedback mix]
   (let [t (clamp time 0.0 47999.0)
         cursor (:cursor line)
         whole (float->int t)

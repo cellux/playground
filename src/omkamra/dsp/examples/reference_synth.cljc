@@ -64,14 +64,14 @@
   One LFO drives both vibrato (in cents, added to `detune`) and the pulse width,
   which is what makes the PWM move. `unison` detunes the whole bank, so each copy
   has its own phase, LFO, and PWM offset."
-  [note bend detune osc-mix pulse-width pwm-depth sync-mix sync-ratio
-   lfo-rate lfo-shape vibrato-depth]
   {:process {:input false
              :controls [{:name note} {:name bend} {:name detune}
                         {:name osc-mix} {:name pulse-width} {:name pwm-depth}
                         {:name sync-mix} {:name sync-ratio}
                         {:name lfo-rate} {:name lfo-shape :type :int}
                         {:name vibrato-depth}]}}
+  [note bend detune osc-mix pulse-width pwm-depth sync-mix sync-ratio
+   lfo-rate lfo-shape vibrato-depth]
   (let [vib (omkamra.dsp.library.oscillator/lfo lfo-rate lfo-shape)
         bipolar (- (* 2.0 vib) 1.0)
         frequency (omkamra.dsp.library.pitch/pitch->frequency
@@ -103,13 +103,6 @@
   The filter cutoff is clamped below a sixth of the sample rate, and the damping
   is clamped above the Chamberlin SVF's stability bound for the resulting
   cutoff, so a modulated cutoff cannot drive the filter unstable."
-  [gate note bend detune
-   osc-mix pulse-width pwm-depth sync-mix sync-ratio
-   noise-level
-   cutoff resonance filter-amount
-   attack decay sustain release
-   filter-attack filter-decay filter-sustain filter-release
-   lfo-rate lfo-shape vibrato-depth drive]
   {:process {:input false
              :controls [{:name gate} {:name note} {:name bend} {:name detune}
                         {:name osc-mix} {:name pulse-width} {:name pwm-depth}
@@ -121,6 +114,13 @@
                         {:name filter-sustain} {:name filter-release}
                         {:name lfo-rate} {:name lfo-shape :type :int}
                         {:name vibrato-depth} {:name drive}]}}
+  [gate note bend detune
+   osc-mix pulse-width pwm-depth sync-mix sync-ratio
+   noise-level
+   cutoff resonance filter-amount
+   attack decay sustain release
+   filter-attack filter-decay filter-sustain filter-release
+   lfo-rate lfo-shape vibrato-depth drive]
   (let [osc (unison-oscillator-bank
              note bend detune osc-mix pulse-width pwm-depth sync-mix sync-ratio
              lfo-rate lfo-shape vibrato-depth)
@@ -156,13 +156,6 @@
   channels. `pan` is a standard per-voice source the matrix may modulate
   (`set-pan!` is the pool's counterpart), so a voice can be placed either by the
   host or by its own DSP."
-  [gate note bend detune pan
-   osc-mix pulse-width pwm-depth sync-mix sync-ratio
-   noise-level
-   cutoff resonance filter-amount
-   attack decay sustain release
-   filter-attack filter-decay filter-sustain filter-release
-   lfo-rate lfo-shape vibrato-depth drive]
   ;; A stereo voice returns its two lanes as a tuple (N6/R7d): there is no
   ;; buffer to write, and `poly`/`guard` sum and skip it component-wise.
   {:return-type [:tuple 2 :float]
@@ -192,6 +185,13 @@
                         {:name filter-sustain} {:name filter-release}
                         {:name lfo-rate} {:name lfo-shape :type :int}
                         {:name vibrato-depth} {:name drive}]}}
+  [gate note bend detune pan
+   osc-mix pulse-width pwm-depth sync-mix sync-ratio
+   noise-level
+   cutoff resonance filter-amount
+   attack decay sustain release
+   filter-attack filter-decay filter-sustain filter-release
+   lfo-rate lfo-shape vibrato-depth drive]
   (let [pair (omkamra.dsp.library.effect/pan
               (reference-source
                gate note bend detune

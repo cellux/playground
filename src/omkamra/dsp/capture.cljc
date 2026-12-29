@@ -123,6 +123,16 @@
             (source-reader/box-entry state :next))
           states)))
 
+(defn param-name
+  "The name of a parameter: a bare symbol, or the `:name` of a typed declaration."
+  [param]
+  (if (symbol? param) param (:name param)))
+
+(defn valid-param?
+  "A parameter is a bare symbol (a `:float`) or a map naming a typed one."
+  [param]
+  (or (symbol? param) (and (map? param) (symbol? (:name param)))))
+
 (defn capture-function
   "Build a `:function` descriptor from `dsp/defn`/`dsp/fn` arguments.
 
@@ -135,36 +145,31 @@
         [doc args] (if (string? (first args))
                      [(first args) (next args)]
                      [nil args])
+        ;; The optional options map precedes the params vector (N7):
+        ;; `name doc? opts-map? [params] body…`. A typed parameter travels
+        ;; inside the vector as `{:name x :type :int}`; a bare symbol is
+        ;; `:float`.
+        [spec args] (if (map? (first args))
+                      [(first args) (next args)]
+                      [{} args])
         [params & body] args
-        ;; Two parameter shapes remain (N8): the shorthand vector and the
-        ;; map-spec. The packed `[{:params …} body]` shape is gone, so the body
-        ;; always lives in the definition form itself — which is also what
-        ;; `box-body` walks to find a *bare number* body's text (D92).
-        explicit-params? (map? params)
-        [spec body] (if explicit-params?
-                      [params body]
-                      [{:params params} body])
-        params (:params spec)
-        [options body] (if (and (not explicit-params?)
-                                (seq body)
-                                (map? (first body)))
-                         [(first body) (next body)]
-                         [{} body])
-        spec (merge spec options)
         ;; A callee asks to be copied into its call sites rather than called,
         ;; with `^:inline` metadata (on the name for `dsp/defn`, on the form for
         ;; `dsp/fn`) or an `:inline true` spec key (D47).
         inline? (boolean (or (:inline spec)
                              (:inline (meta name))
                              (:inline (meta form))))]
+    (when (contains? spec :params)
+      (fail (str label " takes its parameters as a vector after the options map")
+            source form [:params] {:name name}))
     (when-not (vector? params)
       (fail (str label " params must be a vector")
             source form [:params] {:name name :params params}))
-    (when (and (not explicit-params?) (not (every? symbol? params)))
-      (fail (str label " parameters must be symbols")
+    (when-not (every? valid-param? params)
+      (fail (str label " parameters must be symbols or maps with a :name")
             source form [:params] {:name name :params params}))
     (when-not (= (count params)
-                 (count (set (map #(if (symbol? %) % (:name %)) params))))
+                 (count (set (map param-name params))))
       (fail (str label " parameter names must be unique")
             source form [:params] {:name name :params params}))
     (when-not (pos? (count body))
@@ -202,27 +207,39 @@
         (assoc :compiler-options (:compiler-options spec))))))
 
 (defn capture-struct
-  "Build a `:struct` descriptor from `dsp/defstruct` arguments."
-  [name form ns-name params body]
+  "Build a `:struct` descriptor from `dsp/defstruct` arguments.
+
+  The shape is `name doc? opts-map? [fields]` (N7), so the options map precedes
+  the field vector. Each field is a bare symbol (a `:float` with `0.0` init) or a
+  `{:name … :type … :init …}` map."
+  [name form ns-name args]
   (let [source (source-of form ns-name)
-        [options body] (if (and (seq body) (map? (first body)))
-                         [(first body) (next body)]
-                         [{} body])]
-    (when-not (vector? params)
+        [doc args] (if (string? (first args))
+                     [(first args) (next args)]
+                     [nil args])
+        [options args] (if (map? (first args))
+                         [(first args) (next args)]
+                         [{} args])
+        [fields extra] args]
+    (when-not (vector? fields)
       (fail "dsp/defstruct requires a vector of field definitions"
-            source form [:params] {:params params}))
-    (when (seq body)
-      (fail "dsp/defstruct takes field definitions and one optional options map"
-            source form [:body] {:body body}))
+            source form [:params] {:params fields}))
+    (when (seq extra)
+      (fail "dsp/defstruct takes a field vector and one optional options map"
+            source form [:body] {:body extra}))
+    (when (contains? options :fields)
+      (fail "dsp/defstruct takes its fields as a vector, not an :fields option"
+            source form [:fields] {:name name}))
     (let [fields (mapv (fn [field]
                          (if (symbol? field)
                            {:name field :type :float :init 0.0}
                            field))
-                       params)]
-      (merge {:dsp/kind :struct
-              :name name
-              :fields fields
-              :source source}
+                       fields)]
+      (merge (cond-> {:dsp/kind :struct
+                      :name name
+                      :fields fields
+                      :source source}
+               doc (assoc :doc doc))
              options))))
 
 (defn carried-definitions

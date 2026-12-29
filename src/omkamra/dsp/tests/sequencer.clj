@@ -24,9 +24,9 @@
 (dsp/defn sequencer-voice
   "A mono, gated sine scaled by velocity, so a note's effect is audible and
   timer-visible."
-  [gate note velocity]
   {:process {:input false
              :controls [{:name gate} {:name note} {:name velocity}]}}
+  [gate note velocity]
   (* (* velocity
         (omkamra.dsp.library.envelope/linear-adsr gate 0.001 0.01 0.8 0.05))
      (omkamra.dsp.library.oscillator/sine-oscillator
@@ -149,8 +149,8 @@
 (dsp/defn shared-level-voice
   "A generator whose output is its `level` parameter, so a `:parameter` event is
   directly visible in the block."
-  [level]
   {:process {:input false}}
+  [level]
   level)
 
 (def shared-level-description
@@ -361,9 +361,9 @@
 (dsp/defn modulated-gain-voice
   "A voice whose output is its `amount` control, so the matrix's own effect is
   the samples."
-  [gate amount]
   {:process {:input false
              :controls [{:name gate} {:name amount}]}}
+  [gate amount]
   (* gate amount))
 
 (def modulated-description

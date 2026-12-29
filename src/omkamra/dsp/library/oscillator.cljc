@@ -6,12 +6,12 @@
   "Sine oscillator: `phase` advances by `frequency / sample-rate` each sample
   and wraps at 1.0, so `sin` sees an angle in turns scaled to radians.
 "
-  [frequency]
   {:state [{:name phase
             :init 0.0
             :next (let [advanced (+ phase (* frequency (/ 1.0 sample-rate)))]
                     (if (>= advanced 1.0) (- advanced 1.0) advanced))}]
    :process {:input false :controls [{:name frequency}]}}
+  [frequency]
   (sin (* 6.283185307179586 phase)))
 
 ;; --- Band-limited oscillators (PolyBLEP) ------------------------------------
@@ -39,11 +39,11 @@
   A generator (`:input false`), so it is called `(saw-oscillator frequency)`
   rather than carrying an ignored sample argument.
 "
-  [frequency]
   {:state [{:name phase
             :init 0.0
             :next (fract (+ phase (/ frequency sample-rate)))}]
    :process {:input false :controls [{:name frequency}]}}
+  [frequency]
   (let [dt (/ frequency sample-rate)]
     (- (- (* 2.0 phase) 1.0) (polyblep phase dt))))
 
@@ -51,11 +51,11 @@
   "Band-limited pulse of width `width` in (0, 1); 0.5 is a square. Two edges per
   period, so two corrections.
 "
-  [frequency width]
   {:state [{:name phase
             :init 0.0
             :next (fract (+ phase (/ frequency sample-rate)))}]
    :process {:input false :controls [{:name frequency} {:name width}]}}
+  [frequency width]
   (let [dt (/ frequency sample-rate)
         naive (if (< phase width) 1.0 -1.0)]
     (- (+ naive (polyblep phase dt))
@@ -65,8 +65,8 @@
   "A square is the half-width pulse, reached through the ordinary call
   mechanism, so it needs no state of its own.
 "
-  [frequency]
   {:process {:input false :controls [{:name frequency}]}}
+  [frequency]
   (pulse-oscillator frequency 0.5))
 
 ;; The triangle is the integral of the band-limited square, so it inherits the
@@ -85,9 +85,9 @@
   The leaky integrator removes the integral's DC and is scaled to reach +-1; the
   amplitude is a mild function of frequency (+-1.5% across 50 Hz..2 kHz) and the
   first cycle has a start-up transient, both documented rather than corrected."
-  [frequency]
   {:state [{:name s :struct triangle-state}]
    :process {:input false :controls [{:name frequency}]}}
+  [frequency]
   (let [dt (/ frequency sample-rate)
         square (- (+ (if (< (:phase s) 0.5) 1.0 -1.0)
                      (polyblep (:phase s) dt))
@@ -105,11 +105,11 @@
 ;; (`shape` 0), triangle (1), or sine (2). The same module at audio rate is an
 ;; ordinary oscillator, so it needs no separate state.
 (dsp/defn lfo
-  [frequency shape]
   {:state [{:name phase
             :init 0.0
             :next (fract (+ phase (* frequency (/ 1.0 sample-rate))))}]
    :process {:input false :controls [{:name frequency} {:name shape :type :int}]}}
+  [frequency shape]
   (if (< shape 1)
     phase
     (if (< shape 2)
@@ -129,9 +129,9 @@
   BLEP-corrected, so this is the one oscillator here that is not band-limited,
   and it aliases at high `ratio`.
 "
-  [frequency ratio]
   {:state [{:name s :struct sync-state}]
    :process {:input false :controls [{:name frequency} {:name ratio}]}}
+  [frequency ratio]
   (let [dtm (* frequency (/ 1.0 sample-rate))
         raw (+ (:master s) dtm)
         wrapped (>= raw 1.0)

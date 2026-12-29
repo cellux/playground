@@ -17,7 +17,6 @@
   Stage changes use small thresholds rather than exact equality: an
   exponential approach only reaches its target in the limit.
 "
-  [gate attack decay sustain release]
   {:state [{:name level
             :init 0.0
             :next (let [a (adsr-coefficient attack sample-rate)
@@ -39,6 +38,7 @@
                     (if (= stage 4) (if (<= level 0.001) 0 4) 4))}]
    :process {:controls [{:name attack} {:name decay}
                         {:name sustain} {:name release}]}}
+  [gate attack decay sustain release]
   level)
 
 (dsp/defn linear-step
@@ -51,13 +51,13 @@
   "Linear attack/release envelope: while the gate is above zero the level rises
   to 1 over `attack` seconds, and while it is not it falls to 0 over `release`.
 "
-  [gate attack release]
   {:state [{:name level
             :init 0.0
             :next (if (> gate 0.0)
                     (min 1.0 (+ level (linear-step attack)))
                     (max 0.0 (- level (linear-step release))))}]
    :process {:controls [{:name attack} {:name release}]}}
+  [gate attack release]
   (if (> gate 0.0)
     (min 1.0 (+ level (linear-step attack)))
     (max 0.0 (- level (linear-step release)))))
@@ -66,7 +66,6 @@
   "Linear ADSR: the same stage machine as `exponential-adsr`, but the segments
   are straight, so sustain is reached exactly rather than in the limit.
 "
-  [gate attack decay sustain release]
   {:state [{:name level
             :init 0.0
             :next (if (= stage 1)
@@ -94,4 +93,5 @@
                       4))}]
    :process {:controls [{:name attack} {:name decay}
                         {:name sustain} {:name release}]}}
+  [gate attack decay sustain release]
   level)

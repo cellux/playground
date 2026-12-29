@@ -82,8 +82,8 @@
             [omkamra.dsp.combinators :as comb]))
 
 (dsp/defn voice
-  [sample detune]
   {:process {:controls [{:name detune}]}}
+  [sample detune]
   (* sample detune))
 
 (dsp/def unison-bank
@@ -99,10 +99,10 @@
   (:require [omkamra.dsp :as dsp]))
 
 (dsp/defn one-pole
-  [sample coefficient]
   {:state [{:name previous
             :init 0.0
             :next (+ sample (* coefficient previous))}]}
+  [sample coefficient]
   (+ sample (* coefficient previous)))
 "}
    {:id :source-int
@@ -117,8 +117,8 @@
   (:require [omkamra.dsp :as dsp]))
 
 (dsp/defn counter
-  [sample]
   {:state [{:name n :type :int :init 0 :next (+ n 1)}]}
+  [sample]
   (+ sample (int->float n)))
 "}
    {:id :source-atom
@@ -136,7 +136,7 @@
   (:require [omkamra.dsp :as dsp]))
 
 (dsp/defn silence
-  [sample]
   {:state [{:name held :init 0.0 :next 0.0}]}
+  [sample]
   0.0)
 "}])

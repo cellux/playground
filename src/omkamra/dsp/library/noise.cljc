@@ -17,7 +17,6 @@
 ;; where adding or xoring a seed would skew or barely shift the top bits. The
 ;; state must never reach zero, which is xorshift's fixed point, hence `:init 1`.
 (dsp/defn white-noise
-  [seed]
   {:state [{:name x
             :type :int
             :init 1
@@ -25,6 +24,7 @@
                         b (bit-xor a (unsigned-bit-shift-right a 17))]
                     (bit-xor b (bit-shift-left b 5)))}]
    :process {:input false :controls [{:name seed :type :int}]}}
+  [seed]
   (let [r (bit-and seed 31)
         v (bit-or (bit-shift-left x r)
                   (unsigned-bit-shift-right x (- 32 r)))]
@@ -39,9 +39,9 @@
   [b0 b1 b2 b3 b4 b5 b6])
 
 (dsp/defn pink-noise
-  [seed]
   {:state [{:name s :struct pink-state}]
    :process {:input false :controls [{:name seed :type :int}]}}
+  [seed]
   (let [white (white-noise seed)]
     (do
       (set! (:b0 s) (+ (* 0.99886 (:b0 s)) (* white 0.0555179)))

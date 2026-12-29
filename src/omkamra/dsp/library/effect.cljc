@@ -9,8 +9,8 @@
 ;; target, so it needs no table or emulation. `drive` is clamped away from
 ;; zero because the normaliser would otherwise divide by it.
 (dsp/defn distortion
-  [sample drive]
   {:process {:controls [{:name drive}]}}
+  [sample drive]
   (let [d (max drive 1.0e-4)]
     (/ (tanh (* d sample)) (tanh d))))
 
@@ -20,8 +20,8 @@
   spread. Both outputs share one delay line, so they stay consistent. Returns a
   `[:tuple 2 :float]` (N11), so it is a module rather than a process entry —
   writing two channels needs a multi-channel process (`:process {:channels 2}`)."
-  [sample width delay]
   {:return-type [:tuple 2 :float]}
+  [sample width delay]
   (let [side (- (delay-line sample delay) sample)]
     [(+ sample (* width side))
      (- sample (* width side))]))
@@ -35,8 +35,8 @@
   writes the two channels (D40). Pair it with a `:pan` control (`set-pan!`) to
   let the host place a voice, or call it with a computed position to pan inside
   the DSP."
-  [sample position]
   {:return-type [:tuple 2 :float]}
+  [sample position]
   (let [t (* 0.5 (+ (clamp position -1.0 1.0) 1.0))]
     [(* sample (sqrt (- 1.0 t)))
      (* sample (sqrt t))]))

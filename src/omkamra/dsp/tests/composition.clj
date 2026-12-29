@@ -12,8 +12,8 @@
 ;; `:definitions` map is a hash-map and no longer iteration-ordered. The outer
 ;; one only wraps the inner, so it must pass its controls straight through.
 (omkamra.dsp/defn nested-inner
-  [gate note bend detune cutoff q attack decay sustain release]
   {:process {:input false}}
+  [gate note bend detune cutoff q attack decay sustain release]
   (omkamra.dsp.library.filter/biquad-multimode
    (* (omkamra.dsp.library.envelope/exponential-adsr gate attack decay sustain release)
       (omkamra.dsp.library.oscillator/saw-oscillator
@@ -21,8 +21,8 @@
    cutoff q 0))
 
 (omkamra.dsp/defn nested-outer
-  [gate note bend detune cutoff q attack decay sustain release]
   {:process {:input false}}
+  [gate note bend detune cutoff q attack decay sustain release]
   (nested-inner gate note bend detune cutoff q attack decay sustain release))
 
 (deftest nested-composition-keeps-dependency-order-past-eight-definitions
@@ -208,8 +208,8 @@
   (+ x x))
 
 (omkamra.dsp/defn stateful-argument
-  [sample]
   {:process {:controls []}}
+  [sample]
   (twice-argument (filter/one-pole sample 0.5)))
 
 (deftest a-computed-argument-is-evaluated-once
@@ -227,9 +227,9 @@
 ;; voice uses to publish a host-readable value (the builtin `activity` slot is
 ;; one such slot), instead of only computing state through `:next`.
 (omkamra.dsp/defn body-writable-state
-  [sample]
   {:state [{:name level :type :float :init 0.0}]
    :process {:controls []}}
+  [sample]
   (do (set! level (+ level 1.0))
       level))
 
@@ -251,8 +251,8 @@
 ;; the host (D39). This is the slot the voice pool reads to free a finished
 ;; voice; here the definition reads it back to prove the round trip.
 (omkamra.dsp/defn activity-slot-voice
-  [sample]
   {:process {:controls []}}
+  [sample]
   (do (store-special :activity 7)
       (int->float activity)))
 
@@ -290,8 +290,8 @@
       x))
 
 (omkamra.dsp/defn special-caller
-  []
   {:process {:input false :controls []}}
+  []
   (special-callee 0.5))
 
 (deftest a-callee-special-is-published-per-partition
@@ -314,16 +314,16 @@
 ;; needed -- the callee's buffer access lowers to state addressing relative to the
 ;; partition base it is already handed.
 (omkamra.dsp/defn region-voice
-  [gate]
   {:process {:input false :channels 2 :controls [{:name gate}]}
    :return-type :void}
+  [gate]
   (buffer-store :output 0 0 (* gate 2.0))
   (buffer-store :output 1 0 (* gate 3.0)))
 
 (omkamra.dsp/defn fused-regions
-  [g0 g1]
   {:process {:input false :channels 2 :controls [{:name g0} {:name g1}]}
    :return-type :void}
+  [g0 g1]
   (with-buffers :slot-0 (region-voice g0))
   (with-buffers :slot-1 (region-voice g1))
   (buffer-store :output 0 0 (+ (buffer-load :slot-0 0) (buffer-load :slot-1 0)))
@@ -365,9 +365,9 @@
           (str (name target) ": each region is channels * frame-stride")))))
 
 (omkamra.dsp/defn plain-region-caller
-  [g]
   {:process {:input false :channels 2 :controls [{:name g}]}
    :return-type :void}
+  [g]
   (region-voice g)
   (buffer-store :output 0 0 0.0))
 
@@ -381,25 +381,25 @@
                     {:target :interpreter :entry :process}))))
 
 (omkamra.dsp/defn two-outputs
-  [g]
   {:process {:input false :channels 2 :controls [{:name g}]
              :buffers [{:name :left :direction :output}
                        {:name :right :direction :output}]}
    :return-type :void}
+  [g]
   (buffer-store :left 0 0 g)
   (buffer-store :right 0 0 g))
 
 (omkamra.dsp/defn sugar-two-outputs
-  [g]
   {:process {:input false :channels 2 :controls [{:name g}]}
    :return-type :void}
+  [g]
   (with-buffers :slot-0 (two-outputs g))
   (buffer-store :output 0 0 (buffer-load :slot-0 0)))
 
 (omkamra.dsp/defn map-two-outputs
-  [g]
   {:process {:input false :channels 2 :controls [{:name g}]}
    :return-type :void}
+  [g]
   (with-buffers {:left :slot-0} (two-outputs g))
   (buffer-store :output 0 0 (buffer-load :slot-0 0)))
 
@@ -420,15 +420,15 @@
 (omkamra.dsp/defn tuple-pair
   "A module that returns a fixed-width tuple: two lanes, no `buffer-store`
   (N6)."
-  [l r]
   {:return-type [:tuple 2 :float]}
+  [l r]
   [l r])
 
 (omkamra.dsp/defn tuple-voice
   "A voice that composes a tuple-returning module, destructures one result with
   a `let` pattern, and reads a second back with `nth`."
-  [sample r]
   {:process {:controls [{:name r}]}}
+  [sample r]
   (let [[a b] (tuple-pair sample r)
         t (tuple-pair b a)]
     (+ a (* 0.5 (nth t 1)))))
@@ -481,8 +481,8 @@
 (omkamra.dsp/defn tuple-guard
   "A tuple-producing `if` whose branches are a tuple-returning call and a literal
   tuple (R7b)."
-  [sample open]
   {:process {:controls [{:name open}]}}
+  [sample open]
   (let [[a b] (if (> open 0.0) (tuple-pair sample sample) [0.0 0.0])]
     (+ a b)))
 
@@ -507,9 +507,9 @@
 (omkamra.dsp/defn stereo-generator
   "A process whose body returns a tuple: the wrapper writes one output channel
   per lane, and the channel count follows the return width (N6/R7d)."
-  [c]
   {:process {:input false :controls [{:name c}]}
    :return-type [:tuple 2 :float]}
+  [c]
   [c (* -0.5 c)])
 
 (deftest a-tuple-returning-process-writes-one-channel-per-lane
@@ -532,25 +532,25 @@
 (omkamra.dsp/defn asymmetric-up
   "One input channel, two output channels: `[right left]`, so a dropped or
   reused channel changes a value."
-  [sample pan]
   {:process {:input :sample :input-channels 1 :output-channels 2
              :controls [{:name pan}]}
    :return-type [:tuple 2 :float]}
+  [sample pan]
   [(* sample pan) (* sample (- 1.0 pan))])
 
 (omkamra.dsp/defn asymmetric-cross
   "Two input channels, two output channels: each lane depends on both inputs."
-  {:params [{:name in :type [:tuple 2 :float]} {:name amount :type :float}]
-   :process {:input :in :controls [{:name amount}]}
+  {:process {:input :in :controls [{:name amount}]}
    :return-type [:tuple 2 :float]}
+  [{:name in :type [:tuple 2 :float]} {:name amount :type :float}]
   [(+ (nth in 0) (* amount (nth in 1)))
    (- (nth in 1) (* amount (nth in 0)))])
 
 (omkamra.dsp/defn asymmetric-down
   "Two input channels, one output channel."
-  {:params [{:name in :type [:tuple 2 :float]}]
-   :process {:input :in}
+  {:process {:input :in}
    :return-type :float}
+  [{:name in :type [:tuple 2 :float]}]
   (* 0.5 (+ (nth in 0) (nth in 1))))
 
 (defn- render-asymmetric [definition target input-channels controls]
@@ -605,8 +605,8 @@
 
 (omkamra.dsp/defn input-channel-out-of-range
   "A one-channel input whose body reads channel 1: the access is out of range."
-  [sample]
   {:process {:input :sample :input-channels 1}}
+  [sample]
   (buffer-load :input 1 0))
 
 (deftest a-buffer-width-mismatch-refuses
@@ -617,21 +617,21 @@
        (dsp/compile #'input-channel-out-of-range
                     {:target :interpreter :entry :process})))
   (let [voice (dsp/fn
-                [sample]
                 {:process {:input :sample
                            :input-channels 1
                            :output-channels 2
                            :buffers [{:name :input :direction :input :channels 2}]}}
+                [sample]
                 sample)]
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo #"input buffers must match the input channel"
          (dsp/compile voice {:target :interpreter :entry :process}))))
   (let [voice (dsp/fn
-                [sample]
                 {:process {:input :sample
                            :input-channels 1
                            :output-channels 2
                            :buffers [{:name :output :direction :output :channels 1}]}}
+                [sample]
                 sample)]
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo #"output buffers must match the output channel"

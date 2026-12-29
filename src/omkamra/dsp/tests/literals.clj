@@ -42,14 +42,14 @@
   (* sample 2.0))
 
 (omkamra.dsp/defn captured-state
-  [sample]
   {:state [{:name 'held :init 0.5 :next '(+ held 0.25)}]}
+  [sample]
   held)
 
 (omkamra.dsp/defn probe-voice
-  [sample detune gate]
   {:process {:controls [{:name 'detune :type :float :default 0.0}
                         {:name 'gate :type :float :default 0.0}]}}
+  [sample detune gate]
   (* sample detune gate))
 
 (def library-namespaces

@@ -13,11 +13,11 @@
   own `previous` (D19), so a voice can hold several independent one-poles. It is
   also a process entry (N14), so the module can be played directly.
 "
-  [sample coefficient]
   {:state [{:name previous
             :init 0.0
             :next (+ sample (* coefficient previous))}]
    :process {:controls [{:name coefficient}]}}
+  [sample coefficient]
   (+ sample (* coefficient previous)))
 
 ;; RBJ biquad lowpass as a module. Its history lives in a named record so the
@@ -31,9 +31,9 @@
   "RBJ biquad lowpass, Direct Form I. The history lives in a record so the update
   order is explicit, and the coefficients are recomputed per sample because
   controls are per-sample in this architecture."
-  [sample cutoff q]
   {:state [{:name s :struct biquad-state}]
    :process {:controls [{:name cutoff} {:name q}]}}
+  [sample cutoff q]
   (let [w0 (* 6.283185307179586 (/ cutoff sample-rate))
         cosw (cos w0)
         alpha (/ (sin w0) (* 2.0 q))
@@ -73,10 +73,10 @@
   damping `q` exceeds `f / (2 - f^2/2)`, where `f = 2 sin(pi fc/fs)`. The cutoff
   bound alone is not sufficient: at `fc = fs/6`, `f` is 1 and `q` must exceed
   2/3, below which the filter can run away."
-  [sample cutoff q]
   {:state [{:name s :struct svf-state}]
    :return-type svf-output
    :process {:controls [{:name cutoff} {:name q}]}}
+  [sample cutoff q]
   (let [f (* 2.0 (sin (* 3.141592653589793 (/ cutoff sample-rate))))
         q1 (/ 1.0 q)
         low (+ (:low s) (* f (:band s)))
@@ -93,9 +93,9 @@
   denominator: `mode` selects lowpass (0), bandpass (1), highpass (2), or notch
   (3). Lowpass mode is bit-identical to `biquad`, which the tests assert.
 "
-  [sample cutoff q mode]
   {:state [{:name s :struct biquad-state}]
    :process {:controls [{:name cutoff} {:name q} {:name mode :type :int}]}}
+  [sample cutoff q mode]
   (let [w0 (* 6.283185307179586 (/ cutoff sample-rate))
         cosw (cos w0)
         alpha (/ (sin w0) (* 2.0 q))

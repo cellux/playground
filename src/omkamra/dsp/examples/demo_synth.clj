@@ -70,8 +70,8 @@
   The tuning is passed as literals, which is exactly the duplication the
   declarative form (b) would remove by injecting the description's `:tuning`.
 "
-  [gate note bend detune cutoff resonance attack decay sustain release]
   {:process {:input false}}
+  [gate note bend detune cutoff resonance attack decay sustain release]
   (omkamra.dsp.library.filter/biquad-multimode
    (* (omkamra.dsp.library.envelope/exponential-adsr gate attack decay sustain release)
       (omkamra.dsp.library.oscillator/saw-oscillator
@@ -97,22 +97,22 @@
 ;; Three oscillator voices sharing one interface, and the synth built by mixing.
 
 (dsp/defn saw-tone
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (* (omkamra.dsp.library.envelope/exponential-adsr gate 0.005 0.08 0.6 0.2)
      (omkamra.dsp.library.oscillator/saw-oscillator
       (omkamra.dsp.library.pitch/pitch->frequency note 0.0 detune 440.0 69.0))))
 
 (dsp/defn square-tone
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (* (omkamra.dsp.library.envelope/exponential-adsr gate 0.005 0.08 0.6 0.2)
      (omkamra.dsp.library.oscillator/square-oscillator
       (omkamra.dsp.library.pitch/pitch->frequency note 0.0 detune 440.0 69.0))))
 
 (dsp/defn triangle-tone
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (* (omkamra.dsp.library.envelope/exponential-adsr gate 0.005 0.08 0.6 0.2)
      (omkamra.dsp.library.oscillator/triangle-oscillator
       (omkamra.dsp.library.pitch/pitch->frequency note 0.0 detune 440.0 69.0))))
@@ -122,8 +122,8 @@
 
 (dsp/defn three-oscillator-by-hand
   "The mixed synth written out, as the oracle for `mix`."
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (+ (+ (saw-tone gate note detune)
         (square-tone gate note detune))
      (triangle-tone gate note detune)))
@@ -136,8 +136,8 @@
       (comb/through omkamra.dsp.library.filter/one-pole [0.9])))
 
 (dsp/defn damped-saw-by-hand
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (omkamra.dsp.library.filter/one-pole (saw-tone gate note detune) 0.9))
 
 ;; A fixed-N polyphonic voice, and the hand-written chord as the oracle.
@@ -146,11 +146,11 @@
   (comb/poly saw-tone 3))
 
 (dsp/defn three-voice-poly-by-hand
+  {:process {:input false}}
   [detune
    gate_0 note_0
    gate_1 note_1
    gate_2 note_2]
-  {:process {:input false}}
   (+ (+ (saw-tone gate_0 note_0 detune)
         (saw-tone gate_1 note_1 detune))
      (saw-tone gate_2 note_2 detune)))
@@ -162,14 +162,14 @@
 ;; evaluated once, not twice.
 
 (dsp/defn shared-dry-wet-by-hand
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (let [dry (saw-tone gate note detune)]
     (+ dry (* 0.5 (omkamra.dsp.library.filter/one-pole dry 0.5)))))
 
 (dsp/defn duplicated-dry-wet-by-hand
-  [gate note detune]
   {:process {:input false}}
+  [gate note detune]
   (+ (saw-tone gate note detune)
      (* 0.5
         (omkamra.dsp.library.filter/one-pole

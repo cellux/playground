@@ -57,8 +57,8 @@
     (let [[definition] (source-reader/annotate "(dsp/defn g [x] 2.0)")]
       (is (= [{:dsp/float 2.0}] (source-reader/box-body definition [2])))))
 
-  (testing "the map-spec body, after the parameter map"
-    (let [[definition] (source-reader/annotate "(dsp/defn g {:params [x]} 2.0)")]
+  (testing "the body after an options map and the parameter vector"
+    (let [[definition] (source-reader/annotate "(dsp/defn g {:return-type :float} [x] 2.0)")]
       (is (= [{:dsp/float 2.0}] (source-reader/box-body definition [2])))))
 
   (testing "several body forms, each with its own text"

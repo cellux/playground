@@ -239,8 +239,8 @@
 ;; D40/P10d: the `pan` module. `panned-stereo` projects the pair into the two
 ;; output channels.
 (dsp/defn panned-stereo
-  [position]
   {:process {:input false :controls [{:name position}]}}
+  [position]
   (let [pair (effect/pan 1.0 position)]
     (buffer-store :output 0 0 (nth pair 0))
     (buffer-store :output 1 0 (nth pair 1))))

@@ -18,8 +18,8 @@
 
   Two call sites of this in one body therefore differ in arena base, which is what
   makes a mis-derived base visible rather than merely wrong."
-  [sample]
   {:state [{:name acc :type :float :init 0.0 :next (+ acc sample)}]}
+  [sample]
   acc)
 
 (dsp/defn counting-bias
@@ -27,8 +27,8 @@
 
   It never reads a float slot, so the float base it is handed is a value it cannot
   observe (D47)."
-  [sample]
   {:state [{:name ticks :type :int :init 0 :next (+ ticks 1)}]}
+  [sample]
   (+ sample (int->float ticks)))
 
 (dsp/defn accumulate-twice
@@ -47,9 +47,9 @@
   int slot is four bytes wide, so a Wasm callee that treated its own relative offsets
   as absolute would place its float slot four bytes early and read memory the reset
   never wrote. Both slots reach the result, so that shows up as a wrong value."
-  [sample amount]
   {:state [{:name ticks :type :int :init 0 :next (+ ticks 1)}
            {:name acc :type :float :init 0.0 :next (+ acc (* sample amount))}]}
+  [sample amount]
   (+ acc (* (int->float ticks) amount)))
 
 (dsp/defn ^:inline inlined-gain
@@ -63,8 +63,8 @@
   A callee has no lane region of its own and no lane binding: the entry reads the
   lane and passes the value as an ordinary argument (N7), so a callee is an
   ordinary function of its parameters and the region lives in exactly one place."
-  [sample amount]
   {:process {:input false}}
+  [sample amount]
   (* sample amount))
 
 (dsp/defn tuple-swap
@@ -72,9 +72,9 @@
   caller passes as its two flattened lanes (N6/R7d). It returns the lanes swapped
   and scaled by `amount`, so a target that reordered or dropped a lane changes an
   output rather than merely its magnitude."
-  {:params [{:name pair :type [:tuple 2 :float]}
-            {:name amount :type :float}]
-   :return-type [:tuple 2 :float]}
+  {:return-type [:tuple 2 :float]}
+  [{:name pair :type [:tuple 2 :float]}
+   {:name amount :type :float}]
   [(nth pair 1) (* amount (nth pair 0))])
 
 (dsp/defn region-gain
@@ -84,9 +84,9 @@
   Two call sites with different gates therefore write into different call
   partitions, which is what makes a mis-derived region base visible as a wrong
   sample rather than as a crash."
-  [gate amount]
   {:process {:input false :channels 1 :controls [{:name gate}]}
    :return-type :void}
+  [gate amount]
   (buffer-store :output 0 0 (* gate amount)))
 
 (dsp/defn stereo-region-gain
@@ -97,8 +97,8 @@
   gates, so a target that folded the channel into the index wrongly -- reading
   channel 0's slice for a channel-1 access -- changes the sign of an output rather
   than merely its magnitude."
-  [gate amount]
   {:process {:input false :channels 2 :controls [{:name gate}]}
    :return-type :void}
+  [gate amount]
   (buffer-store :output 0 0 (* gate amount))
   (buffer-store :output 1 0 (* gate (- 0.0 amount))))

@@ -35,8 +35,8 @@
 (dsp/defn bus-input
   "The identity mono processor a post-mix chain starts from: the summed
   voices, one output channel's worth."
-  [sample]
   {:process {:controls []}}
+  [sample]
   sample)
 
 (dsp/defn stereo-bus-input
@@ -46,9 +46,9 @@
   A stereo chain carries its signal as a `[:tuple 2 :float]`, so the root is a
   tuple in and a tuple out. `(nth frame i)` on a tuple parameter is the lane
   itself (D13), so rebuilding the tuple here is a plain two-field copy."
-  {:params [{:name frame :type [:tuple 2 :float]}]
-   :return-type [:tuple 2 :float]
+  {:return-type [:tuple 2 :float]
    :process {:controls []}}
+  [{:name frame :type [:tuple 2 :float]}]
   [(nth frame 0) (nth frame 1)])
 
 ;; A definition value's `:params` are source forms: a bare symbol, or a

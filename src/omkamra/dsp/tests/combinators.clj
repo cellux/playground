@@ -15,8 +15,8 @@
   ;; emits to resolve, so the combinator carries the original in
   ;; `:dsp/dependencies` and `link` supplies it — the derived value compiles and
   ;; runs on its own.
-  (let [voice (dsp/fn [note detune]
-                {:process {:input false :controls [{:name note} {:name detune}]}}
+  (let [voice (dsp/fn
+                {:process {:input false :controls [{:name note} {:name detune}]}} [note detune]
                 (+ note detune))
         id (symbol "omkamra.dsp.tests.combinators" (name (:name voice)))
         transformed (comb/unison voice {:count 3 :detune 20.0})
@@ -41,8 +41,8 @@
   ;; D37: a transform of a transform still links, because `link` walks
   ;; `:dsp/dependencies` transitively, and a body-rewriting transform keeps the
   ;; wrapped voice's control metadata.
-  (let [voice (dsp/fn [note detune]
-                {:process {:input false :controls [{:name note} {:name detune}]}}
+  (let [voice (dsp/fn
+                {:process {:input false :controls [{:name note} {:name detune}]}} [note detune]
                 (+ note detune))
         render (fn [value target]
                  (let [artifact (dsp/compile value {:target target :entry :process})
@@ -149,13 +149,13 @@
   ;; N9: `smooth`/`slew` wrap a voice in a deterministic derived definition that
   ;; owns the ramped state; they are ordinary value combinators, not metadata the
   ;; compiler desugars. The hand-written one-pole is the structural oracle.
-  (let [plain (dsp/fn [sample amount] {:process {:controls [{:name amount :default 0.0}]}}
+  (let [plain (dsp/fn {:process {:controls [{:name amount :default 0.0}]}} [sample amount]
                 (* sample amount))
-        hand-ramped (dsp/fn [sample amount]
+        hand-ramped (dsp/fn
                       {:state [{:name amount-ramped :type :float :init 0.0
                                 :next (+ amount-ramped
                                          (* (- amount amount-ramped) 0.01))}]
-                       :process {:controls [{:name amount :default 0.0}]}}
+                       :process {:controls [{:name amount :default 0.0}]}} [sample amount]
                       (* sample amount-ramped))
         render (fn [value target]
                  (let [artifact (dsp/compile value {:target target :entry :process})
@@ -185,8 +185,8 @@
     (testing "a void voice has nothing to transform"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
                             (comb/smooth
-                             (dsp/fn [sample]
-                               {:return-type :void :process {:controls []}}
+                             (dsp/fn
+                               {:return-type :void :process {:controls []}} [sample]
                                (buffer-store :output 0 0 sample))
                              :amount 0.01))))))
 
@@ -225,8 +225,8 @@
   "A generator whose output is its own oscillator, so whether a call site was
   evaluated at all is visible even while its gate is shut: a skipped slot
   contributes nothing where the plain voice keeps advancing (M6b)."
-  [gate frequency]
   {:process {:input false}}
+  [gate frequency]
   (omkamra.dsp.library.oscillator/sine-oscillator frequency))
 
 (defn- one-slot-artifact [voice target]
@@ -291,7 +291,7 @@
           (str (name target) ": where the unguarded voice keeps advancing")))))
 
 (deftest guard-needs-a-gate-control
-  (let [voice (dsp/fn [frequency] {:process {:input false}} frequency)]
+  (let [voice (dsp/fn {:process {:input false}} [frequency] frequency)]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"gate control"
                           (comb/gate-latch voice)))))
 
@@ -302,9 +302,9 @@
   "A two-lane generator, so a skipped call site is visible in the samples it
   leaves: the plain voice keeps advancing its oscillator where the guarded one,
   skipped, leaves zeros (M6b)."
-  [gate]
   {:process {:input false :controls [{:name gate}]}
    :return-type [:tuple 2 :float]}
+  [gate]
   (let [sample (omkamra.dsp.library.oscillator/sine-oscillator 440.0)]
     [sample sample]))
 
@@ -374,8 +374,8 @@
   ;; A `:void` voice writes buffers instead of returning a value, so there is
   ;; nothing for a guard to select. It is the low-level `with-buffers` surface,
   ;; not a guardable voice (N6/R7d).
-  (let [voice (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
-                              :return-type :void}
+  (let [voice (dsp/fn {:process {:input false :controls [{:name gate}]}
+                       :return-type :void} [gate]
                 (buffer-store :output 0 0 gate))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"value-returning"
                           (comb/gate-latch voice)))
@@ -387,20 +387,19 @@
   ;; value combinator. `sum` adds the lanes component-wise, `mix` crossfades them,
   ;; `unison` sums, `guard` selects a tuple of zeros for a slot that has never
   ;; been gated, and `poly` sums the fused slots lane by lane.
-  (let [a (dsp/fn [g] {:process {:input false :controls [{:name g}]}
-                       :return-type [:tuple 2 :float]}
+  (let [a (dsp/fn {:process {:input false :controls [{:name g}]}
+                   :return-type [:tuple 2 :float]} [g]
             [g (* 2.0 g)])
-        b (dsp/fn [g] {:process {:input false :controls [{:name g}]}
-                       :return-type [:tuple 2 :float]}
+        b (dsp/fn {:process {:input false :controls [{:name g}]}
+                   :return-type [:tuple 2 :float]} [g]
             [(* 3.0 g) (* 4.0 g)])
-        gated (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
-                              :return-type [:tuple 2 :float]}
+        gated (dsp/fn {:process {:input false :controls [{:name gate}]}
+                       :return-type [:tuple 2 :float]} [gate]
                 [gate gate])
-        detuned (dsp/fn [detune] {:process {:input false :controls [{:name detune}]}
-                                  :return-type [:tuple 2 :float]}
+        detuned (dsp/fn {:process {:input false :controls [{:name detune}]}
+                         :return-type [:tuple 2 :float]} [detune]
                   [detune (- 0.0 detune)])
-        invert (dsp/fn {:params [{:name in :type [:tuple 2 :float]}]
-                        :return-type [:tuple 2 :float]}
+        invert (dsp/fn {:return-type [:tuple 2 :float]} [{:name in :type [:tuple 2 :float]}]
                  [(nth in 0) (* -1.0 (nth in 1))])
         render (fn [value target controls]
                  (let [artifact (dsp/compile value {:target target :entry :process})
@@ -437,9 +436,9 @@
 (deftest mono-and-stereo-combinators-change-width
   ;; N11: `mono->stereo`/`stereo->mono` are the width bridges, and `sum`/`mix`
   ;; widen a scalar `1 -> n` rather than silently downmixing.
-  (let [mono (dsp/fn [g] {:process {:input false :controls [{:name g}]}} g)
-        pair (dsp/fn [g] {:process {:input false :controls [{:name g}]}
-                          :return-type [:tuple 2 :float]}
+  (let [mono (dsp/fn {:process {:input false :controls [{:name g}]}} [g] g)
+        pair (dsp/fn {:process {:input false :controls [{:name g}]}
+                      :return-type [:tuple 2 :float]} [g]
                [g (* 2.0 g)])
         render-stereo (fn [value target controls]
                         (let [artifact (dsp/compile value {:target target :entry :process})
@@ -474,8 +473,8 @@
   ;; N6/R7d: a tuple-returning voice returns through caller-owned out-slots
   ;; (D12), so a fused `poly` keeps one call partition per slot and the voice is
   ;; not forced inline.
-  (let [voice (dsp/fn [gate] {:process {:input false :controls [{:name gate}]}
-                              :return-type [:tuple 2 :float]}
+  (let [voice (dsp/fn {:process {:input false :controls [{:name gate}]}
+                       :return-type [:tuple 2 :float]} [gate]
                 [gate (* 2.0 gate)])
         artifact (dsp/compile (comb/poly voice {:count 3})
                               {:target :interpreter :entry :process})]
