@@ -21,10 +21,15 @@
   '[omkamra.xmp.module-test
     omkamra.xmp.pack-test
     omkamra.xmp.formats.mod-test
+    omkamra.xmp.formats.s3m-test
     ;; Optional: asserts only when the gitignored `test-modules/` is present.
     omkamra.xmp.formats.real-modules-test])
 
 (defn run-jvm
   "Run every JVM test namespace. Returns the `clojure.test` summary."
   []
+  ;; Load first: `clojure.test` runs a namespace, it does not find one, and a
+  ;; reloaded file that nothing required is the usual way a test silently does
+  ;; not run.
+  (doseq [namespace test-namespaces] (require namespace))
   (apply test/run-tests test-namespaces))

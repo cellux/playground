@@ -117,10 +117,13 @@
 
 (def flags
   "Module-level playback flags, packed into the header's flag word. These are
-  the choices a *parser* makes that the engine otherwise cannot see."
+  the choices a *parser* makes that the engine otherwise cannot see — a period
+  range and a frequency table are properties of the *file*, not of the format
+  name, so the engine cannot infer them from `:format`."
   [:linear-frequency  ; 0  linear period table (XM/IT) rather than Amiga
    :instrument-mode   ; 1  notes trigger instruments, not bare samples
-   :stereo])          ; 2  the module declares more than one pan position
+   :stereo            ; 2  the module declares more than one pan position
+   :amiga-mod-range]) ; 3  clamp an Amiga period to the MOD note range
 
 (defn flag-mask
   "The mask for a set of module flag keywords."
@@ -286,6 +289,8 @@
    [:format [:enum :mod :flt :st :s3m :xm :it]]
    [:name {:optional true} :string]
    [:type {:optional true} :string]
+   [:tracker-version {:optional true} :int]
+   [:master-volume {:optional true} :int]
    [:channels :int]
    [:orders [:vector :int]]
    [:channel-defaults {:optional true}
@@ -297,7 +302,8 @@
    [:initial-speed {:optional true} :int]
    [:initial-bpm {:optional true} :int]
    [:global-volume {:optional true} :int]
-   [:flags {:optional true} [:set [:enum :linear-frequency :instrument-mode :stereo]]]
+   [:flags {:optional true}
+    [:set [:enum :linear-frequency :instrument-mode :stereo :amiga-mod-range]]]
    [:quirks {:optional true} [:set [:enum :s3m-loop :env-fade :protracker :rt-once
                                     :st3-bugs :fine-fx :vol-in-all :pitch-in-all
                                     :per-pat :vol-down :uni-slide :it-vol-por
@@ -396,6 +402,28 @@
            envelopes
            {:keymap keymap :subinstruments subs})))
 
+(defn instruments-for-samples
+  "One instrument per sample, for a format with no instrument layer.
+
+  A MOD or S3M has no instruments: sample `i` is instrument `i`, played across
+  the whole keyboard. The engine still gets one instrument per sample so it has
+  a single shape to read, and the keymap is left at its default — one entry per
+  key, all pointing at subinstrument 0 — which is exactly the all-zero
+  `XMP_MAX_KEYS` table `libxmp` leaves behind.
+
+  A zero-length sample still gets an instrument; it just has no subinstrument,
+  which is how `libxmp` marks a sample that cannot sound (`xxi->nsm = 0`)."
+  [samples]
+  (mapv (fn [index sample]
+          (instrument
+           {:subinstruments (if (pos? (long (:length sample)))
+                              [{:sample index
+                                :volume (long (:volume sample))
+                                :finetune (long (:finetune sample))}]
+                              [])}))
+        (range)
+        samples))
+
 (defn- rows-of
   "Pad or truncate `track` to exactly `rows` events."
   [rows track]
@@ -435,7 +463,8 @@
   [fields]
   (let [channels (int (:channels fields))
         defaults (vec (:channel-defaults fields))]
-    (merge {:name "" :type "" :restart 0 :initial-speed 6 :initial-bpm 125
+    (merge {:name "" :type "" :tracker-version 0 :master-volume 48
+            :restart 0 :initial-speed 6 :initial-bpm 125
             :global-volume 64 :flags #{} :quirks #{} :instruments [] :samples []}
            fields
            {:orders (vec (:orders fields))

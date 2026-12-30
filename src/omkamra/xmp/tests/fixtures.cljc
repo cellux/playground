@@ -205,3 +205,197 @@
   "Turn real pattern numbers into the block numbers a `FLT8` order table holds."
   [orders]
   (mapv #(* 2 (long %)) orders))
+
+;; ---------------------------------------------------------------------------
+;; S3M
+;; ---------------------------------------------------------------------------
+
+(defn s3m-chset
+  "A 32-byte S3M channel-setting table with `channels` enabled, alternating left
+  and right; the rest are `0xff` (disabled)."
+  [channels]
+  (vec (map-indexed (fn [index _]
+                      (if (< index (long channels))
+                        (if (even? index) 0x00 0x08)
+                        0xff))
+                    (range 32))))
+
+(defn- little-pair
+  "A 16-bit little-endian value as two bytes — unlike the MOD family, S3M is."
+  [value]
+  [(bit-and (long value) 0xff) (bit-and (bit-shift-right (long value) 8) 0xff)])
+
+(defn- little-quad
+  [value]
+  (let [value (long value)]
+    [(bit-and value 0xff)
+     (bit-and (bit-shift-right value 8) 0xff)
+     (bit-and (bit-shift-right value 16) 0xff)
+     (bit-and (bit-shift-right value 24) 0xff)]))
+
+(defn- s3m-note-byte
+  "The packed note byte for a libxmp note number (`13` is C-0), `254` for
+  `:key-off`, or `255` for an empty note.
+
+  S3M packs a note as `octave·16 + semitone`, not as the note number, so the
+  two have to be converted, not offset."
+  [note]
+  (cond
+    (nil? note) 255
+    (= :key-off note) 254
+    :else (let [step (- (long note) 13)]
+            (bit-and 0xff (+ (* 16 (quot step 12)) (rem step 12))))))
+
+(defn- s3m-event-bytes
+  "One packed event: the channel-and-flags byte, then a note and instrument, a
+  volume and an effect wherever the cell asks for them.
+
+  `:vol` is the volume the *model* sees (1–255); the file stores one less, so
+  `:vol 1` is a stored `0` and `:vol 255` is a stored `254`."
+  [channel {:keys [note ins vol fxt fxp]}]
+  (let [ni? (or (some? ins) (some? note))
+        v? (pos? (long (or vol 0)))
+        f? (or (some? fxt) (some? fxp))
+        flags (bit-or (long channel)
+                      (if ni? 0x20 0)
+                      (if v? 0x40 0)
+                      (if f? 0x80 0))]
+    (into [flags]
+          (concat (when ni? [(s3m-note-byte note) (bit-and 0xff (long (or ins 0)))])
+                  (when v? [(bit-and 0xff (dec (long vol)))])
+                  (when f? [(bit-and 0xff (long (or fxt 0)))
+                            (bit-and 0xff (long (or fxp 0)))])))))
+
+(defn s3m-pattern
+  "A packed S3M pattern from rows of cells, each cell a map with a `:channel` and
+  any of `:note` `:ins` `:vol` `:fxt` `:fxp`. A row is ended by a `0` byte."
+  [rows]
+  (let [stream (vec (mapcat (fn [row]
+                              (concat (mapcat (fn [cell] (s3m-event-bytes (:channel cell) cell))
+                                              row)
+                                      [0]))
+                            rows))
+        total (+ 2 (count stream))]
+    (into (little-pair total) stream)))
+
+(defn- s3m-instrument-header
+  "An 80-byte S3M instrument header. `:type` 1 is a sample, 2 or more an AdLib
+  FM patch (whose magic is `SCRI` instead of `SCRS`)."
+  [{:keys [type name memseg length loop-start loop-end volume pack flags c2spd magic]
+    :or {type 1 name "" memseg 0 length 0 loop-start 0 loop-end 0 volume 0
+         pack 0 flags 0 c2spd 8363}}]
+  (let [magic (or magic (if (= 1 (long type)) "SCRS" "SCRI"))]
+    (into []
+          (concat [(bit-and (long type) 0xff)]
+                  (repeat 12 0)
+                  [(bit-and (bit-shift-right (long memseg) 16) 0xff)]
+                  (little-pair (bit-and 0xffff (long memseg)))
+                  (little-quad length)
+                  (little-quad loop-start)
+                  (little-quad loop-end)
+                  [(bit-and (long volume) 0xff) 0 (bit-and (long pack) 0xff)
+                   (bit-and (long flags) 0xff)]
+                  (little-pair c2spd)
+                  (repeat 14 0)
+                  (padded name 28)
+                  (padded magic 4)))))
+
+(defn s3m-file
+  "Assemble a synthetic S3M byte buffer.
+
+  The file is laid out the way Scream Tracker 3 writes one: a 96-byte header,
+  the order list, an instrument pointer table, a pattern pointer table, an
+  optional 32-byte default-pan table, then patterns, instrument headers and
+  sample data each at their own 16-byte paragraph.
+
+  Options:
+
+  * `:name` `:orders` `:chset`
+  * `:patterns`    — a vector of rows-of-cells, `nil` for a pattern whose pointer
+                     is `0` (which stores nothing), or `{:bytes [...]}`` for a
+                     pattern's exact packed bytes
+  * `:instruments` — a vector of maps: `:type` `:name` `:data` (raw bytes)
+                     `:length` `:loop-start` `:loop-end` `:volume` `:pack`
+                     `:flags` `:c2spd` `:magic`
+  * `:version` `:flags` `:ffi` `:gv` `:is` `:it` `:mv` `:uc` `:dp`
+  * `:default-pans` — the 32 raw bytes of the pan table (use with `:dp 0xfc`)"
+  [{:keys [name orders patterns instruments chset default-pans
+           flags version ffi gv is it mv uc dp]
+    :or {name "" orders [] patterns [] instruments []
+         flags 0 version 0x1320 ffi 2 gv 64 is 6 it 125 mv 0x30 uc 0 dp 0
+         chset (s3m-chset 4)}}]
+  (let [orders (vec orders)
+        ordnum (count orders)
+        insnum (count instruments)
+        patnum (count patterns)
+        pan? (= 0xfc (long dp))
+        header-end (+ 96 ordnum (* 2 insnum) (* 2 patnum) (if pan? 32 0))
+        packed (mapv (fn [pattern]
+                       (cond
+                         (nil? pattern) nil
+                         (= :empty pattern) nil
+                         ;; A raw pattern, for a test that needs bytes no
+                         ;; well-formed builder would emit (a truncated event).
+                         (and (map? pattern) (contains? pattern :bytes))
+                         (vec (:bytes pattern))
+                         :else (s3m-pattern pattern)))
+                     patterns)
+        place-paragraphs (fn [sizes offset]
+                           (loop [sizes sizes offset (long offset) result []]
+                             (if-let [size (first sizes)]
+                               (let [paragraph (quot (+ offset 15) 16)]
+                                 (recur (rest sizes)
+                                        (+ (* 16 paragraph) (max 16 (long size)))
+                                        (conj result paragraph)))
+                               [result offset])))
+        [pattern-paragraphs after-patterns]
+        (place-paragraphs (mapv #(if % (count %) 0) packed) header-end)
+        pattern-pointers (mapv (fn [paragraph block] (if block paragraph 0))
+                               pattern-paragraphs packed)
+        [instrument-paragraphs after-instruments]
+        (place-paragraphs (repeat insnum 80) after-patterns)
+        data-blocks (mapv (fn [instrument] (vec (:data instrument))) instruments)
+        [sample-paragraphs total]
+        (place-paragraphs (mapv count data-blocks) after-instruments)
+        ;; An instrument header points at *sample data*, which lives in a
+        ;; different paragraph than the header itself.
+        instrument-headers (mapv (fn [instrument paragraph]
+                                   (s3m-instrument-header
+                                    (assoc instrument :memseg paragraph)))
+                                 instruments sample-paragraphs)
+        header (into []
+                     (concat (padded name 28)
+                             [0x1a 0x10 0 0]
+                             (little-pair ordnum) (little-pair insnum) (little-pair patnum)
+                             (little-pair flags) (little-pair version) (little-pair ffi)
+                             (mapv int "SCRM")
+                             [(bit-and (long gv) 0xff) (bit-and (long is) 0xff)
+                              (bit-and (long it) 0xff) (bit-and (long mv) 0xff)
+                              (bit-and (long uc) 0xff) (bit-and (long dp) 0xff)]
+                             (repeat 8 0)
+                             (little-pair 0)
+                             (mapv #(bit-and 0xff (long %)) chset)))
+        tables (concat orders
+                       (mapcat little-pair instrument-paragraphs)
+                       (mapcat little-pair pattern-pointers)
+                       (if pan? (mapv #(bit-and 0xff (long %)) default-pans) []))
+        ;; Every paragraph boundary starts a new region; the bytes between one
+        ;; region and the next are the zero padding an S3M file really has.
+        out (vec (repeat total 0))
+        put (fn [out offset values]
+              (reduce-kv (fn [out index value]
+                           (assoc out (+ (long offset) (long index))
+                                  (bit-and 0xff (long value))))
+                         out (vec values)))]
+    (->bytes
+     (as-> out out
+       (put out 0 (concat header tables))
+       (reduce (fn [out [paragraph block]]
+                 (if block (put out (* 16 (long paragraph)) block) out))
+               out (map vector pattern-paragraphs packed))
+       (reduce (fn [out [paragraph header]]
+                 (put out (* 16 (long paragraph)) header))
+               out (map vector instrument-paragraphs instrument-headers))
+       (reduce (fn [out [paragraph data]]
+                 (put out (* 16 (long paragraph)) data))
+               out (map vector sample-paragraphs data-blocks))))))

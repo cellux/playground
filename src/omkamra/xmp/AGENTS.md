@@ -38,9 +38,13 @@ namespaces when necessary.
   accessors the pre-scanner and the tests read those regions back with.
 - `omkamra.xmp.bytes` — reading a file's bytes: unsigned reads, big/little
   endian, name fields, and the `:xmp/error` failure envelope every parser throws.
+- `omkamra.xmp.formats.pcm` — the one place sample bytes become the pool's
+  signed 16-bit frames (8→16 scaling, signed/unsigned, 8/16-bit little-endian).
 - `omkamra.xmp.formats.mod` — the MOD family (ProTracker/Noisetracker, Startrekker
   `FLT4`/`FLT8`, 15-sample Soundtracker): `parse`, `probe`, and one function per
   variant.
+- `omkamra.xmp.formats.s3m` — Scream Tracker 3: `parse`, `probe`, and the packed
+  pattern and effect translation.
 - `omkamra.xmp.tests` — the JVM test entrypoint (`run-jvm`);
   `omkamra.xmp.tests.fixtures` assembles synthetic files byte by byte for it.
 - `omkamra.xmp` — the browser page (ClojureScript), served at `/omkamra/xmp`.
@@ -57,9 +61,14 @@ for how to fetch some).
 - `.cljc` namespaces are also compiled into the browser page build (`:omkamra.xmp`
   in `shadow-cljs.edn`); a ClojureScript-side change is only verified once the
   page build compiles it (`R8`). Since nothing requires the parsers yet, that
-  means temporarily requiring the namespace from `omkamra.xmp`, requesting
-  `/omkamra/xmp`, and checking the served `cljs-runtime` file, then reverting.
-- Parser conventions (big-endian 16-bit fields, period→note, how an order table
-  becomes the played sequence, sample truncation) are recorded in
-  `docs/omkamra/xmp/20261230-initial-implementation/DECISIONS.md` — read `D14`
-  before adding a parser.
+  means temporarily requiring the namespace from `omkamra.xmp`, **requesting**
+  `/omkamra/xmp` (the on-demand server compiles on request, so `shadow/compile`
+  reports `0 compiled` either way — see `T30`), then fetching the served
+  `cljs-runtime/<ns>.js` and looking for a symbol the change added, then
+  reverting. Fetching before the page request can hand you the previous bundle.
+- Parser conventions are recorded in
+  `docs/omkamra/xmp/20261230-initial-implementation/DECISIONS.md`: read `D14`
+  (the MOD family: byte order, period→note, how an order table becomes the
+  played sequence, sample truncation) and `D15` (S3M: the file layout, the
+  effect translation, dropped AdLib channels, and the model fields a parser may
+  need to *add* rather than drop) before adding a parser.

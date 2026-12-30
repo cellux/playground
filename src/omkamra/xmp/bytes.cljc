@@ -62,6 +62,18 @@
     (when-let [low (byte-at buffer (inc (int index)))]
       (+ (bit-shift-left high 8) low))))
 
+(defn u32le
+  "The 32-bit little-endian integer at `index`, or nil past the end."
+  [buffer index]
+  (when-let [b0 (byte-at buffer index)]
+    (when-let [b1 (byte-at buffer (inc (int index)))]
+      (when-let [b2 (byte-at buffer (+ (int index) 2))]
+        (when-let [b3 (byte-at buffer (+ (int index) 3))]
+          (+ b0
+             (bit-shift-left b1 8)
+             (bit-shift-left b2 16)
+             (bit-shift-left b3 24)))))))
+
 (defn signed-byte
   "One byte read as a signed 8-bit sample (-128…127)."
   [value]

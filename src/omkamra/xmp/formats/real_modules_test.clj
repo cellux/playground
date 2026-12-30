@@ -1,24 +1,39 @@
 (ns omkamra.xmp.formats.real-modules-test
   "An optional smoke check over real modules.
 
-  Synthetic fixtures test what the format *says*; real modules test what
-  trackers actually *wrote*, and the two are not the same file. This walks the
-  gitignored `test-modules/` directory (modules are not committed) and parses
-  every file it finds, asserting each becomes a well-formed module. With no such
-  directory the check reports that and asserts nothing else, so a checkout
-  without modules is not a failure."
+  Synthetic fixtures test what a format *says*; real modules test what trackers
+  actually *wrote*, and the two are not the same file. This walks the gitignored
+  `test-modules/` directory (modules are not committed) and parses every module
+  it finds, asserting each becomes a well-formed module. With no such directory
+  the check reports that and asserts nothing else, so a checkout without modules
+  is not a failure.
+
+  To fetch some, `curl` from `https://modland.com/pub/modules/<Format>/<Author>/`
+  (see the DIARY); they are ignored by git precisely so this can be ad hoc."
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [omkamra.xmp.formats.mod :as mod]
+            [omkamra.xmp.formats.s3m :as s3m]
             [omkamra.xmp.module :as module]))
 
+(def ^:private module-extensions
+  "The extensions the player claims, so the check reads modules and not a scratch
+  file someone left beside them."
+  #{"mod" "s3m" "xm" "it"})
+
 (defn- real-module-files
-  "Every regular file directly under `test-modules/`, or an empty seq."
+  "Every module directly under `test-modules/`, or an empty seq."
   []
   (let [directory (io/file "test-modules")]
     (if (.isDirectory directory)
       (sort-by (fn [file] (.getName ^java.io.File file))
-               (filter (fn [file] (.isFile ^java.io.File file))
+               (filter (fn [file]
+                         (and (.isFile ^java.io.File file)
+                              (contains? module-extensions
+                                         (str/lower-case
+                                          (or (second (re-find #"\.([^.]+)$" (.getName ^java.io.File file)))
+                                              "")))))
                        (.listFiles directory)))
       [])))
 
@@ -34,6 +49,16 @@
             (when (pos? read) (recur (+ offset read)))))))
     buffer))
 
+(defn- parse-any
+  "Parse `buffer` with whichever parser recognizes it."
+  [buffer]
+  (cond
+    (s3m/probe buffer) (s3m/parse buffer)
+    (mod/probe buffer) (mod/parse buffer)
+    :else (throw (ex-info "no parser recognizes this file"
+                          {:xmp/error :unsupported-format
+                           :size (count buffer)}))))
+
 (deftest real-modules-parse
   (let [files (real-module-files)]
     (if (empty? files)
@@ -41,7 +66,7 @@
           "no test-modules/ directory: real-module smoke check skipped")
       (doseq [file files]
         (testing (.getName ^java.io.File file)
-          (let [module (mod/parse (read-bytes file))]
+          (let [module (parse-any (read-bytes file))]
             (is (module/valid? module))
             (is (pos? (count (:patterns module))))
             (is (every? (fn [pattern] (= 64 (:rows pattern))) (:patterns module)))

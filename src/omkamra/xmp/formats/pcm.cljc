@@ -1,0 +1,70 @@
+(ns omkamra.xmp.formats.pcm
+  "Decoding a file's sample bytes into the pool's one element type.
+
+  A module may store its samples 8- or 16-bit wide and signed or unsigned, but
+  the pool holds one thing: a sequence of signed 16-bit frames. An 8-bit source
+  is scaled by 256, so a full-scale 8-bit sample is a full-scale 16-bit one; an
+  unsigned source has its midpoint taken out, which is what `libxmp`'s
+  `convert_signal` does. Decoding happens here and only here, so two parsers
+  cannot disagree about what a byte means.
+
+  A decode reads what the file has: a sample that runs past the end of the buffer
+  is truncated to the frames that fit, because the last sample of a real module
+  is often short and `libxmp` shortens it rather than refusing the module."
+  (:require [omkamra.xmp.bytes :as bytes]))
+
+(defn allocate
+  "A signed 16-bit PCM buffer of `frames` frames."
+  [frames]
+  #?(:clj (short-array (int frames))
+     :cljs (js/Int16Array. frames)))
+
+(defn put!
+  [pcm index value]
+  #?(:clj (aset ^shorts pcm (int index) (short value))
+     :cljs (aset pcm index value)))
+
+(defn- decode
+  "Read `frames` frames at byte `offset`, `stride` bytes apiece, through `read`.
+
+  `read` returns one frame as a signed 16-bit value given a byte offset; the
+  frames that do not fit in the buffer are not read at all."
+  [buffer offset frames stride read]
+  (let [offset (max 0 (int offset))
+        available (max 0 (- (bytes/byte-count buffer) offset))
+        frames (min (max 0 (int frames)) (quot available stride))
+        pcm (allocate frames)]
+    (dotimes [index frames]
+      (put! pcm index (read buffer (+ offset (* index stride)))))
+    pcm))
+
+(defn signed-8
+  "`frames` signed 8-bit frames at `offset`, scaled into signed 16-bit."
+  [buffer offset frames]
+  (decode buffer offset frames 1
+          (fn [buffer index]
+            (* 256 (bytes/signed-byte (bytes/byte-at buffer index))))))
+
+(defn unsigned-8
+  "`frames` unsigned 8-bit frames at `offset`, scaled into signed 16-bit."
+  [buffer offset frames]
+  (decode buffer offset frames 1
+          (fn [buffer index]
+            (* 256 (- (long (bytes/byte-at buffer index)) 128)))))
+
+(defn- signed-16-le
+  [buffer index]
+  (let [value (long (bytes/u16le buffer index))]
+    (if (>= value 32768) (- value 65536) value)))
+
+(defn signed-16-bit
+  "`frames` signed 16-bit little-endian frames at `offset`."
+  [buffer offset frames]
+  (decode buffer offset frames 2
+          (fn [buffer index] (signed-16-le buffer index))))
+
+(defn unsigned-16-bit
+  "`frames` unsigned 16-bit little-endian frames at `offset`."
+  [buffer offset frames]
+  (decode buffer offset frames 2
+          (fn [buffer index] (- (long (bytes/u16le buffer index)) 32768))))

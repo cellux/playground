@@ -387,3 +387,102 @@ loop and keeps only the looped part.
 **Deliberately out of scope:** the Soundtracker subtype and its effect
 conversions, and Startrekker's AM-synth extras (a companion file the player has
 no concept of).
+
+## D15 — the S3M parser's decisions (P9), and the model fields it forced
+
+`omkamra.xmp.formats.s3m` follows `libxmp`'s `s3m_load.c` closely. What follows is
+where it had to *decide* something, and what P9 added to the model and the packer
+to avoid deciding silently.
+
+### The layout, in file order
+
+A 96-byte header, then **the order list** (`ordnum` bytes), then one paragraph
+pointer per instrument, then one per pattern, then a 32-byte default-pan table
+when the header's `dp` byte is `0xfc`, then patterns, instrument headers and
+sample data wherever their paragraphs point. The order list before the pointer
+tables is the part that is easy to get wrong; reading the pointers first produces
+plausible-looking garbage.
+
+A pattern is a length word and a byte stream: `0` ends a row, anything else is a
+flag whose low five bits name a channel and whose bits 5/6/7 say that a
+note-and-instrument, a volume and an effect follow. The byte budget is
+**counted honestly** — every byte, the flag bytes included, is one of it — so a
+pattern cannot read past its declared length into the next region. `libxmp`
+under-counts that budget and relies on the 64-row cap instead; honest counting
+gives the same result for every real file (all six test modules end their
+patterns with all 64 rows and budget to spare) and is safer for a damaged one.
+
+### Channels are dropped, not silenced — a deliberate deviation
+
+`libxmp` keeps every channel up to the last enabled one, centres the ones routed
+to AdLib FM (`(setting & 0x1f) >= 0x10`) and disabled ones (`0xff`), and will
+still play events written there. This player drops them instead and renumbers the
+survivors, because in this model a channel *is* a voice: neither kind can sound,
+so keeping one only spends a voice. The renumbering is a lookup, so an event on a
+dropped channel is dropped rather than landing on a kept one. No real S3M in
+`test-modules/` has such a channel; the behaviour is covered by a synthetic test.
+
+### Samples
+
+`ffi` 1 means the data is signed and `ffi` 2 unsigned (`SAMPLE_FLAG_UNS`); all
+six real test modules are `ffi` 2 and their raw bytes really do cluster around
+128, so the conversion is not a guess. 16-bit data is little-endian. A loop that
+no longer encloses anything is dropped and one reaching past the frames that fit
+is clamped, as `libxmp` does. A sample with no frames gets **no subinstrument**,
+which is how `libxmp` spells a sample that cannot sound.
+
+Two things are **refused** rather than misread, because this player cannot serve
+them: ADPCM samples (`pack == 4`) and stereo samples. A `pack` that is neither 0
+nor 4 is read as uncompressed, which is what `libxmp` does.
+
+An **AdLib FM instrument** (`type >= 2`) keeps its name, volume and tuning (an
+FM patch plays an octave up, so its transpose gains 12) but has no PCM. This is
+a stated non-goal in the plan ("no AdLib/OPL channels"), and it is exactly what
+`libxmp`'s non-core build leaves behind, so the instrument is present and silent
+rather than absent.
+
+### Effects
+
+S3M numbers effects `1`–`Z` by letter, and `s3m_load.c`'s `fx` table plus
+`xlat_fx` turn them into `libxmp`'s `FX_*` codes. The translation is a table and a
+small function, tested case by case, including the three places it is not a plain
+mapping: `Txx` below `0x20` is dropped, `SCx`/`SDx`/`SEx` keep the sub-effect
+nibble whole (the S3M sub-effect number *is* the `EX_*` code), and `Xxx` doubles
+its value (so the S3M range `0x00`–`0x80` covers `0x00`–`0xff`) with `XA4` meaning
+surround rather than a position.
+
+### The volume column
+
+The file stores one less than the volume means, in a byte: a stored `0` is a
+volume of `1` and a stored `255` wraps to `0`, which is how an S3M says "no
+volume column". Both are reproduced.
+
+### What P9 added to the model and the packer
+
+Three facts a parser knows and the engine cannot derive, so the model carries
+them instead of the engine guessing from `:format`:
+
+* **`:tracker-version`** (int) — the raw tracker/version word.
+* **`:master-volume`** (int) — the file's requested mix volume on a 0–127 scale
+  whose base is 48 (the engine scales by `mvol / 48`; 48 is unity, which is what
+  a format that has no mix volume effectively says). `libxmp`'s per-format
+  `mvolbase` is 48 wherever it is set at all, so one base serves every format.
+* **`:amiga-mod-range`** (a `module/flags` bit) — clamp an Amiga period to the
+  MOD note range (`PERIOD_MODRNG`). `libxmp` sets it for MOD and Soundtracker
+  (and for an S3M whose header asks, `S3M_AMIGA_RANGE`) but leaves Startrekker
+  `FLT`/`EXO` without it, so it belongs to the file and not to the format name.
+
+`pack/header-version` is now **2**; the header region grew these two scalars.
+
+### Deliberately deferred, and why
+
+`flow_mode` — the bitmask of pattern-flow behaviours (`s3m_load.c` picks
+`FLOW_MODE_ST3_321`, `_ST3_301`, `MPT_116`, `ORPHEUS` or `IT_210` from the same
+version tests that name the tracker) — is **not** in the model yet. It selects
+engine behaviour, so it belongs with the engine (P13/P16) rather than being
+guessed at in a parser; `:tracker-version` is carried precisely so that phase can
+derive it without re-reading the file. The tracker *name* and the `:st3-bugs`
+quirk it implies are computed now, because those are quirks the effect code uses.
+
+Also out of scope, as in P8: the Soundtracker subtype's effect conversions and
+Startrekker's AM-synth companion data.

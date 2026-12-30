@@ -27,6 +27,7 @@
   conversions, and Startrekker's AM-synth extras (which live in a companion file
   the player has no concept of). Both are noted where they would apply."
   (:require [omkamra.xmp.bytes :as bytes]
+            [omkamra.xmp.formats.pcm :as pcm]
             [omkamra.xmp.module :as module]))
 
 ;; ---------------------------------------------------------------------------
@@ -57,42 +58,6 @@
 (def ^:private st-period-set (set st-periods))
 
 (def ^:private st-max-pattern-errors 22)
-
-;; ---------------------------------------------------------------------------
-;; Typed PCM
-;; ---------------------------------------------------------------------------
-
-(defn- pcm-array
-  "A signed 16-bit PCM buffer of `length` frames."
-  [length]
-  #?(:clj (short-array (int length))
-     :cljs (js/Int16Array. length)))
-
-(defn- set-pcm!
-  [pcm index value]
-  #?(:clj (aset ^shorts pcm (int index) (short value))
-     :cljs (aset pcm index value)))
-
-(defn- sample-pcm
-  "Read up to `length` signed 8-bit frames at `offset` as signed 16-bit frames.
-
-  MOD, FLT and ST sample data is signed 8-bit (unlike S3M's unsigned data, which
-  its own parser will convert); scaling by 256 puts every sample of every format
-  on one path in the pool.
-
-  A sample that runs past the end of the file is truncated to what is there — the
-  last sample of an otherwise complete module is short surprisingly often, and
-  libxmp shortens it rather than refusing the module. Structural damage (missing
-  pattern data) is still a failure; a short sample is just a short sample."
-  [buffer offset length]
-  (let [offset (max 0 (int offset))
-        available (max 0 (- (bytes/byte-count buffer) offset))
-        length (min (int length) available)
-        pcm (pcm-array length)]
-    (dotimes [index length]
-      (set-pcm! pcm index
-                (* 256 (bytes/signed-byte (bytes/byte-at buffer (+ offset index))))))
-    pcm))
 
 ;; ---------------------------------------------------------------------------
 ;; The 4-byte event
@@ -178,10 +143,14 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private fixed-magics
-  {"M.K." {:format :mod :tracker "Protracker" :channels 4 :quirks #{:protracker}}
-   "M!K!" {:format :mod :tracker "Protracker" :channels 4 :quirks #{:protracker}}
-   "N.T." {:format :mod :tracker "Noisetracker" :channels 4 :quirks #{:no-bpm}}
-   "M&K!" {:format :mod :tracker "Noisetracker" :channels 4 :quirks #{:no-bpm}}
+  {"M.K." {:format :mod :tracker "Protracker" :channels 4 :quirks #{:protracker}
+           :flags #{:amiga-mod-range}}
+   "M!K!" {:format :mod :tracker "Protracker" :channels 4 :quirks #{:protracker}
+           :flags #{:amiga-mod-range}}
+   "N.T." {:format :mod :tracker "Noisetracker" :channels 4 :quirks #{:no-bpm}
+           :flags #{:amiga-mod-range}}
+   "M&K!" {:format :mod :tracker "Noisetracker" :channels 4 :quirks #{:no-bpm}
+           :flags #{:amiga-mod-range}}
    "FLT4" {:format :flt :tracker "Startrekker" :channels 4 :quirks #{}}
    "EXO4" {:format :flt :tracker "Startrekker" :channels 4 :quirks #{}}
    "FLT8" {:format :flt :tracker "Startrekker" :channels 8 :quirks #{}}
@@ -213,12 +182,12 @@
             (let [channels (+ (* 10 (- (long a) 0x30)) (- (long b) 0x30))]
               (when (<= 1 channels max-channels)
                 {:format :mod :tracker "FastTracker" :channels channels
-                 :quirks #{:protracker}}))
+                 :quirks #{:protracker} :flags #{:amiga-mod-range}}))
             (and (digit? a) (= 0x43 b) (= 0x48 c) (= 0x4e d))
             (let [channels (- (long a) 0x30)]
               (when (<= 1 channels max-channels)
                 {:format :mod :tracker "FastTracker" :channels channels
-                 :quirks #{:protracker}}))
+                 :quirks #{:protracker} :flags #{:amiga-mod-range}}))
             :else nil)))))
 
 ;; ---------------------------------------------------------------------------
@@ -272,8 +241,8 @@
                  (conj result (module/sample {:name (:name header)
                                               :volume (long (or volume 0))
                                               :finetune (long (or finetune 0))})))
-          (let [pcm (sample-pcm buffer (+ offset skip) length)
-                actual (long (module/frame-count pcm))
+          (let [sample (pcm/signed-8 buffer (+ offset skip) length)
+                actual (long (module/frame-count sample))
                 ;; A truncated sample's loop has to shrink with it, and a loop
                 ;; that no longer encloses anything is dropped.
                 loop-start (min (long (or loop-start 0)) actual)
@@ -285,27 +254,13 @@
                    (+ offset skip length)
                    (conj result
                          (module/sample {:name (:name header)
-                                         :data pcm
+                                         :data sample
                                          :loop-start loop-start
                                          :loop-end loop-end
                                          :volume (long (or volume 0))
                                          :finetune (long (or finetune 0))
                                          :flags flags}))))))
       [result offset])))
-
-(defn- one-instrument-per-sample
-  "A MOD has no instruments: sample `i` is instrument `i`, played across the
-  whole keyboard. The model still gets one instrument per sample so the engine
-  has a single shape to read, with a one-entry keymap because a MOD keymap is
-  trivial (the play path is sample-numbered, not key-mapped)."
-  [samples]
-  (mapv (fn [index sample]
-          (module/instrument {:keymap [[0 0]]
-                              :subinstruments [{:sample index
-                                                :volume (long (:volume sample))
-                                                :finetune (long (:finetune sample))}]}))
-        (range)
-        samples))
 
 ;; ---------------------------------------------------------------------------
 ;; ProTracker / Noisetracker / Startrekker
@@ -428,10 +383,10 @@
       :initial-speed 6
       :initial-bpm 125
       :global-volume 64
-      :flags #{}
+      :flags (or (:flags descriptor) #{})
       :quirks (:quirks descriptor)
       :samples samples
-      :instruments (one-instrument-per-sample samples)
+      :instruments (module/instruments-for-samples samples)
       :patterns patterns})))
 
 (defn parse-mod
@@ -607,10 +562,10 @@
       :initial-speed 6
       :initial-bpm 125
       :global-volume 64
-      :flags #{}
+      :flags #{:amiga-mod-range}
       :quirks #{:no-bpm}
       :samples samples
-      :instruments (one-instrument-per-sample samples)
+      :instruments (module/instruments-for-samples samples)
       :patterns patterns-models})))
 
 ;; ---------------------------------------------------------------------------

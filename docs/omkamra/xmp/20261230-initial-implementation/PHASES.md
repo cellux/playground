@@ -236,7 +236,7 @@ verified; corrupt inputs throw descriptive errors; JVM tests green.
 
 ---
 
-## P9 — S3M parser
+## P9 — S3M parser (done)
 
 **Deliverables.** `SCRM`, 8/16-bit mono PCM, AdLib channels skipped, shared effect
 memory, volume column, default pan, C2SPD. Synthetic fixtures.

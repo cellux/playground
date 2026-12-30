@@ -432,23 +432,77 @@ To refetch: `curl` from `https://modland.com/pub/modules/<Format>/<Author>/`.
 and reading the served `omkamra.xmp.formats.mod.js`; it used `u16be`, so it was
 the current code). `clj-kondo` and `cljfmt` clean over `src/omkamra/xmp`.
 
+## 2026-12-30T21:10Z — P9 done (S3M parser)
+
+`omkamra.xmp.formats.s3m` plus a shared `omkamra.xmp.formats.pcm`, which is now
+the one place that decodes a file's sample bytes into the pool's signed 16-bit
+frames (`libxmp`'s `convert_signal` and its 8→16 scaling, stated once). P8's MOD
+parser was moved onto it. Conventions and deviations are **D15**.
+
+**The layout was the thing to get wrong.** An S3M stores the *order list*
+immediately after the 96-byte header, and only then the instrument and pattern
+parapointers; reading the pointers first yields plausible nonsense (I did, and
+the first instrument "paragraph" landed inside the header). Once corrected, all
+six real modules parse, and a walk over every pattern shows all 64 rows decoded
+with byte budget to spare — which is the strongest evidence the packed-pattern
+accounting is right.
+
+**Two model gaps surfaced, and P9 closed them rather than dropping them.** An S3M
+asks for a *mix volume* (`mv`, derived per file-format word, base 48) that the
+model had nowhere to put, and for a *period range* (`S3M_AMIGA_RANGE`) that
+`module/flags` had no bit for — and which `libxmp` sets for MOD and Soundtracker
+too, so P8's parsers were silently not saying it. The model gained
+`:master-volume` and the `:amiga-mod-range` flag; the packer's header gained it
+and `:tracker-version`, and `header-version` is now 2. `flow_mode` was
+deliberately *not* invented here (see D15): it selects engine behaviour, and
+`:tracker-version` is carried so P13/P16 can derive it from the file.
+
+**Deliberate deviations, both tested.** Channels routed to AdLib FM or disabled
+are *dropped* and the rest renumbered, where `libxmp` keeps them silent — in this
+model a channel is a voice. FM *instruments* stay, silent, with their name and
+tuning (an octave up), which is what `libxmp`'s non-core build does. ADPCM and
+stereo samples are refused rather than misread.
+
+**The tests caught a fixture bug, which is the point of fixtures.** My first
+`s3m-note-byte` wrote `note - 13`; an S3M packs a note as `octave·16 + semitone`,
+so the round trip was off. The synthetic tests failed loudly and the fix is in
+the fixture.
+
+**Gate.** `(omkamra.xmp.tests/run-jvm)` → `64 tests, 370 assertions, 0 failures,
+0 errors`, over 13 real modules (7 MOD-family, 6 S3M) and 31 synthetic ones.
+`(omkamra.dsp.tests.suite/run-jvm)` is unchanged and green (452/3753). The
+`.cljc` compiles into the `:omkamra.xmp` page build with 0 warnings, and the
+served `omkamra.xmp.formats.s3m.js` carries the current code (`amiga-mod-range`
+present, 54754 bytes). `clj-kondo` and `cljfmt` clean over `src/omkamra/xmp`.
+
+Real modules for the smoke check, in the gitignored `test-modules/`:
+ProTracker ×2, FastTracker/6CHN ×2, Startrekker FLT8, Soundtracker ×2, and S3M ×6
+(Purple Motion, Skaven ×2, Necros, Basehead, Sonic).
+
 ## HANDOFF
 
-P0–P8 are complete (all `omkamra.dsp` extensions, the module model and packager,
-and the MOD-family parser). Next is **P9 — the S3M parser**:
+P0–P9 are complete (all `omkamra.dsp` extensions, the module model and packager,
+and the MOD-family and S3M parsers). Next is **P10 — the XM parser**:
 
-1. `omkamra.xmp.formats.s3m` (`.cljc`), following `libxmp/src/loaders/s3m_load.c`.
-   `SCRM` magic at offset 44; little-endian header (`ordnum`, `insnum`, `patnum`,
-   `flags`, `cwtv`, `ffi`, `is`, `it`); 32-byte sample headers and 80-byte
-   instrument headers; the packed pattern layout (a length word, then `row: u8`,
-   `channel: u8`, `note/ins/vol/cmd/inf: u8`, terminated by `0`); AdLib channels
-   (flags bit 7) skipped; the shared effect memory and volume column; default pan
-   and `C2SPD` tuning.
-2. Note that S3M sample data is **unsigned** 8-bit (`SAMPLE_FLAG_UNS` in
-   libxmp); convert it, unlike MOD. 16-bit samples are signed little-endian.
-3. Fixtures in `omkamra.xmp.tests.fixtures`, a synthetic test namespace, the
-   namespace added to `omkamra.xmp.tests/test-namespaces`, and a few real
-   modules dropped into `test-modules/`; the gate is `(omkamra.xmp.tests/run-jvm)`.
+1. `omkamra.xmp.formats.xm` (`.cljc`), following `libxmp/src/loaders/xm_load.c`
+   and `load_helpers.c`. Header: `Extended Module: ` + name + 0x1a + tracker +
+   version; the v1.04 header is `size`-prefixed, so read `size` and skip to it.
+   Little-endian throughout.
+2. Instruments come first: a 33-byte name, a type byte, 263 sample-header bytes,
+   then **the sample headers**, then **patterns**, then sample data — a different
+   order from S3M. `flags` bit 0 is linear frequency (`m->period_type =
+   PERIOD_LINEAR`), bit 1 is the Amiga table. Envelopes carry sustain and loop
+   points, keymaps are **multi-sample**, and each instrument has auto-vibrato and
+   a fadeout.
+3. Sample data is **delta-encoded** (byte-to-byte differences) and may be 8- or
+   16-bit, signed either way; it must be integrated before it reaches the pool.
+   `xm_load.c` also sets `mvolbase = 48` conditionally — check that before
+   setting `:master-volume`.
+4. Reject cleanly and specifically: v1.02/1.03 (samples stored after patterns),
+   ADPCM4 (`reserved == 0xad`), and OXM (Vorbis).
+5. Fixtures in `omkamra.xmp.tests.fixtures`, a test namespace added to
+   `omkamra.xmp.tests/test-namespaces`, and real `.xm` files dropped into
+   `test-modules/` (the smoke check already dispatches by format extension).
 
-Then P10–P19 (XM, IT, scanner, engine, worklet host, UI). The rest of `PHASES.md`
+Then P11–P19 (IT, scanner, engine, worklet host, UI). The rest of `PHASES.md`
 is unstarted.

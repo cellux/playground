@@ -53,9 +53,13 @@
   kernel can refuse a region it does not understand rather than misread it."
   [:format :quirks :flags :initial-speed :initial-bpm :global-volume :channels
    :order-length :end-order :restart :pattern-count :track-count
-   :instrument-count :sample-count :pcm-frames :version])
+   :instrument-count :sample-count :pcm-frames :tracker-version :master-volume
+   :version])
 
-(def header-version 1)
+(def header-version
+  "The layout version, bumped whenever the header region's shape changes: 2 added
+  `:tracker-version` and `:master-volume`."
+  2)
 
 (def ^:private header-index
   (into {} (map-indexed (fn [index field] [field index])) header-fields))
@@ -225,6 +229,8 @@
     (set-field! :instrument-count (count (:instruments module)))
     (set-field! :sample-count (count (:samples module)))
     (set-field! :pcm-frames (:pcm-frames module))
+    (set-field! :tracker-version (:tracker-version module))
+    (set-field! :master-volume (:master-volume module))
     (set-field! :version header-version))
   region)
 
