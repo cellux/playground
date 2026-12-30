@@ -88,6 +88,71 @@
            (get-in wasm [:memory :regions :scratch])))
     (is (= 8192 (get-in wasm [:memory :regions :state :offset])))))
 
+(deftest mixed-and-integer-state-arenas-are-typed
+  ;; P2a: a single non-float slot no longer boxes the whole arena.
+  (let [mixed {:dsp/kind :function
+               :name 'mixed-state
+               :params [{:name 'sample :type :float}]
+               :state [{:name 'phase :init 0.0 :next '(+ phase 0.25)}
+                       {:name 'count :type :int :init 0 :next '(+ count 1)}]
+               :process {:input :sample}
+               :return-type :float
+               :body ['(+ phase (int->float count))]}
+        all-int {:dsp/kind :function
+                 :name 'int-state
+                 :params [{:name 'sample :type :float}]
+                 :state [{:name 'count :type :int :init 0 :next '(+ count 1)}]
+                 :process {:input :sample}
+                 :return-type :float
+                 :body ['(int->float count)]}
+        float-only {:dsp/kind :function
+                    :name 'float-state
+                    :params [{:name 'sample :type :float}]
+                    :state [{:name 'phase :init 0.0 :next '(+ phase 0.25)}]
+                    :process {:input :sample}
+                    :return-type :float
+                    :body ['phase]}
+        mixed-js (dsp/compile mixed {:target :js :entry :process})
+        int-js (dsp/compile all-int {:target :js :entry :process})
+        float-js (dsp/compile float-only {:target :js :entry :process})]
+    (testing "a mixed float/int arena splits into a Float32Array and an Int32Array"
+      (is (str/includes? (:source mixed-js) "new Float32Array"))
+      (is (str/includes? (:source mixed-js) "new Int32Array"))
+      (is (not (str/includes? (:source mixed-js) "new Array("))))
+    (testing "an all-integer arena is one Int32Array"
+      (is (str/includes? (:source int-js) "new Int32Array"))
+      (is (str/includes? (:source int-js) "new Float32Array(0)")))
+    (testing "an all-float f32 arena keeps Float32Array"
+      (is (str/includes? (:source float-js) "new Float32Array"))
+      (is (str/includes? (:source float-js) "new Int32Array(0)")))
+    (testing "the mixed definition still renders on the interpreter"
+      (let [artifact (dsp/compile mixed {:target :interpreter :entry :process})
+            input (float-array [0.0 0.0])
+            output (float-array 2)]
+        (dsp/invoke artifact input output 2)
+        (is (= [0.0 1.25] (mapv double (vec output))))))))
+
+(deftest wasm-f64-aligns-each-state-slot-by-its-own-size
+  ;; Ext 2: an int slot in an f64 block is four bytes, not over-aligned to eight.
+  (let [definition {:dsp/kind :function
+                    :name 'f64-packed
+                    :params [{:name 'sample :type :float}]
+                    :state [{:name 'level :type :float :init 0.0
+                             :next '(+ level 0.25)}
+                            {:name 'a :type :int :init 0 :next '(+ a 1)}
+                            {:name 'b :type :int :init 0 :next '(+ b 1)}]
+                    :process {:input :sample}
+                    :return-type :float
+                    :body ['(+ level (int->float (+ a b)))]}
+        layout (get-in (dsp/compile definition {:target :wasm :entry :process
+                                                :precision :f64})
+                       [:memory :state-layout])
+        base (get-in layout [0 :offset])]
+    ;; level is eight bytes; a and b pack at four-byte alignment (a is not
+    ;; followed by an eight-byte slot), rather than each taking eight.
+    (is (= 8 (- (get-in layout [1 :offset]) base)))
+    (is (= 12 (- (get-in layout [2 :offset]) base)))))
+
 (deftest local-array-bounds-and-diagnostics
   (let [base {:dsp/kind :function
               :name 'scratch-bounds

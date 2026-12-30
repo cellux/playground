@@ -101,3 +101,27 @@ Ext 6 (P6) replaces the static bound with `memory.grow`: `:capacity` may then
 become optional, the host grows linear memory for a larger upload, and every
 typed-array view is refreshed when `memory.buffer` changes. Until then a
 `memory.grow` is not attempted and the region is sized once at compile time.
+
+## D7 — Ext 2 splits the JS arena by physical class; Wasm aligns per slot
+
+The JavaScript instance arena is **two arrays**: a `Float32Array` (f32) or
+`Float64Array` (f64) for float slots, and an `Int32Array` for int and boolean
+slots, each packed in logical order. A logical slot's physical index is its
+position among slots of its class. The generated kernel object exposes both —
+`state` (float) and `stateInt` (int) — and a host that reads a special slot or
+restores a fused partition computes the physical location from the ABI's state
+declarations (`kernels/js.cljs`). A typed arena stores a boolean as `0`/`1`, so a
+boolean state load coerces back with `!!`.
+
+A callee consequently takes **two** base parameters (`__dsp_base_f`,
+`__dsp_base_i`), one per arena; a call site passes its partition's first float
+and first int physical offsets. This replaces the single flat boxed-or-float
+arena and the single base.
+
+On Wasm, each state slot is aligned to its own element size (4 bytes for
+`i32`/`:boolean`, the block width for `:float`) rather than the block width for
+every slot, so an int in an f64 block is four bytes (Ext 2). A **partition
+start** is aligned to the block width, which is what keeps a callee's layout the
+enclosing layout translated by a constant (D47): an eight-aligned base makes
+`base + align(x, a)` equal `align(base + x, a)` for the four- and eight-byte
+alignments in play.

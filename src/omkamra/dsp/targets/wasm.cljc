@@ -127,17 +127,22 @@
 (defn- state-memory-layout
   "Lay a function's state slots out in linear memory, in slot order.
 
-  Every slot is placed at the *block's* element alignment rather than at its own, so
-  an int slot in an f64 block is padded to eight bytes. A definition's slots are
-  addressed relative to the partition base it is handed (D47), so its partition's
-  layout has to be the enclosing layout translated by a constant — and aligning
-  `base + x` equals `base + align(x)` only when the base and every entry offset are
-  multiples of the element size."
-  [states start]
+  A slot is placed at its own element alignment (4 bytes for `i32`/`:boolean`,
+  the block width for `:float`), so an int slot in an f64 block is four bytes
+  rather than eight (Ext 2). A *partition start* is aligned to the block width
+  instead: a definition's slots are addressed relative to the partition base it
+  is handed (D47), so its partition layout has to be the enclosing layout
+  translated by a constant — `base + align(x)` equals `align(base + x)` only when
+  the base is a multiple of every entry alignment, and a block-aligned base
+  guarantees that for the four- and eight-byte alignments in play."
+  [states start partition-starts]
   (reduce (fn [{:keys [next entries] :as layout} {:keys [index type size constant]}]
             (let [element-bytes (if (= type :float) (float-bytes) 4)
                   size (or size 1)
-                  offset (align next (float-bytes))
+                  alignment (if (contains? partition-starts index)
+                              (float-bytes)
+                              element-bytes)
+                  offset (align next alignment)
                   entry {:index index
                          :offset offset
                          :type type
@@ -189,7 +194,8 @@
   body are relative to the base it is handed — and the enclosing layout, which
   assigns the whole arena, is not the layout its body is emitted with (D47)."
   [definition]
-  (:entries (state-memory-layout (:state definition) 0)))
+  (:entries (state-memory-layout (:state definition) 0
+                                 (set (map :base (:call-partitions definition))))))
 
 (defn- arena-count
   [slots]
@@ -308,9 +314,10 @@
         shared-offset (+ lanes-offset lanes-bytes)
         shared-bytes (* shared-count channel-stride)
         state-start (+ shared-offset shared-bytes)
-        state-layout (state-memory-layout (:state ir) state-start)
+        state-layout (state-memory-layout (:state ir) state-start
+                                          (set (map :base (:call-partitions ir))))
         scratch-start (:next state-layout)
-        scratch-layout (state-memory-layout (:scratch ir) scratch-start)
+        scratch-layout (state-memory-layout (:scratch ir) scratch-start #{})
         table? (table-active?)
         table-offset (align (:next scratch-layout) table-stride-bytes)
         table-bytes (if table? (* (inc table-entry-count) table-stride-bytes) 0)

@@ -34,9 +34,9 @@
         source (:source artifact)]
     (is (= 2 (count (:definitions (:js-ir artifact)))))
     (is (str/includes? source "__dsp_fn0_"))
-    (is (re-find #"__dsp_fn0_[A-Za-z0-9_]*\(1, frames, sampleRate, " source)
-        "the first `accumulate` site passes its partition base")
-    (is (re-find #"__dsp_state_1\[\(__dsp_base \+ 0\)\]" source)
+    (is (re-find #"__dsp_fn0_[A-Za-z0-9_]*\(1, 0, frames, sampleRate, " source)
+        "the first `accumulate` site passes its float and int partition bases")
+    (is (re-find #"__dsp_state_1\[\(0 \+ __dsp_base_f\)\]" source)
         "a callee addresses state relative to the base it was handed")))
 
 (deftest javascript-backend-emits-standalone-es-module

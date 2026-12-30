@@ -42,13 +42,14 @@
   :saturating)
 
 (def ^:dynamic *callee*
-  "The calling context while a definition's body is emitted: `{:base form-or-nil
-  :names {definition-id emitted-name}}`.
+  "The calling context while a definition's body is emitted.
 
-  `:base` is the form naming the enclosing definition's arena offset, or nil for
-  the process entry, whose arena starts at zero and therefore pays nothing; every
-  callee adds it to the relative state indices its IR carries (D47). `:names` is one
-  map for the whole module, so a call site finds its callee's emitted name."
+  `:names` is one map for the whole module, so a call site finds its callee's
+  emitted name. `:layout` is the current definition's split-arena layout (Ext 2),
+  and `:float-base`/`:int-base` are the forms naming its partition base in each
+  arena, or nil for the process entry, whose arenas start at zero and therefore
+  pay nothing. A callee adds its base to the relative state indices its IR
+  carries (D47)."
   nil)
 
 (def ^:dynamic *region-ids*
@@ -60,34 +61,40 @@
   site records the fact on its `:call`."
   #{})
 
-(def ^:private arena-base-name
-  "The callee ABI's base parameter. Prefixed like everything else the emitter
-  introduces, so it cannot collide with a control or a lowered local."
-  '__dsp_base)
+(def ^:private arena-float-base-name
+  "The callee ABI's float-arena base parameter (Ext 2). Prefixed like everything
+  else the emitter introduces, so it cannot collide with a control or a local."
+  '__dsp_base_f)
 
-(defn- arena-base
-  "The form to add to a state index, or nil for the entry."
-  []
-  (:base *callee*))
+(def ^:private arena-int-base-name
+  "The callee ABI's int-arena base parameter (Ext 2)."
+  '__dsp_base_i)
 
-(defn- based-index
-  "A state or scratch index, offset by the enclosing definition's base."
-  [index]
-  (if-let [base (arena-base)]
-    (list '+ base index)
-    index))
+(defn- class-base-before
+  "How many slots of `class` precede logical slot `partition-base`."
+  [class partition-base]
+  (count (remove nil? (take partition-base (get (:layout *callee*) class)))))
+
+(defn- class-base-form
+  "The form for one class's base at a call site: the partition's first slot of
+  that class in this arena, plus the enclosing definition's own base for the class
+  when it is itself a callee."
+  [class partition-base]
+  (let [physical (class-base-before class partition-base)
+        enclosing (if (= class :float)
+                    (:float-base *callee*)
+                    (:int-base *callee*))]
+    (cond
+      (nil? enclosing) physical
+      (zero? physical) enclosing
+      :else (list '+ enclosing physical))))
 
 (defn- call-base-form
-  "The arena base a call passes for its callee's partition (D19): the call site's
-  offset, plus the enclosing definition's own base when it is a callee rather than
-  the entry."
+  "The two arena bases a call passes for its callee's partition (Ext 2): the
+  float and int physical offsets of the partition's first slot of each class."
   [partition-base]
-  (let [offset (or partition-base 0)
-        enclosing (arena-base)]
-    (cond
-      (nil? enclosing) offset
-      (zero? offset) enclosing
-      :else (list '+ enclosing offset))))
+  [(class-base-form :float (long (or partition-base 0)))
+   (class-base-form :int (long (or partition-base 0)))])
 
 (defn- callee-name
   [function-id]
@@ -249,7 +256,12 @@
                 :definitions (into (array-map)
                                    (map (fn [[id definition]]
                                           [id (merge {:params (:params definition)
-                                                      :body (lower-statement (:body definition))}
+                                                      :body (lower-statement (:body definition))
+                                                      ;; Ext 2 needs a callee's own slot
+                                                      ;; classes to compute its split-arena
+                                                      ;; layout.
+                                                      :state (:state definition)
+                                                      :scratch (:scratch definition)}
                                                      (common/abi-flags definition))]))
                                    (:definitions ir))})
     (throw (ex-info "unsupported IR entry in JS lowering" {:ir ir}))))
@@ -263,6 +275,7 @@
 ;; `process` are the ABI's, and are the one place Squint's mangling is invisible
 ;; to the host.
 (def ^:private state-arena '__dsp_state)
+(def ^:private state-int-arena '__dsp_state_int)
 (def ^:private data-name '__dsp_data)
 (def ^:private set-buffer-name '__dsp_set_buffer)
 (def ^:private frame-counter 'frame)
@@ -368,11 +381,33 @@
       :and (list 'and (boolean-form left) (boolean-form right))
       :or (list 'or (boolean-form left) (boolean-form right)))))
 
-(defn- index-form
-  [statement]
-  (based-index (if-let [element-index (:element-index statement)]
-                 (list '+ (:index statement) (expression-form element-index))
-                 (:index statement))))
+(defn- state-arena-access
+  "The `[arena index-form]` for a logical state/scratch slot access (Ext 2).
+
+  The arena is the float or int array the slot's class belongs to; the index is
+  the slot's physical offset in that arena, plus the enclosing callee's base for
+  its class and any element index."
+  [logical-index element-index]
+  (let [{:keys [layout float-base int-base]} *callee*
+        element-form (when element-index (expression-form element-index))
+        float-index (nth (:float layout) logical-index)
+        int-index (nth (:int layout) logical-index)
+        physical (fn [offset base]
+                   (let [parts (cond-> [offset]
+                                 base (conj base)
+                                 element-form (conj element-form))]
+                     (if (= 1 (count parts))
+                       (first parts)
+                       (apply list '+ parts))))]
+    (if (some? float-index)
+      [state-arena (physical float-index float-base)]
+      [state-int-arena (physical int-index int-base)])))
+
+(defn- state-access-form
+  "A `(aget arena index)` form for a logical state/scratch slot."
+  [logical-index element-index]
+  (let [[arena index] (state-arena-access logical-index element-index)]
+    (list 'aget arena index)))
 
 (defn- buffer-form
   [operation]
@@ -460,7 +495,13 @@
     :frame-offset (list '+ frame-counter (:offset expression))
     :frame-plus (list '+ frame-counter (expression-form (:offset expression)))
     (:state-load :array-load)
-    (coerce-form (:type expression) (list 'aget state-arena (index-form expression)))
+    (let [access (state-access-form (:index expression) (:element-index expression))]
+      ;; A typed arena stores a boolean slot as `0`/`1`, and `truth-form`
+      ;; compares with `true`, which `1` would fail; a boolean load puts the
+      ;; boolean back.
+      (if (= :boolean (:type expression))
+        (list 'js* "(!!~{})" access)
+        (coerce-form (:type expression) access)))
     :buffer-load (coerce-form :float
                               (list 'aget (buffer-form expression)
                                     (expression-form (:index expression))))
@@ -507,15 +548,16 @@
     ;; the arena nor the entry's buffers travel: only the partition base, the two
     ;; context values every definition may reference, and the arguments.
     :call (list* (callee-name (:function-id expression))
-                 (call-base-form (:base expression))
-                 'frames 'sampleRate
-                 ;; Something a callee needs by frame is handed the current frame
-                 ;; (F2) and something that reads a lane the lane region (F3) —
-                 ;; the caller's own, which is the one region a shared lane has.
-                 ;; The optional elements and the arguments are one seq, or `list*`
-                 ;; would splice only the last and a `when`'s nil would become a
-                 ;; literal argument.
-                 (concat (when (:frame? expression) ['frame])
+                 (concat (call-base-form (:base expression))
+                         ['frames 'sampleRate]
+                         ;; Something a callee needs by frame is handed the current
+                         ;; frame (F2) and something that reads a lane the lane
+                         ;; region (F3) — the caller's own, which is the one
+                         ;; region a shared lane has. The optional elements and the
+                         ;; arguments are one seq, or `list*` would splice only the
+                         ;; last and a `when`'s nil would become a literal
+                         ;; argument.
+                         (when (:frame? expression) ['frame])
                          (map expression-form (:args expression))))
     :convert (case (:operator expression)
                :int->float (coerce-form :float (expression-form (:value expression)))
@@ -580,8 +622,10 @@
                        (expression-form (:index statement))
                        (coerce-form (:type statement) (expression-form (:value statement))))
      (:state-store :array-store)
-     (list 'aset state-arena (index-form statement)
-           (coerce-form (:type statement) (expression-form (:value statement))))
+     (let [[arena index] (state-arena-access (:index statement)
+                                             (:element-index statement))]
+       (list 'aset arena index
+             (coerce-form (:type statement) (expression-form (:value statement)))))
      (throw (ex-info "unsupported statement in JS emission"
                      {:statement statement})))))
 
@@ -630,44 +674,69 @@
                     (repeat (or size 1) type))
                   (:scratch js-ir))))
 
-(defn- arena-form
-  "The arena value: zero-filled, of the arena's length.
+(defn- arena-class-layout
+  "The split-arena layout (Ext 2): for each logical arena slot, its physical
+  index in the float or int array (the other is nil), in `arena-slots` order,
+  plus the two array lengths.
 
-  A typed array when every slot is a float, so the common case keeps its element
-  type and pays nothing to zero it; `Array(n).fill(0)` otherwise. This is only
-  the arena's *shape* — `init` zeroes it again and writes the non-zero
-  initializers — where before it was a literal listing every slot's initial
-  value: a delay line whose whole state is zero was 48 000 of them, and the
-  module a megabyte of zeroes."
+  A float slot goes to the float array and an int or boolean slot to the int
+  array, each packed in logical order, so a mixed program pays one array per
+  physical class and nothing is boxed."
   [js-ir]
-  (let [slots (arena-slots js-ir)
-        total (count slots)]
-    (if (every? (fn [type] (= type :float)) slots)
-      (list (if (f64?) 'js/Float64Array. 'js/Float32Array.) total)
-      (list 'js* (str "new Array(" total ").fill(0)")))))
+  (loop [remaining (arena-slots js-ir)
+         float-index 0
+         int-index 0
+         float-layout (transient [])
+         int-layout (transient [])]
+    (if-let [type (first remaining)]
+      (if (= :float type)
+        (recur (rest remaining) (inc float-index) int-index
+               (conj! float-layout float-index) (conj! int-layout nil))
+        (recur (rest remaining) float-index (inc int-index)
+               (conj! float-layout nil) (conj! int-layout int-index)))
+      {:float (persistent! float-layout)
+       :int (persistent! int-layout)
+       :float-count float-index
+       :int-count int-index})))
+
+(defn- float-arena-form
+  [layout]
+  (list (if (f64?) 'js/Float64Array. 'js/Float32Array.) (:float-count layout)))
+
+(defn- int-arena-form
+  [layout]
+  (list 'js/Int32Array. (:int-count layout)))
 
 (defn- init-forms
-  "The instructions that put the initial state back: a zero fill, then the
-  non-zero initializers.
+  "The instructions that put the initial state back: a zero fill of both arenas,
+  then the non-zero initializers, each stored into its own physical class.
 
-  This is a `.bss` bootstrap plus a `.data` section. The whole arena is zeroed
+  This is a `.bss` bootstrap plus a `.data` section. Both arrays are zeroed
   first — `reset` runs the same code over state a voice has since written, so the
   zeros have to be put *back*, not merely left alone — and only then are the
   non-zero initializers stored. Before this every initializer was its own store,
   including the 48 000 zeroes of a delay line's buffer."
-  [js-ir]
+  [js-ir layout]
   (cons (list '.fill state-arena 0)
-        (mapcat (fn [{:keys [index init type size]}]
-                  (keep-indexed
-                   (fn [offset value]
-                     (when-not (common/zero-initializer? type value (f64?))
-                       (list 'aset state-arena (+ index offset)
-                             (coerce-form type
-                                          (expression-form {:op :constant
-                                                            :type type
-                                                            :value value})))))
-                   (if (= 1 (or size 1)) [init] init)))
-                (:state js-ir))))
+        (cons (list '.fill state-int-arena 0)
+              (mapcat (fn [{:keys [index init type size]}]
+                        (keep-indexed
+                         (fn [offset value]
+                           (when-not (common/zero-initializer? type value (f64?))
+                             (let [logical (+ index offset)
+                                   float-index (nth (:float layout) logical)
+                                   int-index (nth (:int layout) logical)
+                                   arena (if (some? float-index)
+                                           state-arena
+                                           state-int-arena)
+                                   slot (if (some? float-index) float-index int-index)]
+                               (list 'aset arena slot
+                                     (coerce-form type
+                                                  (expression-form {:op :constant
+                                                                    :type type
+                                                                    :value value}))))))
+                         (if (= 1 (or size 1)) [init] init)))
+                      (:state js-ir)))))
 
 (defn- parameter-symbol
   "A parameter as a binding symbol, tagged when it is a boolean so Squint lowers
@@ -708,13 +777,18 @@
   a `defn` instead makes Squint name the entry itself (`defn_6`), and two of them
   collide as `Identifier 'defn_6' has already been declared`."
   [name definition]
-  (binding [*callee* (assoc *callee* :base arena-base-name)]
-    (list name
-          (vec (concat [arena-base-name 'frames 'sampleRate]
-                       (when (:frame? definition) ['frame])
-                       (map parameter-symbol (:params definition))))
-          (normalize-booleans (:params definition)
-                              (cons 'do (statement-forms [(:body definition)]))))))
+  (let [layout (arena-class-layout definition)]
+    (binding [*callee* {:names (:names *callee*)
+                        :layout layout
+                        :float-base arena-float-base-name
+                        :int-base arena-int-base-name}]
+      (list name
+            (vec (concat [arena-float-base-name arena-int-base-name
+                          'frames 'sampleRate]
+                         (when (:frame? definition) ['frame])
+                         (map parameter-symbol (:params definition))))
+            (normalize-booleans (:params definition)
+                                (cons 'do (statement-forms [(:body definition)])))))))
 
 (defn- process-form
   [js-ir]
@@ -740,13 +814,15 @@
         ;; argument, the binding came too late, and the result was `*callee*` nil
         ;; inside a call — which the module's own error message then reported as
         ;; a definition that was never emitted.
-        callees (binding [*callee* {:base nil :names names}]
+        layout (arena-class-layout js-ir)
+        callees (binding [*callee* {:names names}]
                   (mapv (fn [[id definition]]
                           (callee-form (get names id) definition))
                         (:definitions js-ir)))
         frame (with-meta frame-counter {:mutable true})
         ;; One evaluation per frame (D40): no channel loop.
-        body (binding [*callee* {:base nil :names names}]
+        body (binding [*callee* {:names names :layout layout
+                                 :float-base nil :int-base nil}]
                (normalize-booleans
                 (:controls js-ir)
                 (list 'let [frame 0]
@@ -758,32 +834,36 @@
                                           (list i32-helper
                                                 (list '+ frame-counter 1)))]))))))]
     (list 'defn (with-meta 'createKernel {:export true}) []
-          (list 'let [state-arena (arena-form js-ir)
+          (list 'let [state-arena (float-arena-form layout)
+                      state-int-arena (int-arena-form layout)
                       ;; External typed data regions (Ext 1), host-uploaded through
                       ;; `setBuffer` after creation: a plain object keyed by the
                       ;; region name, each value the host's typed array.
                       data-name (list 'js* "({})")]
-                (list 'letfn (into [(list init-name [] (cons 'do (init-forms js-ir)))
+                (list 'letfn (into [(list init-name []
+                                          (cons 'do (init-forms js-ir layout)))
                                     (list reset-name [] (list init-name))
                                     ;; `destroy` is the release half of the lifecycle
                                     ;; vocabulary: it drops the instance's persistent
                                     ;; state, and the kernel object is then ready to be
                                     ;; collected.
-                                    (list destroy-name [] (list '.fill state-arena 0))]
+                                    (list destroy-name []
+                                          (cons 'do [(list '.fill state-arena 0)
+                                                     (list '.fill state-int-arena 0)]))]
                                    (conj callees
                                          (list set-buffer-name ['id 'array]
                                                (list 'aset data-name 'id 'array))
                                          (list process-name params body)))
                       (list init-name)
-                      ;; The kernel object exposes its arena as well as the
+                      ;; The kernel object exposes both arenas as well as the
                       ;; lifecycle, so a host can read a voice's special slots
                       ;; (D39) without a second entry point; its data regions are
                       ;; uploaded through `setBuffer` (Ext 1).
                       (list 'js* (str "({process: ~{}, init: ~{}, reset: ~{},"
-                                      " destroy: ~{}, state: ~{}, data: ~{},"
-                                      " setBuffer: ~{}})")
+                                      " destroy: ~{}, state: ~{}, stateInt: ~{},"
+                                      " data: ~{}, setBuffer: ~{}})")
                             process-name init-name reset-name destroy-name
-                            state-arena data-name set-buffer-name))))))
+                            state-arena state-int-arena data-name set-buffer-name))))))
 
 (defn- function-form
   [js-ir]

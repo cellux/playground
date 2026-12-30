@@ -15,6 +15,32 @@
             [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.synth.pool :as pool]))
 
+(defn- arena-class-offsets
+  "The physical index in one class's arena for every logical arena slot (Ext 2),
+  in the ABI's state-declaration order; the other class's slots are nil."
+  [abi class]
+  (loop [decls (:state abi)
+         physical 0
+         offsets []]
+    (if-let [{:keys [type size]} (first decls)]
+      (let [slots (long (or size 1))
+            here? (= class (if (= :float type) :float :int))]
+        (recur (rest decls)
+               (if here? (+ physical slots) physical)
+               (into offsets (if here?
+                               (map #(+ physical %) (range slots))
+                               (repeat slots nil)))))
+      offsets)))
+
+(defn- physical-range
+  "The `[start count]` physical range of a logical `[base, base + size)` range in
+  one class's arena, or nil when that range holds none of the class."
+  [offsets base size]
+  (let [indices (keep #(nth offsets (long %))
+                      (range (long base) (+ (long base) (long size))))]
+    (when (seq indices)
+      [(first indices) (count indices)])))
+
 (defn js-kernel
   "A `Kernel` over a generated JavaScript artifact.
 
@@ -55,6 +81,16 @@
                                     {:base (long (:base partition))
                                      :size (long (:size partition))})
                                   (:call-partitions abi)))
+         ;; Ext 2: the generated kernel holds a float arena and an int arena, each
+         ;; packed in logical order. A logical slot's physical index in its
+         ;; class's arena is its position among slots of that class, so a fused
+         ;; partition's restore range and a special slot's location are computed
+         ;; once, from the ABI's state declarations. (A JS arena used to be one
+         ;; flat region, so the logical base was the physical one.)
+         float-offsets (arena-class-offsets abi :float)
+         int-offsets (arena-class-offsets abi :int)
+         state-classes (mapv (fn [offset] (if (some? offset) :float :int))
+                             float-offsets)
          ;; The base -> fused control table, one row per slot (M6); a plain
          ;; kernel's single identity row makes the write path one loop either way.
          slot-rows (support/slot-rows mapping control-count)
@@ -108,14 +144,22 @@
                            ;; The arena's initial values, taken once, before any
                            ;; block runs: a per-slot reset restores one call
                            ;; partition from here (D51).
-                           :initial (.slice (.-state object))
+                           :initial {:float (.slice (.-state object))
+                                     :int (.slice (.-stateInt object))}
                            :refs (volatile! slots)})))
              (vswap! created inc)
              (let [instance @current
                    {:keys [base size]} (nth partition-ranges slot)
-                   state (.-state (:object instance))
-                   initial (:initial instance)]
-               {:object (:object instance)
+                   object (:object instance)
+                   float-arena (.-state object)
+                   int-arena (.-stateInt object)
+                   {:keys [float int]} (:initial instance)
+                   restore! (clojure.core/fn [arena initial offsets]
+                              (when-let [[start count] (physical-range offsets base size)]
+                                (dotimes [offset count]
+                                  (aset arena (+ start offset)
+                                        (aget initial (+ start offset))))))]
+               {:object object
                 :instance-key (:instance-key instance)
                 :slot slot
                 :refs (:refs instance)
@@ -123,9 +167,8 @@
                 :lane-region (:lane-region instance)
                 :scratch (:scratch instance)
                 :reset! (clojure.core/fn []
-                          (dotimes [index size]
-                            (aset state (+ base index)
-                                  (aget initial (+ base index)))))}))))
+                          (restore! float-arena float float-offsets)
+                          (restore! int-arena int int-offsets))}))))
        (instance-key [_ voice] (:instance-key voice))
        (destroy-voice! [_ voice]
          (if (nil? mapping)
@@ -159,7 +202,9 @@
                          (* (long (or (:slot voice) 0)) lane-stride lane-count))]
            (regions/write-region! (:lane-region voice) offset lane-stride values f64?)))
        (read-specials! [_ voice target]
-         (let [state (.-state (:object voice))
+         (let [object (:object voice)
+               float-arena (.-state object)
+               int-arena (.-stateInt object)
                ;; A fused slot reports its own partition's specials (M6 seam 4); a
                ;; plain voice reports the ABI's.
                declared (if mapping
@@ -167,7 +212,10 @@
                           specials)]
            (dotimes [position (clojure.core/count declared)]
              (let [slot (nth declared position)
-                   value (aget state (:index slot))]
+                   logical (long (:index slot))
+                   value (if (= :float (nth state-classes logical))
+                           (aget float-arena (nth float-offsets logical))
+                           (aget int-arena (nth int-offsets logical)))]
                (aset target position
                      (if (= :boolean (:type slot))
                        (if value 1.0 0.0)

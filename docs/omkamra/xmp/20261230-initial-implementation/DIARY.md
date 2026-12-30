@@ -135,22 +135,53 @@ The Wasm target now serves external data buffers, so Ext 1 is complete on
 
 `clj-kondo` (project config) and `cljfmt` are clean over the touched paths.
 
+## 2026-12-30T13:20Z — P2 done (Ext 2: typed state backing stores)
+
+The JavaScript arena is now split by physical class, and Wasm aligns each state
+slot by its own size. Design is `D7`.
+
+- **JS split** (`targets/js.cljc`) — `arena-class-layout` assigns each logical
+  slot a physical index in a float or int array (packed in logical order);
+  `float-arena-form`/`int-arena-form` allocate them; `state-arena-access` routes
+  every state/scratch load and store to the right array and adds the enclosing
+  callee's base for that class. `callee-form` gives a callee two base parameters
+  (`__dsp_base_f`, `__dsp_base_i`), and `call-base-form` passes the partition's
+  first float and int physical offsets. A boolean load coerces the typed `0`/`1`
+  back to a boolean. The kernel object exposes `state` and `stateInt`.
+- **JS host** (`kernels/js.cljs`) — `arena-class-offsets`/`physical-range` derive
+  the physical location of a special slot and the float/int ranges of a fused
+  partition from the ABI's state declarations; `read-specials!` and the fused
+  `:reset!` read the right arena.
+- **Wasm** (`targets/wasm.cljc`) — `state-memory-layout` aligns a non-partition
+  slot to its own element size and a partition start to the block width, so an
+  int in an f64 block is four bytes while a callee's layout still translates by a
+  constant (D47).
+- **Tests** — `mixed-and-integer-state-arenas-are-typed` (mixed splits into
+  `Float32Array` + `Int32Array`; an all-int arena is one `Int32Array`) and
+  `wasm-f64-aligns-each-state-slot-by-its-own-size`; the stale single-base
+  assertions in `tests/js.clj` were updated to the two-base ABI.
+
+**P2 gate.** `(omkamra.dsp.tests.suite/run-all!)` is green:
+- JVM: `433 tests, 3681 assertions, 0 failures, 6 budgets met (~96s)`;
+- page: `81/81 checks`; `js 57/57`, `wasm 57/57`, shared `1/1`, 3 budgets each;
+- parity `353 cases, 0 gaps`; coverage `0 unowned`; all three targets green.
+
+`clj-kondo` and `cljfmt` are clean over the touched paths.
+
 ## HANDOFF
 
-P0 and P1 (Ext 1, all three serving targets) are complete. Next is **P2**
-(`omkamra.dsp` Ext 2: typed state backing stores):
+P0, P1, and P2 are complete. Next is **P3** (`omkamra.dsp` Ext 5: general
+host-readable telemetry slots):
 
-1. `targets/js.cljc` `arena-form`/`init-forms`/`arena-slots`: split the arena by
-   physical type (`Float32Array`/`Float64Array` for floats, `Int32Array` for
-   ints and booleans) instead of downgrading the whole arena to a boxed
-   `Array(n).fill(0)` when a single non-float slot is present. Keep ABI
-   compatibility where a host inspects a single-type arena.
-2. `targets/wasm.cljc` `state-memory-layout`: align each slot by its own element
-   alignment (4 bytes for `i32`/`f32`, 8 for `f64`) rather than over-aligning
-   ints to the float width, and update `validate-memory-layout!` accordingly.
-3. A JVM test with mixed int/float/boolean state asserting unboxed backing on JS
-   and compact layout on Wasm; keep `run-all!` green.
+1. Generalize `lowering`'s `special-slots` beyond `:activity` (bit 0 stays) so a
+   process declares named scalar output slots (`:int`/`:float`) it writes during
+   `process()`.
+2. Carry them in the ABI (`:special-slots`/`:special-mask`) on all three serving
+   targets; the interpreter, `kernels/js.cljs` (`read-specials!` now reads either
+   arena), and the Wasm host read them back.
+3. Register in `vectors`/`refusals`/`harness.suites`; a check that a process
+   publishes a slot and the host reads it on interpreter, JS, and Wasm.
 
-Then P3 (Ext 5, telemetry slots), P4 (Ext 4, block mode), P5 (Ext 3, shared
-state from callees), P6 (Ext 6, `data-base` + `memory.grow`, which supersedes the
-static `:capacity` of `D6`). The rest of `PHASES.md` (P7–P19) is unstarted.
+Then P4 (Ext 4, block mode), P5 (Ext 3, shared state from callees), P6 (Ext 6,
+`data-base` + `memory.grow`, superseding `D6`'s static `:capacity`). The rest of
+`PHASES.md` (P7–P19) is unstarted.
