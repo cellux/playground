@@ -185,11 +185,20 @@
    [:init {:optional true} boolean?]
    [:reset {:optional true} boolean?]])
 
+;; An exported telemetry slot (Ext 5): a named scalar the body writes and a host
+;; reads back through the ABI. `:activity` stays the builtin bit 0; these take the
+;; following bits in declaration order. The type defaults to float.
+(def ^:private TelemetrySource
+  [:map {:closed true}
+   [:name Name]
+   [:type {:optional true} [:enum :int :float]]])
+
 (def ^:private ProcessSource
   [:map {:closed true}
    [:input {:optional true} [:or false? ProcessPortSource]]
    [:output {:optional true} ProcessPortSource]
    [:controls {:optional true} [:vector ControlSource]]
+   [:telemetry {:optional true} [:vector TelemetrySource]]
    ;; `:channels N` is symmetric shorthand for `N` in and `N` out; the two
    ;; asymmetric counts override it per direction (N6/R7e).
    [:channels {:optional true} int?]
@@ -871,6 +880,19 @@
             source [:process :buffers] {:buffers buffers :input? input?}))
     buffers))
 
+(defn- normalize-telemetry
+  "A process's exported telemetry slots (Ext 5): named int-or-float scalars the
+  body writes and a host reads back through the ABI. The type defaults to float,
+  and the declaration order is the bit order a host reads them in."
+  [telemetry source]
+  (mapv (fn [{:keys [name type]}]
+          (let [type (or type :float)]
+            (when-not (contains? #{:int :float} type)
+              (fail "a telemetry slot type must be :int or :float"
+                    source [:process :telemetry] {:name name :type type}))
+            {:name name :type type}))
+        (or telemetry [])))
+
 (defn- normalize-process
   [process params source]
   (let [channels (or (:channels process) 1)
@@ -915,7 +937,8 @@
                      (mapv :name params)))
         buffers (normalize-buffers (:buffers process) input-channels output-channels
                                    source input?)
-        data (normalize-data (:data process) source)]
+        data (normalize-data (:data process) source)
+        telemetry (normalize-telemetry (:telemetry process) source)]
     (doseq [[key value] [[:channels channels]
                          [:input-channels input-channels]
                          [:output-channels output-channels]]]
@@ -933,7 +956,8 @@
                                   [(:name output)
                                    (:name frames)
                                    (:name sample-rate)]
-                                  control-names)
+                                  control-names
+                                  (map :name telemetry))
           duplicate-signature-names (->> (frequencies signature-names)
                                          (filter (fn [[_ count]] (> count 1)))
                                          (map first)
@@ -954,6 +978,7 @@
        :output output
        :frames frames
        :sample-rate sample-rate
+       :telemetry telemetry
        :controls controls
        ;; `:channels` keeps its historical meaning -- the *output* width -- so a
        ;; host that sizes an output buffer from it is unaffected; `:input-channels`

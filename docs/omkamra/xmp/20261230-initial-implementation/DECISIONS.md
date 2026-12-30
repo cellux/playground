@@ -125,3 +125,27 @@ start** is aligned to the block width, which is what keeps a callee's layout the
 enclosing layout translated by a constant (D47): an eight-aligned base makes
 `base + align(x, a)` equal `align(base + x, a)` for the four- and eight-byte
 alignments in play.
+
+## D8 — Ext 5 exports telemetry as declared special slots, read by id
+
+A process declares host-readable output slots with
+`:process {:telemetry [{:name order :type :int} …]}`. `:type` is `:int` or
+`:float` (default `:float`), and a name must be unique and must not collide with
+a port or control, because each slot is bound in the body by name.
+
+A declared slot is a **special**: it occupies one of the definition's leading
+state slots, carries a fixed ABI bit, and is written with `set!` or
+`store-special`. The builtin `:activity` keeps **bit 0**; declared slots take the
+bits after it in declaration order, so a voice's finish signal never moves. The
+ABI's `:special-slots` is keyed by the slot id and marks each declared entry
+`:telemetry`; `:special-mask` sets every published bit.
+
+`omkamra.dsp/read-exported` returns `{id value}` on the interpreter, JVM, JS, and
+Wasm targets. The JS and Wasm readers resolve each slot's location from the
+target's own layout rather than from `index * element-bytes`: on Wasm an int slot
+in an f64 block is four bytes, not a whole block (Ext 2), so the layout's byte
+offset is the only correct source.
+
+Unlike a builtin special, a declared telemetry slot is added to the state whether
+or not the body writes it — the declaration is the contract, and a host reads a
+still-initial value rather than finding the slot absent.

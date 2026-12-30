@@ -41,6 +41,32 @@
     (when (seq indices)
       [(first indices) (count indices)])))
 
+(defn read-exported
+  "Read a generated JavaScript kernel object's exported special slots (Ext 5) as a
+  map from slot id to number, through the same split arena `read-specials!` reads.
+
+  `object` is a `createKernel` result and `abi` its artifact's ABI; the ABI's
+  `:special-slots` says which logical slot holds each id, and Ext 2's per-class
+  packing says where in the float or int arena it lives."
+  [object abi]
+  (let [float-arena (.-state object)
+        int-arena (.-stateInt object)
+        float-offsets (arena-class-offsets abi :float)
+        int-offsets (arena-class-offsets abi :int)]
+    (reduce-kv
+     (fn [values id slot]
+       (let [logical (long (:index slot))
+             float? (some? (nth float-offsets logical))
+             raw (if float?
+                   (aget float-arena (nth float-offsets logical))
+                   (aget int-arena (nth int-offsets logical)))]
+         (assoc values id
+                (if (= :boolean (:type slot))
+                  (if raw 1.0 0.0)
+                  (js/Number raw)))))
+     {}
+     (:special-slots abi))))
+
 (defn js-kernel
   "A `Kernel` over a generated JavaScript artifact.
 

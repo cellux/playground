@@ -54,6 +54,7 @@
             [omkamra.dsp.tests.source-reader]
             [omkamra.dsp.tests.suites]
             [omkamra.dsp.tests.synth]
+            [omkamra.dsp.tests.telemetry]
             [omkamra.dsp.tests.vectors]
             [omkamra.dsp.tests.wasm]))
 

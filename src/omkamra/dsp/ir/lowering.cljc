@@ -2139,12 +2139,13 @@
           (recur (rest remaining) (+ offset size)
                  (conj slots (select-keys entry
                                           [:name :type :size :init :index :next
-                                           :constant :special :special-bit]))
+                                           :constant :special :special-bit
+                                           :telemetry]))
                  (assoc bindings (:name state) (assoc entry :kind :state))
                  records)))
       {:slots slots :bindings bindings :records records})))
 
-(def ^:private special-slots
+(def ^:private builtin-special-slots
   "Builtin, host-readable slots a definition can publish with `store-special`.
 
   The key is the id written in the form; the value gives the slot's fixed bit,
@@ -2155,6 +2156,11 @@
   freed when it reads <= 0. A voice that never writes it keeps its initial
   value, so it stays until stolen."
   {:activity {:bit 0 :type :int :init 1}})
+
+(def ^:private telemetry-bit-base
+  "The first bit a declared telemetry slot takes (Ext 5): after every builtin
+  bit, so `:activity` keeps bit 0."
+  (inc (reduce max -1 (map :bit (vals builtin-special-slots)))))
 
 (defn- used-special-ids
   "The special-slot ids a definition writes in its body."
@@ -2173,40 +2179,77 @@
       (run! walk forms)
       @found)))
 
-(defn- special-bits
-  "The fixed bits of the special slots a definition writes, ascending."
+(defn- telemetry-declarations
+  "A definition's declared telemetry slots (Ext 5), in declaration order."
   [definition]
-  (sort (map #(get-in special-slots [% :bit]) (used-special-ids (:body definition)))))
+  (vec (or (get-in definition [:process :telemetry]) [])))
+
+(defn- definition-special-slots
+  "The special-slot registry for one definition: the builtin slots plus the
+  definition's declared telemetry, which take the bits after the builtins, in
+  declaration order (Ext 5).
+
+  A declared slot is host-readable even before the body writes it, so it is part
+  of the definition's contract; a builtin slot is added only when the body uses
+  it, which keeps an undeclared `:activity` out of the ABI."
+  [definition]
+  (into builtin-special-slots
+        (map-indexed (fn [position {:keys [name type]}]
+                       (let [type (or type :float)]
+                         [(keyword name)
+                          {:bit (+ telemetry-bit-base position)
+                           :type type
+                           :init (if (= :int type) 0 0.0)
+                           :telemetry true}])))
+        (telemetry-declarations definition)))
+
+(defn- effective-special-ids
+  "The special ids a definition publishes, in ascending-bit order: the builtin
+  specials its body writes, plus every telemetry slot it declares (Ext 5)."
+  [definition]
+  (let [registry (definition-special-slots definition)]
+    (->> (concat (used-special-ids (:body definition))
+                 (map (comp keyword :name) (telemetry-declarations definition)))
+         distinct
+         (sort-by #(get-in registry [% :bit]))
+         vec)))
+
+(defn- special-bits
+  "The fixed bits of the special slots a definition publishes, ascending."
+  [definition]
+  (let [registry (definition-special-slots definition)]
+    (mapv #(get-in registry [% :bit]) (effective-special-ids definition))))
 
 (defn- special-mask
-  "The mask of builtin special slots a definition writes (D39)."
+  "The mask of special slots a definition publishes (D39, Ext 5)."
   [definition]
   (reduce (fn [mask bit] (bit-or mask (bit-shift-left 1 (long bit))))
           0 (special-bits definition)))
 
 (defn- effective-state
-  "A definition's builtin special slots, then its declared state. The specials
-  come first, in ascending-bit order, so their logical indices are exactly the
-  low slots of the entry's state and a host can derive them from the mask (D39).
-  They are added before `expand-state` numbers the slots, so each is an ordinary
-  slot with an ordinary index."
+  "A definition's builtin special slots and declared telemetry, then its declared
+  state. The specials come first, in ascending-bit order, so their logical
+  indices are exactly the low slots of the entry's state and a host can derive
+  them from the mask (D39). They are added before `expand-state` numbers the
+  slots, so each is an ordinary slot with an ordinary index."
   [definition]
   (let [states (vec (or (:state definition) []))
         declared (set (map :name states))
+        registry (definition-special-slots definition)
         special-states
         (mapv (fn [id]
-                (let [slot (get special-slots id)
+                (let [slot (get registry id)
                       name (symbol (name id))]
                   (when-not slot
                     (fail "unknown special slot"
-                          {:special id :supported (vec (sort (keys special-slots)))}))
+                          {:special id :supported (vec (sort (keys registry)))}))
                   (when (contains? declared name)
                     (fail "a special slot name collides with a declared state"
                           {:special id :state name}))
-                  {:name name :type (:type slot) :init (:init slot)
-                   :special id :special-bit (:bit slot)}))
-              (sort-by #(get-in special-slots [% :bit])
-                       (used-special-ids (:body definition))))]
+                  (cond-> {:name name :type (:type slot) :init (:init slot)
+                           :special id :special-bit (:bit slot)}
+                    (:telemetry slot) (assoc :telemetry true))))
+              (effective-special-ids definition))]
     (into special-states states)))
 
 (defn- state-total
@@ -2630,7 +2673,7 @@
              ;; per call site, all relative to this module's base.
              :state (into (mapv #(select-keys % [:name :type :size :init
                                                  :index :constant :special
-                                                 :special-bit])
+                                                 :special-bit :telemetry])
                                 states)
                           @(:state-more env))
              :state-size @(:call-offset env)
@@ -3395,7 +3438,7 @@
              :frame-capacity frame-capacity
              :locals @(:locals env)
              :state (into (mapv #(select-keys % [:name :type :size :init :index :constant
-                                                 :special :special-bit])
+                                                 :special :special-bit :telemetry])
                                 states)
                           @(:state-more env))
              :state-size @(:call-offset env)

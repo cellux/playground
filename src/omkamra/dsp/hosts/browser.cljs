@@ -552,6 +552,11 @@
                          (.apply (.-process exports) nil arguments)
                          (copy-channels! output output-view output-channels frames))
                        nil))
+                   ;; The module's exported special slots (Ext 5): the ABI says
+                   ;; which id is which, the layout where each lives.
+                   :read-exported (fn []
+                                    (wasm-kernels/read-exported memory memory-layout
+                                                                abi))
                    :initialize (fn [] (when init (.call init)))
                    :reset (fn [] (when reset (.call reset)))
                    :destroy (fn [] nil)}))
@@ -580,6 +585,9 @@
                          (when shared-slot (aset arguments shared-slot shared))
                          (.apply (.-process object) object arguments))
                        nil))
+                   ;; The kernel object's exported special slots (Ext 5): the ABI
+                   ;; says which id is which, its split arena where each lives.
+                   :read-exported (fn [] (js-kernels/read-exported object abi))
                    :initialize (fn [] (when-let [init (.-init object)] (.call init object)))
                    :reset (fn [] (when-let [reset (.-reset object)] (.call reset object)))
                    :destroy (fn [] (when-let [destroy (.-destroy object)]

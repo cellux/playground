@@ -267,6 +267,26 @@
       (throw (ex-info "this DSP target does not expose reset"
                       {:target (:target artifact)})))))
 
+(defn read-exported
+  "Read a process's exported special slots (D39, Ext 5) as a map from slot id to
+  number.
+
+  A definition's declared telemetry — plus any builtin special its body writes —
+  occupies its leading state slots, in ascending-bit order, and the ABI's
+  `:special-slots` says which id is which. The result is keyed by the id written
+  in the declaration (`:order`, `:activity`) and holds the values as of the last
+  `process!`; a process that exports nothing returns an empty map."
+  [holder]
+  (let [artifact (or (:artifact holder) holder)]
+    (when-not (= :process (:entry artifact))
+      (throw (ex-info "only process artifacts export slots"
+                      {:entry (:entry artifact)}))))
+  (check-live! holder)
+  (if-let [read (:read-exported holder)]
+    (read)
+    (throw (ex-info "this DSP target does not expose exported slots"
+                    {:target (:target holder)}))))
+
 (defn set-data!
   "Upload a typed external data buffer to a process artifact or instance.
 

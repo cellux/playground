@@ -819,6 +819,22 @@
               :options {:target :interpreter :entry :function}}
       :kind :invalid-definition
       :context {:form '(if g [sample sample] [sample sample sample])}}
+     {:id :refuse-telemetry-name-collides
+      ;; An exported telemetry slot is bound in the body by name, so it cannot
+      ;; share a name with a control (Ext 5).
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'telemetry-name-collides
+                           :params [{:name 'sample :type :float}
+                                    {:name 'amount :type :float}]
+                           :process {:input :sample
+                                     :controls [{:name 'amount :type :float}]
+                                     :telemetry [{:name 'amount :type :float}]}
+                           :return-type :float
+                           :body ['sample]}
+              :options {:target :interpreter :entry :process}}
+      :kind :invalid-definition
+      :context {:names ['amount]}}
      {:id :refuse-ir-unknown-effects
       ;; The stage below the compiler, reached the way its own tests reach it: with
       ;; an IR fragment whose effect summary names an effect the language has not

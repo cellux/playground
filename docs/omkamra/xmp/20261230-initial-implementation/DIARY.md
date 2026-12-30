@@ -168,20 +168,57 @@ slot by its own size. Design is `D7`.
 
 `clj-kondo` and `cljfmt` are clean over the touched paths.
 
+## 2026-12-30T14:55Z — P3 done (Ext 5: general host-readable telemetry slots)
+
+A process can now declare named int/float output slots that the body writes and
+any host reads back through the ABI. Design is `D8`.
+
+- **Declaration** (`descriptor.cljc`) — `:process {:telemetry [{:name order
+  :type :int} …]}`; the type defaults to `:float`, and the names must be unique
+  and must not collide with a port or control (the existing signature-name
+  check).
+- **Lowering** (`ir/lowering.cljc`) — the fixed `special-slots` map became
+  `builtin-special-slots`, and `definition-special-slots` merges the builtin slots
+  with the definition's declared telemetry. `:activity` keeps bit 0; the declared
+  slots take the bits after it in declaration order. A declared slot is part of
+  the contract whether or not the body writes it, so it is always added to the
+  leading special state; a *builtin* is still added only when the body uses it.
+  `set!` and `store-special :order` both write a telemetry slot.
+- **ABI** (`compiler.cljc`) — `:special-slots`/`:special-mask` carry the
+  telemetry slots beside the builtin, and each entry is marked `:telemetry`.
+- **Host read** — a new `omkamra.dsp/read-exported` returns `{id value}` on the
+  interpreter and JVM targets (`targets/interpreter.cljc`, `targets/jvm.clj`) and,
+  through `hosts/browser.cljs`, on JS (`kernels/js.cljs`) and Wasm
+  (`kernels/wasm.cljs`).
+- **Ext 2 bug fixed** — the Wasm `special-view` computed a slot's byte offset as
+  `index * element-bytes`, which is wrong once an int slot in an f64 block is
+  four bytes, not a whole block. It now reads the offset from the state layout.
+- **Tests** — `tests/telemetry.clj` (5 tests: ABI shape, interpreter/JVM
+  round-trip, a process without `:activity`, a created instance, and the
+  non-process refusal); a `refuse-telemetry-name-collides` vector; and four
+  browser rows (JavaScript/Wasm × f32/f64) that read the slots back.
+
+**P3 gate.** `(omkamra.dsp.tests.suite/run-all!)` is green:
+- JVM: `438 tests, 3710 assertions, 0 failures, 6 budgets met (~97s)`;
+- page: `85/85 checks`; `js 59/59`, `wasm 59/59`, shared `1/1`, 3 budgets each;
+- parity `353 cases, 0 gaps`; coverage `0 unowned`; all three targets green.
+
+`clj-kondo` and `cljfmt` are clean over the touched paths.
+
 ## HANDOFF
 
-P0, P1, and P2 are complete. Next is **P3** (`omkamra.dsp` Ext 5: general
-host-readable telemetry slots):
+P0–P3 are complete. Next is **P4** (`omkamra.dsp` Ext 4: block-mode execution and
+an explicit `frame` binding):
 
-1. Generalize `lowering`'s `special-slots` beyond `:activity` (bit 0 stays) so a
-   process declares named scalar output slots (`:int`/`:float`) it writes during
-   `process()`.
-2. Carry them in the ABI (`:special-slots`/`:special-mask`) on all three serving
-   targets; the interpreter, `kernels/js.cljs` (`read-specials!` now reads either
-   arena), and the Wasm host read them back.
-3. Register in `vectors`/`refusals`/`harness.suites`; a check that a process
-   publishes a slot and the host reads it on interpreter, JS, and Wasm.
+1. `:process {:execution :block}`, defaulting to the current `:frame` shape.
+2. `context-bindings` (`ir/lowering.cljc`) exposes `frame`/`frames`/`sample-rate`
+   in block mode; `buffer-load`/`buffer-store` accept absolute frame indexing; the
+   literal `for (frame = 0; …)` wrapper is dropped for a block body.
+3. `targets/js.cljc`/`targets/wasm.cljc` emit the once-per-block body; the
+   interpreter mirrors it; `:jvm` gated if deferred.
+4. Gate: a block-mode process writes an absolute-frame ramp and reads it back
+   identically on interpreter, JS, and Wasm; frame-mode definitions unchanged.
 
-Then P4 (Ext 4, block mode), P5 (Ext 3, shared state from callees), P6 (Ext 6,
-`data-base` + `memory.grow`, superseding `D6`'s static `:capacity`). The rest of
-`PHASES.md` (P7–P19) is unstarted.
+Then P5 (Ext 3, shared state from callees), P6 (Ext 6, `data-base` +
+`memory.grow`, superseding `D6`'s static `:capacity`), then P7–P19 (module model,
+parsers, scanner, engine, worklet host, UI). The rest of `PHASES.md` is unstarted.

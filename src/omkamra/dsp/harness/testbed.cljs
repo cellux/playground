@@ -1942,8 +1942,9 @@
 ;; External typed data buffers on the JavaScript target (Ext 1, P1b)
 ;; ---------------------------------------------------------------------------
 
-(defn- data-buffer-loaded
-  "The already-loaded module for a data-buffer artifact, as a Promise."
+(defn- loaded-module
+  "The already-loaded module for a process artifact and target, as a Promise:
+  its `createKernel` factory for JavaScript, its `WebAssembly.Module` for Wasm."
   [artifact target]
   (case target
     :js (-> (browser-host/import-module! (:source artifact))
@@ -1970,7 +1971,7 @@
         expected (real->vector iout)
         artifact (dsp/compile data-buffer-fixture
                               {:target target :entry :process :precision :f32})]
-    (-> (data-buffer-loaded artifact target)
+    (-> (loaded-module artifact target)
         (.then
          (clojure.core/fn [loaded]
            (let [runner (browser-host/process-runner artifact loaded)
@@ -1991,6 +1992,71 @@
                 :passed? true
                 :detail (str "summed a Uint8Array region, read its length, and"
                              " round-tripped an Int32Array region from the page")})))))))
+
+;; ---------------------------------------------------------------------------
+;; Exported telemetry slots on the JavaScript and Wasm targets (Ext 5, P3)
+;; ---------------------------------------------------------------------------
+
+(dsp/defn telemetry-fixture
+  "Ext 5: publish `order`/`row` as ints and `peak` as a float each frame, and
+  return `peak` as the sample so a run has an output too."
+  {:process {:input false
+             :controls []
+             :telemetry [{:name order :type :int}
+                         {:name row :type :int}
+                         {:name peak :type :float}]}}
+  []
+  (do (set! order 3)
+      (set! row 7)
+      (set! peak 0.25)
+      peak))
+
+(defn- telemetry-target-test
+  "Run the telemetry fixture on one target at one precision, read the exported
+  slots back through `dsp/read-exported`, and compare with the interpreter.
+
+  Run at f64 as well as f32: an int slot in an f64 block is four bytes, not a
+  whole block, so an f64 run is where a Wasm slot-offset regression would show
+  (Ext 2)."
+  [target precision]
+  (let [label (str (if (= :wasm target) "Wasm" "JavaScript")
+                   (if (= :f64 precision) " f64" ""))
+        row-name (str label " telemetry slots")
+        options {:entry :process :precision precision}
+        real (if (= :f64 precision)
+               (clojure.core/fn [n] (js/Float64Array. n))
+               (clojure.core/fn [n] (js/Float32Array. n)))
+        interpreter-art (dsp/compile telemetry-fixture
+                                     (assoc options :target :interpreter))
+        _ (dsp/process! interpreter-art {:output (real 1) :frames 1
+                                         :sample-rate 48000.0})
+        expected (dsp/read-exported interpreter-art)
+        artifact (dsp/compile telemetry-fixture (assoc options :target target))]
+    (-> (loaded-module artifact target)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 out (real 1)]
+             (dsp/process! runner {:output out :frames 1 :sample-rate 48000.0})
+             (let [actual (dsp/read-exported runner)]
+               (require! (= actual expected)
+                         (str "the " label " telemetry check drifted: "
+                              (pr-str actual) " vs " (pr-str expected)))
+               (require! (= {:order 3.0 :row 7.0 :peak 0.25} actual)
+                         (str "the " label " telemetry slots did not round-trip: "
+                              (pr-str actual)))
+               {:name row-name
+                :passed? true
+                :detail (str "read order/row/peak back through the ABI on "
+                             label)})))))))
+
+(defn- telemetry-tests
+  "Both precisions for one target, as two rows."
+  [target]
+  (-> (telemetry-target-test target :f32)
+      (.then (clojure.core/fn [f32]
+               (-> (telemetry-target-test target :f64)
+                   (.then (clojure.core/fn [f64] [f32 f64])))))))
 
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
@@ -6248,6 +6314,10 @@
                      (fn [] (-> (data-buffer-target-test :js) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm external data buffers")
                      (fn [] (-> (data-buffer-target-test :wasm) (.then (fn [r] [r])))))
+                   (when (selected? selection "JavaScript telemetry slots")
+                     (fn [] (telemetry-tests :js)))
+                   (when (selected? selection "Wasm telemetry slots")
+                     (fn [] (telemetry-tests :wasm)))
                    (when (selected? selection "instance independence")
                      (fn [] (instance-independence-tests)))
                    (when (selected? selection "sample-accurate scheduling")

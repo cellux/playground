@@ -1430,6 +1430,26 @@
                           partitions)]
                 {:state state
                  :state-layout state-layout
+                 ;; The process's exported special slots (Ext 5): the IR's
+                 ;; leading `:special-count` state slots, each resolved to its
+                 ;; physical storage through the layout.
+                 :read-exported
+                 (fn []
+                   (let [floats (:float state)
+                         ints (:int state)]
+                     (into {}
+                           (keep (fn [slot]
+                                   (when (:special slot)
+                                     (let [{:keys [storage index]}
+                                           (get state-slots (:index slot))]
+                                       [(:special slot)
+                                        (double
+                                         (if (= :float storage)
+                                           (if f64-precision
+                                             (aget ^doubles floats (int index))
+                                             (aget ^floats floats (int index)))
+                                           (aget ^ints ints (int index))))]))))
+                           (take (long (:special-count ir)) (:state ir)))))
                  :partitions partitions
                  :control-layout control-layout
                  :precision precision

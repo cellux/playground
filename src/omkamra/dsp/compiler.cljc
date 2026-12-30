@@ -83,7 +83,7 @@
         controls (mapv #(select-keys % [:name :type :default])
                        (:controls ir))
         state (mapv #(select-keys % [:name :type :size :init :constant :special
-                                     :special-bit])
+                                     :special-bit :telemetry])
                     (:state ir))
         scratch (mapv #(select-keys % [:name :type :size :index]) (:scratch ir))
         scratch-values (mapv (fn [value] (assoc value :persistent? false))
@@ -103,11 +103,12 @@
                                     :persistent? true))
                            (range)
                            state)
-        ;; Builtin, host-readable slots a voice publishes (D39). `:activity` is
-        ;; the finish signal; a pool reads it back and frees a released voice
-        ;; when it is <= 0. Specials occupy the low state slots in ascending-bit
-        ;; order, so the leading `:special-count` slots are exactly the ones the
-        ;; entry declares (never a callee's partition slot).
+        ;; Host-readable slots a voice publishes (D39, Ext 5). `:activity` is the
+        ;; finish signal; a pool reads it back and frees a released voice when it
+        ;; is <= 0. The rest are declared telemetry: named slots the body writes
+        ;; and a host reads by id. Specials occupy the low state slots in
+        ;; ascending-bit order, so the leading `:special-count` slots are exactly
+        ;; the ones the entry declares (never a callee's partition slot).
         special-count (long (or (:special-count ir) 0))
         special-slots (into {}
                             (keep (fn [value]
@@ -118,7 +119,8 @@
                                        {:name (:name value)
                                         :type (:type value)
                                         :bit (:special-bit value)
-                                        :index (:index value)}])))
+                                        :index (:index value)
+                                        :telemetry (boolean (:telemetry value))}])))
                             state-values)
         physical-type (physical-type-policy ir)
         element-type (:element-type physical-type)

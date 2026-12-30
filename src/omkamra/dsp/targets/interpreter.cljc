@@ -989,15 +989,25 @@
     (assoc base :invoke (fn [& args] (invoke ir args)))
 
     :process
-    (let [create-instance
+    (let [abi (:abi base)
+          create-instance
           (fn []
             (let [state (create-state ir)
                   ;; Host-uploaded external data (Ext 1). It is not instance
                   ;; state, so `reset` never touches it; a per-call `:data`
                   ;; context overrides the instance's own uploads.
-                  data (atom {})]
+                  data (atom {})
+                  ;; The process's exported special slots (Ext 5): the ABI says
+                  ;; which id is which, `:index` where in the flat state arena.
+                  read-exported
+                  (fn []
+                    (reduce-kv (fn [values id slot]
+                                 (assoc values id
+                                        (double (aget state (int (:index slot))))))
+                               {} (:special-slots abi)))]
               {:state state
                :data data
+               :read-exported read-exported
                :set-data (fn [data-id array] (swap! data assoc data-id array))
                :reset #(reset-state! ir state)
                :destroy #(reset-state! ir state)

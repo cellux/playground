@@ -73,15 +73,34 @@
 (defn- special-view
   "A view over one declared special's slot in the module's state region.
 
-  The region places element `index` at `offset + index * element-bytes`, at both
-  widths, so the ABI's logical index is all a host needs (D39)."
-  [memory f64? state-offset element-bytes slot]
-  (let [byte-offset (+ state-offset (* (:index slot) element-bytes))]
+  The layout gives each state slot's byte offset and element width directly, so
+  the ABI's logical index is all a host needs (D39). Reading the offset from the
+  layout rather than from `index * element-bytes` is what makes an int slot in
+  an f64 block correct: it is four bytes, not a whole block (Ext 2)."
+  [memory state-layout slot]
+  (let [{:keys [offset element-bytes]} (get state-layout (long (:index slot)))
+        byte-offset (long offset)
+        width (long element-bytes)]
     (case (:type slot)
       (:int :boolean) (js/Int32Array. (.-buffer memory) byte-offset 1)
-      (:float (if f64?
-                (js/Float64Array. (.-buffer memory) byte-offset 1)
-                (js/Float32Array. (.-buffer memory) byte-offset 1))))))
+      :float (if (= 8 width)
+               (js/Float64Array. (.-buffer memory) byte-offset 1)
+               (js/Float32Array. (.-buffer memory) byte-offset 1)))))
+
+(defn read-exported
+  "Read a Wasm instance's exported special slots (Ext 5) as a map from slot id to
+  number, through the module's linear memory.
+
+  `memory` is the instance's exported memory, `memory-layout` the artifact's
+  `:memory` region map, and `abi` its ABI. Each slot's byte offset comes from the
+  layout (Ext 2), so this is correct at both precisions."
+  [memory memory-layout abi]
+  (let [state-layout (:state-layout memory-layout)]
+    (reduce-kv
+     (fn [values id slot]
+       (assoc values id (js/Number (aget (special-view memory state-layout slot) 0))))
+     {}
+     (:special-slots abi))))
 
 (declare copy-region!)
 
@@ -111,7 +130,6 @@
          ;; kernel holds one (M6).
          slots (support/fused-slots mapping)
          _ (support/check-fusion! (:call-partitions abi) mapping slots)
-         element-bytes (long (:element-bytes memory-layout))
          frame-capacity (long (:frame-capacity memory-layout))
          output-offset (long (get-in memory-layout [:regions :output :offset] 0))
          channel-stride (long (:channel-stride memory-layout))
@@ -222,8 +240,7 @@
               :scratch (output-views memory f64? channels output-offset
                                      channel-stride frame-capacity)
               :specials (mapv (clojure.core/fn [slot]
-                                (special-view memory f64? state-offset
-                                              element-bytes slot))
+                                (special-view memory state-layout slot))
                               specials)
               :reset! (clojure.core/fn [] (reset))})
            (let [slot (long (mod (long @created) slots))]
@@ -282,8 +299,7 @@
                 :shared (:shared instance)
                 :scratch (:scratch instance)
                 :specials (mapv (clojure.core/fn [s]
-                                  (special-view memory f64? state-offset
-                                                element-bytes s))
+                                  (special-view memory state-layout s))
                                 (nth partition-specials slot))
                 :reset! (clojure.core/fn []
                           (.set view (.subarray initial offset (+ offset length))))}))))
