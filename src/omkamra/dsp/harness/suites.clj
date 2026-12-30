@@ -81,6 +81,7 @@
     omkamra.dsp.tests.reference
     omkamra.dsp.tests.refusals
     omkamra.dsp.tests.sequencer
+    omkamra.dsp.tests.offline
     omkamra.dsp.tests.source-reader
     omkamra.dsp.tests.vectors
     omkamra.dsp.tests.suites
@@ -137,7 +138,10 @@
    ;; two host-shaped checks that report per target.
    "AudioWorklet"
    "instance independence"
-   "sample-accurate scheduling"])
+   "sample-accurate scheduling"
+   ;; The offline runner check builds a JavaScript and a Wasm row, so it is shared
+   ;; and its row names carry the target as a suffix rather than a prefix.
+   "offline process runner"])
 
 (def group-except
   "Rows a group's needle matches but which belong to another group's check.

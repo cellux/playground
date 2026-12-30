@@ -6,8 +6,9 @@
   `{source -> [{:target :depth}]}`, applied as `base + depth x source` on top of
   the pool's control plan. It is pure data, and the loop that applies it touches
   only the pool API and primitive arrays, so both halves live here once for every
-  host — the JVM example that builds its live pool through `hosts.instrument` and
-  the browser hosts that build theirs from a served runtime.
+  host — the JVM example that builds its live pool through
+  `omkamra.dsp.instrument.program` with the kernels `omkamra.dsp.hosts.jvm`
+  supplies, and the browser hosts that build theirs from a served runtime.
 
   The voice DSP and the post-mix chain are the *instrument value*
   (`omkamra.dsp.examples.reference-synth`); this namespace is the host code that
@@ -166,8 +167,8 @@
   The generated reducer and publish step (`omkamra.dsp.modulation`) replace the
   hand-written loop (M3); the matrix is still the data it always was. Call this
   before `pool/render!` for each block; the render itself is the host's — the JVM
-  adds its bus through `hosts.instrument`, the browser through its own bus
-  runner."
+  adds its bus through `omkamra.dsp.instrument.program` and
+  `omkamra.dsp.hosts.jvm`, the browser through its own bus runner."
   [host]
   ((:step host) (:pool host))
   nil)

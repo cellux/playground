@@ -293,7 +293,7 @@
   ;; The bug this replaces: a live instrument is a *map*, so `(map? target)`
   ;; classified it as a routing table of targets and the sequencer looked for
   ;; voices named `:program` and `:pool` (N3).
-  (let [live (inst-program/instrument-pool @cross-program)
+  (let [live (hosts/instrument-pool @cross-program)
         seqr (sequencer/sequencer live)]
     (is (render-target/render-target? live))
     (is (identical? live (sequencer/sequencer-target seqr)))
@@ -326,7 +326,7 @@
       (is (= [1.0 1.0 1.0 1.0] (mapv double (vec (aget out 0)))))
       (is (= [2.0 2.0 2.0 2.0] (mapv double (vec (aget out 1)))))))
   (testing "a live stereo instrument, through its post-mix chain"
-    (let [live (inst-program/instrument-pool @cross-program)
+    (let [live (hosts/instrument-pool @cross-program)
           seqr (sequencer/sequencer live)
           out (make-block 2 4)]
       (sequencer/submit! seqr {:frame 0 :sequence 0 :type :note-on :channel 0
@@ -343,7 +343,7 @@
   ;; The bus stage's gain *is* the shared parameter, so the samples are the
   ;; event's own frame: the chain shows the change from frame 3 on, not from the
   ;; start of the block.
-  (let [live (inst-program/instrument-pool
+  (let [live (hosts/instrument-pool
               (hosts/compile-instrument fixtures/bus-shared-instrument))
         seqr (sequencer/sequencer live)
         out (make-block 1 8)]
@@ -384,7 +384,7 @@
   "The live instrument with `reference/new-host`'s matrix step attached, exactly
   as `examples.reference-synth` attaches one."
   []
-  (let [live (inst-program/instrument-pool @modulated-program)]
+  (let [live (hosts/instrument-pool @modulated-program)]
     (merge live (reference/new-host (:pool live) modulated-matrix))))
 
 (deftest a-live-instrument-modulates-per-segment
@@ -430,7 +430,7 @@
                 {:frame 3 :sequence 1 :type :parameter :name :cross :value 0.5}
                 {:frame 6 :sequence 2 :type :note-off :channel 0 :note 60}]
         render (fn [block-size]
-                 (render-partitioned (fn [] (inst-program/instrument-pool
+                 (render-partitioned (fn [] (hosts/instrument-pool
                                              @cross-program))
                                      2 block-size events 8))
         reference (render 8)]
@@ -481,7 +481,7 @@
   ;; sequencer costs the instrument's own render plus a few dozen bytes, whatever
   ;; it holds and however long it is.
   (if-let [meter (thread-allocation-meter)]
-    (let [live (inst-program/instrument-pool @cross-program)
+    (let [live (hosts/instrument-pool @cross-program)
           seqr (sequencer/sequencer live)
           out (make-block 2 8)
           blocks 20000

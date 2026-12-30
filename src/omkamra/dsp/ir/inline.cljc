@@ -162,8 +162,8 @@
   [expr definitions state]
   (let [callee (get definitions (:function-id expr))]
     (when-not callee
-      (lowering/fail "DSP call refers to an unlinked function"
-                     {:function-id (:function-id expr)}))
+      (lowering/invalid-ir "DSP call refers to an unlinked function"
+                           {:function-id (:function-id expr)}))
     (let [args (mapv #(inline-value % definitions state) (:args expr))
           arg-statements (vec (mapcat :statements args))
           arg-values (mapv :value args)
@@ -184,6 +184,13 @@
            :value (:value result)})
         ;; A stateful module: rename its locals, rebase its state into this call
         ;; site's partition, and splice its statements in place (D19).
+        ;;
+        ;; The rename counter is this namespace's own deterministic atom, not
+        ;; `names/fresh`: it has to number `inl__<n>__<local>` in call-site
+        ;; evaluation order, while `names/fresh` formats only `<prefix><n>` and
+        ;; `prepare-for-target` runs after lowering. Replacing it would churn the
+        ;; canonical IR snapshots both worlds compare with no determinism gain
+        ;; (Note 13).
         (let [base (or (:state-base expr) 0)
               renames (into {}
                             (map (fn [local]

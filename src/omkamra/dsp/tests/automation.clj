@@ -237,14 +237,17 @@
          #"no values"
          (render-lane #'lane-gain {} 2))))
   (testing "a lane is bound at compile time, not declared in the definition"
-    (is (thrown-with-msg?
-         clojure.lang.ExceptionInfo
-         #"control binding is a compile option"
-         (descriptor/normalize {:dsp/kind :function
-                                :name 'bad-lane
-                                :params ['sample 'count]
-                                :process {:controls [{:name 'count :type :int :lane true}]}
-                                :body [1.0]}))))
+    (let [data (try
+                 (descriptor/normalize {:dsp/kind :function
+                                        :name 'bad-lane
+                                        :params ['sample 'count]
+                                        :process {:controls [{:name 'count :type :int
+                                                              :lane true}]}
+                                        :body [1.0]})
+                 nil
+                 (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+      (is (= :invalid-definition (:dsp/error data))
+          "the closed control schema refuses the binding key")))
   (testing "every target describes the same lane region"
     (doseq [target [:interpreter :jvm :js :wasm]]
       (let [abi (:abi (dsp/compile #'lane-gain {:target target :entry :process}))]
@@ -385,19 +388,19 @@
               (name target))
           (is (= [10.0 10.0 10.0] (render-callee target [10.0] nil 3))
               (str (name target) " with no automation")))))
-    (testing "the binding flags are refused, and belong to the compile"
+    (testing "the binding flags are refused by the closed control schema"
       (doseq [flag [:lane :has-lane :shared]]
-        (is (thrown-with-msg?
-             clojure.lang.ExceptionInfo
-             #"control binding is a compile option"
-             (descriptor/normalize {:dsp/kind :function
-                                    :name 'both
-                                    :params '[amount]
-                                    :process {:input false
-                                              :controls [{:name 'amount
-                                                          flag true}]}
-                                    :body [1.0]}))
-            (name flag))))))
+        (let [data (try
+                     (descriptor/normalize {:dsp/kind :function
+                                            :name 'both
+                                            :params '[amount]
+                                            :process {:input false
+                                                      :controls [{:name 'amount
+                                                                  flag true}]}
+                                            :body [1.0]})
+                     nil
+                     (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+          (is (= :invalid-definition (:dsp/error data)) (name flag)))))))
 
 (deftest a-shared-control-is-read-from-the-pool-wide-region
   ;; A shared control leaves the scalar control list and is read from the
@@ -437,13 +440,15 @@
                                                       :controls []
                                                       :shared {}})))))
     (testing "the shared flag is a compile option, refused in a definition"
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo
-           #"control binding is a compile option"
-           (descriptor/normalize {:dsp/kind :function
-                                  :name 'both
-                                  :params '[amount]
-                                  :process {:input false
-                                            :controls [{:name 'amount
-                                                        :shared true}]}
-                                  :body [1.0]}))))))
+      (let [data (try
+                   (descriptor/normalize {:dsp/kind :function
+                                          :name 'both
+                                          :params '[amount]
+                                          :process {:input false
+                                                    :controls [{:name 'amount
+                                                                :shared true}]}
+                                          :body [1.0]})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+        (is (= :invalid-definition (:dsp/error data))
+            "the closed control schema refuses the binding key")))))

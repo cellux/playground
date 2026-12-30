@@ -86,23 +86,21 @@
     (list 'def name (list 'quote descriptor))))
 
 (defmacro def [name definition]
-  ;; The original line and column travel under their own keys: a browser reader
-  ;; re-reading the printed forms stamps its own over `:line`, and `dsp/def`
-  ;; builds `:source` here rather than through `capture/source-of`.
-  (let [m (meta &form)
-        line (or (:dsp/source-line m) (:line m))
-        column (or (:dsp/source-column m) (:column m))
-        source (cond-> {:namespace (ns-name *ns*)}
-                 line (assoc :line line)
-                 column (assoc :column column))]
+  ;; The definition site's `:source` comes from the shared capture, so SCI and
+  ;; the JVM macro stamp the same shape. The invalid-value check runs before
+  ;; `assoc`, and refuses through the canonical envelope, so
+  ;; `omkamra.dsp.error/boundary` passes it through as `:invalid-definition`
+  ;; rather than wrapping it as `:sci-error`.
+  (let [source (capture/source-of &form (ns-name *ns*))]
     `(def ~name
-       (let [d# ~definition
-             stamped# (assoc d# :name '~name :source '~source)]
+       (let [d# ~definition]
          (when-not (and (map? d#) (= :function (:dsp/kind d#)))
-           (throw (ex-info \"dsp/def expects a DSP definition value\"
-                           {:name '~name :definition d#})))
-         (capture/register! stamped#)
-         stamped#))))
+           (capture/fail \"dsp/def expects a DSP definition value\"
+                         :invalid-definition
+                         {:dsp/definition '~name
+                          :definition d#
+                          :dsp/source '~source}))
+         (capture/register! (assoc d# :name '~name :source '~source))))))
 ")
 
 (defn- annotated-source
@@ -139,6 +137,11 @@
                    {'omkamra.dsp.capture
                     {'function capture/capture-function
                      'struct capture/capture-struct
+                     ;; The bootstrap's `dsp/def` reads its source location
+                     ;; with the shared capture and refuses through the
+                     ;; canonical envelope, so SCI and the JVM macro agree.
+                     'source-of capture/source-of
+                     'fail error/fail
                      ;; The macro's bridge back into the host: each captured
                      ;; descriptor is collected for the caller.
                      'register! (fn [descriptor]

@@ -7,8 +7,10 @@
   value. The JVM's own reader and macros are the capture front end; SCI is the
   source-string front end, shared by both worlds. `dsp/compile` is each world's
   face of `omkamra.dsp.source/compile`: the JVM supplies `compiler/compile-target`'s
-  `:jvm` method, a browser supplies the empty default resolver (there is no
-  runtime namespace resolution to look a call up in, T7).
+  `:jvm` method. A browser has no runtime namespace resolution to look a call up
+  in (T7), so a static definition reaches its calls through `:dsp/dependencies`
+  and a source string or symbol-based description through supplied
+  `:definitions`/`:namespaces`; there is no empty fallback resolver to duplicate.
 
   This is a `.cljc` namespace with self-requiring macros: a ClojureScript caller
   needs only `(:require [omkamra.dsp :as dsp])`, and the definition forms arrive
@@ -18,11 +20,15 @@
   (:refer-clojure :exclude #?(:clj [compile defn defstruct fn reset!]
                               :cljs [reset!]))
   (:require [omkamra.dsp.debug :as debug]
+            ;; Required in both worlds though its direct uses are in the macro
+            ;; half: `dsp/def`'s ClojureScript expansion names
+            ;; `omkamra.dsp.error/fail`, which the browser compiler must resolve.
+            #_{:clj-kondo/ignore [:unused-namespace]}
+            [omkamra.dsp.error :as error]
             [omkamra.dsp.instance :as instance]
             [omkamra.dsp.readers]
             [omkamra.dsp.source :as source]
-            #?(:clj [omkamra.dsp.capture :as capture]
-               :cljs [omkamra.dsp.registry :as registry])
+            #?(:clj [omkamra.dsp.capture :as capture])
             ;; The compiler, linker, and JVM backend are the *macro* half's
             ;; dependencies: a ClojureScript runtime names `compile`/`link`
             ;; through `source`, and the macros run on the JVM.
@@ -62,7 +68,7 @@
 ;; Under ClojureScript macroexpansion the definition site is not the JVM's
 ;; `*ns*`: the ClojureScript compiler passes the caller's namespace analysis in
 ;; `&env` (`:ns`), whose `:requires`/`:uses` carry the `:as`/`:refer` mappings a
-;; static `.cljs`/`.cljc` definition needs (N1). `dsp.clj` does not require
+;; static `.cljs`/`.cljc` definition needs (N1). `dsp.cljc` does not require
 ;; `cljs.*`; it reads the maps the analyzer already built.
 
      (clojure.core/defn- cljs-capture-site
@@ -115,7 +121,12 @@
 
      (clojure.core/defn- macro-fail
        [message form path data]
-       (capture/fail message (macro-source form) form path data))
+       (error/fail message
+                   :invalid-definition
+                   (merge {:dsp/source (macro-source form)
+                           :dsp/path path
+                           :dsp/form form}
+                          data)))
 
      (clojure.core/defmacro defn
        "Capture a DSP function definition as a descriptor.
@@ -239,8 +250,11 @@
          `(~'def ~name
                  (let [definition# ~definition]
                    (when-not (and (map? definition#) (= :function (:dsp/kind definition#)))
-                     (throw (ex-info "dsp/def expects a DSP definition value"
-                                     {:name '~name :definition definition#})))
+                     (error/fail "dsp/def expects a DSP definition value"
+                                 :invalid-definition
+                                 {:dsp/definition '~name
+                                  :definition definition#
+                                  :dsp/source (quote ~source)}))
                    (assoc definition# :name '~name :source (quote ~source))))))))
 
 ;; The instance lifecycle is platform-neutral in shape but spelled differently:
@@ -275,34 +289,10 @@
      ([definition options]
       (source/link-definition definition (or options {})))))
 
-#?(:cljs
-   (def ^:private world
-     "The browser world's default resolver: empty.
-
-  A ClojureScript build has no runtime namespace to look a call up in, so a
-  static definition reaches its calls through `:dsp/dependencies` (N1), and a
-  source string or a symbol-based description supplies `:namespaces`/`:definitions`
-  itself. The DSP library is deliberately not required here:
-  `omkamra.dsp.library-registry` is the opt-in leaf that names it, so a build
-  that does not call the library is not made to carry all nine namespaces."
-     {:resolve (registry/resolver (registry/seed {}))}))
-
 #?(:clj
    (clojure.core/defmethod compiler/compile-target :jvm
      [_target {:keys [entry lowered abi options]}]
-     (case entry
-       :function
-       (let [{:keys [invoke] :as jvm-artifact}
-             (jvm/compile (assoc lowered :options options))]
-         (merge (compiler/artifact :jvm :function lowered abi invoke options)
-                jvm-artifact))
-
-       :process
-       (let [{:keys [invoke] :as jvm-artifact}
-             (jvm/compile-process (assoc lowered :options options))
-             compiled (merge (compiler/artifact :jvm :process lowered abi invoke options)
-                             jvm-artifact)]
-         (assoc compiled :initialize (:reset compiled))))))
+     (jvm/compile-artifact (compiler/artifact-base :jvm entry lowered abi options))))
 
 #?(:clj
    (clojure.core/defn compile
@@ -333,8 +323,9 @@
 
   `definition` is a descriptor the app captured with `dsp/defn` (or a linked
   unit), or a string of DSP forms. This is the browser world's face of
-  `omkamra.dsp.source/compile`; it supplies the empty default resolver, and
-  everything else is the shared pipeline.
+  `omkamra.dsp.source/compile`; there is no runtime namespace resolution to look
+  a call up in (T7), so everything is the shared pipeline with the caller's
+  `:definitions`/`:namespaces`.
 
   A static `dsp/defn` carries the definitions it calls in `:dsp/dependencies`
   (N1), so no manual map is needed for the app's own or the library's calls. A
@@ -345,7 +336,7 @@
      ([definition]
       (compile definition {}))
      ([definition options]
-      (source/compile definition (merge world (or options {}))))))
+      (source/compile definition (or options {})))))
 
 ;; The instance lifecycle lives in `omkamra.dsp.instance` (P13d): the JVM host
 ;; drives an instance from its own body, and it should not have to load this

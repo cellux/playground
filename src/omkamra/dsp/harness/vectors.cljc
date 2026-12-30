@@ -645,6 +645,30 @@
               :definition 'dsp.refusal.undefined/b}
       :kind :invalid-definition
       :context {:dsp/definition 'dsp.refusal.undefined/b}}
+     {:id :refuse-source-invalid-def-value
+      ;; `dsp/def` binds a transformer's *value*; a plain number is not a
+      ;; definition. The check runs before `assoc` and refuses through the
+      ;; canonical envelope, so it is `:invalid-definition` under SCI rather than
+      ;; a `:sci-error` wrapping a host `ClassCastException`.
+      :stage :source
+      :input {:source "(ns dsp.refusal.invalid-def
+  (:require [omkamra.dsp :as dsp]))
+
+(dsp/def bad 42)"
+              :definition 'dsp.refusal.invalid-def/bad}
+      :kind :invalid-definition
+      :context {:dsp/definition 'bad}}
+     {:id :refuse-source-invalid-def-struct
+      ;; A `:struct` descriptor is not a `:function` definition either.
+      :stage :source
+      :input {:source "(ns dsp.refusal.invalid-def-struct
+  (:require [omkamra.dsp :as dsp]))
+
+(dsp/defstruct shape [x])
+(dsp/def bad shape)"
+              :definition 'dsp.refusal.invalid-def-struct/bad}
+      :kind :invalid-definition
+      :context {:dsp/definition 'bad}}
      {:id :refuse-link-missing-call
       :stage :link
       :input {:definition {:dsp/kind :function

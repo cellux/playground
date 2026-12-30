@@ -202,9 +202,7 @@
         (contains? spec :process)
         (assoc :process (:process spec))
         (contains? spec :options)
-        (assoc :options (:options spec))
-        (contains? spec :compiler-options)
-        (assoc :compiler-options (:compiler-options spec))))))
+        (assoc :options (:options spec))))))
 
 (defn capture-struct
   "Build a `:struct` descriptor from `dsp/defstruct` arguments.

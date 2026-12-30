@@ -45,6 +45,7 @@
             [omkamra.dsp.tests.memory]
             [omkamra.dsp.tests.modulation]
             [omkamra.dsp.tests.numbers]
+            [omkamra.dsp.tests.offline]
             [omkamra.dsp.tests.process]
             [omkamra.dsp.tests.reference]
             [omkamra.dsp.tests.refusals]

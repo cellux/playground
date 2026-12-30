@@ -8,7 +8,8 @@
   (:require [omkamra.dsp.builtins :as builtins]
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.error :as error]
-            [omkamra.dsp.forms :as forms]))
+            [omkamra.dsp.forms :as forms]
+            [omkamra.dsp.registry :as registry]))
 
 (def language-symbols
   "Every symbol the linker treats as part of the language rather than as a call.
@@ -34,12 +35,10 @@
   (error/fail message :invalid-definition data))
 
 (defn- definition-id
-  [{:keys [name source]}]
-  (let [ns-name (:namespace source)]
-    (cond
-      (namespace name) name
-      (some? ns-name) (symbol (str ns-name) (clojure.core/name name))
-      :else name)))
+  "The fully-qualified id of a descriptor, computed by the one authoritative
+  implementation in `omkamra.dsp.registry`."
+  [definition]
+  (registry/definition-id definition))
 
 #?(:clj
    (defn- var-id
@@ -99,7 +98,7 @@
                 {:entry entry})))
 
 #?(:clj
-   (defn- jvm-resolver
+   (defn- default-resolver
      "The default resolver: the value of the Var a fully-qualified id names in a
      loaded namespace, as `[canonical-id value]`, or nil.
 
@@ -115,15 +114,15 @@
            (when (var? v) [(var-id v) @v])))))
 
    :cljs
-   (defn- jvm-resolver
+   (defn- default-resolver
      "There is no JVM to look a name up in: a browser always supplies `:resolve`."
      [_id]
      nil))
 
 (defn- id-resolver
-  "The resolver to use: the caller's, or the JVM's Var lookup."
+  "The resolver to use: the caller's, or the world's default."
   [options]
-  (or (:resolve options) jvm-resolver))
+  (or (:resolve options) default-resolver))
 
 (defn- check-definition-id
   "The index key for a supplied definition, after checking the key and the
@@ -442,9 +441,7 @@
       definition
 
       :else
-      (let [reference (if (and (seq? return-type) (= 'quote (first return-type)))
-                        (second return-type)
-                        return-type)
+      (let [reference (unwrap-reference return-type)
             id (resolve-symbol-id definition reference)
             resolved (or (resolve-struct-var structs resolve-id id)
                          (fail "DSP :return-type refers to a missing struct"
@@ -469,10 +466,7 @@
        (fn [states]
          (mapv (fn [state]
                  (if-let [reference (:struct state)]
-                   (let [reference (if (and (seq? reference)
-                                            (= 'quote (first reference)))
-                                     (second reference)
-                                     reference)
+                   (let [reference (unwrap-reference reference)
                          id (resolve-symbol-id definition reference)
                          resolved (or (resolve-struct-var structs resolve-id id)
                                       (fail "DSP :struct refers to a missing struct"

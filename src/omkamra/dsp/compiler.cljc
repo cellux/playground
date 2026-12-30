@@ -464,7 +464,7 @@
                 (function-abi lowered)
                 (process-abi lowered))]
       ;; Run the entry check before dispatch so it covers *every* target,
-      ;; including the JVM backend registered from `dsp.clj` (CURRENT_STATUS
+      ;; including the JVM backend registered from `dsp.cljc` (CURRENT_STATUS
       ;; bug 8). A code-generating target otherwise fails deep inside bytecode
       ;; emission instead of here.
       (check-function-entry! entry lowered)

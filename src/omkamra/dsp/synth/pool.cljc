@@ -38,9 +38,11 @@
   **Voice lifetime.** A voice is free, active, or releasing, and P10a frees a
   voice only through `reset-pool!` or by stealing it. That is not a shortcut: a
   released voice is exactly the voice stealing prefers, so a pool of capacity C
-  behaves correctly under any number of notes. *Tail-aware* release — freeing a
-  voice when its own envelope has actually finished — needs the kernel to report
-  that, which is P10c.
+  behaves correctly under any number of notes. *Tail-aware* release (P10c) is
+  implemented on top of that: a voice that declares the builtin `:activity`
+  special is freed as soon as its activity reaches zero, so its slot returns to
+  the free list without waiting to be stolen; a voice that declares no activity
+  signal keeps the P10a lifetime.
 
   **Allocation.** Every array is allocated by `voice-pool`, before audio starts.
   The control values of a note-on are resolved into one preallocated double array
@@ -290,8 +292,9 @@
   "Build a pool of `capacity` voices for a runtime configuration and a kernel.
 
   `config` is `omkamra.dsp.synth/runtime-config` output; `kernel` is a `Kernel`
-  implementation, typically from `omkamra.dsp.synth.jvm`. Every voice handle,
-  array, and scratch buffer is allocated here, so no later operation allocates."
+  implementation, typically from `omkamra.dsp.hosts.jvm` (`compile-synth`).
+  Every voice handle, array, and scratch buffer is allocated here, so no later
+  operation allocates."
   [config kernel]
   (when-not (map? config)
     (synth/fail "a synth runtime configuration must be a map" {:value config}))

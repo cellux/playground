@@ -24,6 +24,7 @@
             [omkamra.dsp.harness.equivalence :as equivalence]
             [omkamra.dsp.harness.formatting :as formatting]
             [omkamra.dsp.hosts.browser :as browser-host]
+            [omkamra.dsp.offline :as offline]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.instrument.program :as inst-program]
             [omkamra.dsp.kernels.interpreter :as interpreter-kernels]
@@ -1698,6 +1699,230 @@
       (.then
        (clojure.core/fn [bundle]
          (check-browser-host-assembly target (:artifact bundle) (:runtime bundle))))))
+
+;; ---------------------------------------------------------------------------
+;; The synchronous offline runner (E1) with the portable bounce (E2)
+;; ---------------------------------------------------------------------------
+;;
+;; Loading a generated JavaScript module or assembling a Wasm one is the
+;; asynchronous part; once that is done, `omkamra.dsp.hosts.browser/process-runner`
+;; drives a block synchronously, so `omkamra.dsp.offline/bounce-process!` can
+;; render a browser target with no `OfflineAudioContext`. This compares that
+;; render against the interpreter, at both precisions, for a stateful effect and
+;; for a process with a required per-frame lane.
+
+(dsp/defn offline-runner-gain
+  "A mono, stateful process: an input, one control, one state slot."
+  {:state [{:name previous :init 0.0}]
+   :process {:input :sample :controls [{:name amount}]}}
+  [sample amount]
+  (let [next (+ sample (* amount previous))]
+    (set! previous next)
+    next))
+
+(dsp/defn offline-runner-lane
+  "A mono process whose control is a *required* per-frame lane."
+  {:process {:input :sample :controls [{:name amount}]}
+   :options {:control-bindings {amount {:scope :voice
+                                        :rate :frame
+                                        :combine :replace}}}}
+  [sample amount]
+  (* sample amount))
+
+(dsp/defn offline-runner-generator
+  "A mono generator (no input) with a control and a *non-zero* initial state, so
+  a Wasm instance that skipped its seed would render zero."
+  {:state [{:name bias :init 0.5}]
+   :process {:input false :controls [{:name amount}]}}
+  [amount]
+  (* amount bias))
+
+(dsp/defn offline-runner-stereo
+  "A planar (stereo) effect with a *required shared* control and a non-zero state
+  slot: the planar handoff and the Wasm seed, together."
+  {:state [{:name gain :init 0.75}]
+   :process {:input :sample :channels 2
+             :controls [{:name amount}]}
+   :options {:control-bindings {amount {:scope :pool
+                                        :rate :frame
+                                        :combine :replace}}}}
+  [sample amount]
+  (do (buffer-store :output 0 0 (* (buffer-load :input 0 0) amount gain))
+      (buffer-store :output 1 0 (* (buffer-load :input 1 0) amount gain))))
+
+(defn- offline-input
+  ([precision frames] (offline-input precision frames Math/sin))
+  ([precision frames f]
+   (let [block (if (= :f64 precision)
+                 (js/Float64Array. frames)
+                 (js/Float32Array. frames))]
+     (dotimes [index frames]
+       (aset block index (f (* 0.1 index))))
+     block)))
+
+(defn- offline-stereo-input
+  [precision frames]
+  (let [block (js/Array. 2)]
+    (aset block 0 (offline-input precision frames Math/sin))
+    (aset block 1 (offline-input precision frames Math/cos))
+    block))
+
+(defn- offline-lane
+  [precision frames]
+  (let [values (if (= :f64 precision)
+                 (js/Float64Array. frames)
+                 (js/Float32Array. frames))]
+    (dotimes [index frames]
+      (aset values index (/ (inc index) frames)))
+    {:amount values}))
+
+(defn- offline-block->vector
+  "An offline output block as channel sample vectors: one vector when mono, one
+  per channel when planar."
+  [block channels]
+  (if (= 1 (long channels))
+    (real->vector block)
+    (mapv (clojure.core/fn [channel] (real->vector (aget block channel)))
+          (range channels))))
+
+(defn- offline-interpreter-output
+  [definition precision options]
+  (let [artifact (dsp/compile definition {:target :interpreter :entry :process
+                                          :precision precision})]
+    (:output (offline/bounce-process! artifact options))))
+
+(defn- offline-runner-output
+  [artifact loaded options]
+  (:output (offline/bounce-process! (browser-host/process-runner artifact loaded)
+                                    options)))
+
+(defn- offline-loaded
+  "The already-loaded module for `artifact` and `target`, as a Promise."
+  [artifact target]
+  (case target
+    :js (-> (browser-host/import-module! (:source artifact))
+            (.then (clojure.core/fn [module] (gobj/get module "createKernel"))))
+    :wasm (-> (browser-host/assemble-wasm! (:wat artifact))
+              (.then (clojure.core/fn [bytes] (js/WebAssembly.Module. bytes))))))
+
+(defn- offline-case-problem
+  "The mismatch for one offline case, or nil."
+  [target precision {:keys [label definition channels options]} artifact module]
+  (let [actual (offline-block->vector (offline-runner-output artifact module options)
+                                      channels)
+        expected (offline-block->vector
+                  (offline-interpreter-output definition precision options) channels)]
+    (when (not= actual expected)
+      (str "the " label " drifted on " (name target) " " (name precision)
+           ": " (pr-str actual) " vs " (pr-str expected)))))
+
+(defn- offline-precision-verdict
+  "Bounce every offline case at one precision against the interpreter, then drive
+  the instance lifecycle and the runner's refusals."
+  [target precision]
+  (let [frames 64
+        base {:sample-rate 48000.0 :frames frames :block-size 32}
+        input-mono (offline-input precision frames)
+        input-stereo (offline-stereo-input precision frames)
+        lane (offline-lane precision frames)
+        cases
+        [{:label "stateful effect"
+          :definition offline-runner-gain
+          :channels 1
+          :options (assoc base :controls [0.25] :input input-mono)}
+         {:label "required-lane effect"
+          :definition offline-runner-lane
+          :channels 1
+          :options (assoc base :controls [] :input input-mono :lanes lane)}
+         {:label "generator with non-zero init"
+          :definition offline-runner-generator
+          :channels 1
+          :options (assoc base :controls [0.5])}
+         {:label "stereo shared effect with non-zero init"
+          :definition offline-runner-stereo
+          :channels 2
+          :options (assoc base :controls [] :input input-stereo
+                          :shared {:amount 0.5})}]
+        artifacts (mapv (fn [definition]
+                          (dsp/compile definition {:target target :entry :process
+                                                   :precision precision}))
+                        (mapv :definition cases))
+        problems (volatile! [])
+        note! (fn [message] (vswap! problems conj message))]
+    (-> (js/Promise.all
+         (to-array (mapv (fn [artifact] (offline-loaded artifact target)) artifacts)))
+        (.then
+         (clojure.core/fn [modules]
+           (doseq [[case artifact module] (mapv vector cases artifacts modules)]
+             (when-let [problem (offline-case-problem target precision case
+                                                      artifact module)]
+               (note! problem)))
+           ;; The instance lifecycle rides on the first (mono) runner.
+           (let [gain (nth artifacts 0)
+                 gain-module (nth modules 0)
+                 runner (browser-host/process-runner gain gain-module)
+                 instance (dsp/create-instance runner)
+                 small (offline-input precision 4)
+                 output (if (= :f64 precision)
+                          (js/Float64Array. 4)
+                          (js/Float32Array. 4))
+                 context {:output output :frames 4 :sample-rate 48000.0
+                          :controls [0.25] :input small}]
+             (dsp/initialize! instance)
+             (dsp/process! instance context)
+             (dsp/reset! instance)
+             (dsp/destroy! instance)
+             (when-not (try (dsp/process! instance context) false
+                            (catch :default _ true))
+               (note! "a destroyed offline instance accepted a block"))
+             ;; The runner refuses a bad call loudly, on both targets.
+             (doseq [[label bad] [["negative frame count" (assoc context :frames -1)]
+                                  ["wrong control count" (assoc context :controls [])]]]
+               (when-not (try (dsp/process! runner bad) false
+                              (catch :default _ true))
+                 (note! (str "a " label " was accepted by the " (name target)
+                             " runner"))))
+             (when (= :wasm target)
+               (let [capacity (long (:frame-capacity (:memory gain)))
+                     big (inc capacity)
+                     block (if (= :f64 precision)
+                             (js/Float64Array. big)
+                             (js/Float32Array. big))
+                     too-big {:output block :frames big :sample-rate 48000.0
+                              :controls [0.25]
+                              :input (offline-input precision big)}]
+                 (when-not (try (dsp/process! runner too-big) false
+                                (catch :default _ true))
+                   (note! "a Wasm runner accepted more frames than its capacity")))))
+           {:problems @problems})))))
+
+(defn- offline-runner-target-test
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        ;; The row names carry the target in a suffix, not a prefix: a shared
+        ;; check builds both targets' rows, and a `"Wasm "`/`"JavaScript "`
+        ;; needle must not also claim them (DSP-T5).
+        row-name (str "offline process runner (" (if (= :wasm target) "wasm" "js") ")")]
+    (-> (js/Promise.all
+         (to-array (mapv (fn [precision] (offline-precision-verdict target precision))
+                         [:f32 :f64])))
+        (.then
+         (clojure.core/fn [verdicts]
+           (let [problems (vec (mapcat :problems verdicts))]
+             (require! (empty? problems)
+                       (str label " offline runner: " (str/join "; " problems)))
+             {:name row-name
+              :passed? true
+              :detail (str "the " label " runner bounced a stateful effect, a"
+                           " required-lane effect, a generator, and a stereo"
+                           " shared effect at f32 and f64 against the interpreter,"
+                           " and refused a block after destroy!")}))))))
+
+(defn- offline-runner-tests
+  []
+  (-> (js/Promise.all #js [(offline-runner-target-test :js)
+                           (offline-runner-target-test :wasm)])
+      (.then (clojure.core/fn [results] (vec results)))))
 
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
@@ -5949,6 +6174,8 @@
                      (fn [] (-> (wasm-table-test) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm lookup table cos")
                      (fn [] (-> (wasm-table-cos-accuracy-test) (.then (fn [r] [r])))))
+                   (when (selected? selection "offline process runner")
+                     (fn [] (offline-runner-tests)))
                    (when (selected? selection "instance independence")
                      (fn [] (instance-independence-tests)))
                    (when (selected? selection "sample-accurate scheduling")

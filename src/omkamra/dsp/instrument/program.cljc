@@ -14,7 +14,9 @@
   sides, and the chain is folded through the portable `omkamra.dsp.graph`
   primitives, so a browser lowers the same definition the JVM does. What differs
   is where the kernels come from — the JVM builds them from the compiled
-  artifacts, a browser from the served bundle (see `default-voice-kernel`).
+  artifacts, a browser from the served bundle. This namespace builds none of
+  them: `instrument-pool` requires the host to supply `:kernel` and
+  `:bus-kernel`, so it stays world-independent (B6).
 
   **The live host** holds only primitive arrays and the pool API, and drives the
   bus through a **bus kernel**, so it runs wherever a voice `Kernel` and a bus
@@ -25,8 +27,7 @@
             [omkamra.dsp.instrument :as instrument]
             [omkamra.dsp.kernels.mixing :as mixing]
             [omkamra.dsp.synth.bundle :as bundle]
-            [omkamra.dsp.synth.pool :as pool]
-            #?(:clj [omkamra.dsp.hosts.jvm :as hosts])))
+            [omkamra.dsp.synth.pool :as pool]))
 
 ;; ---------------------------------------------------------------------
 ;; The post-mix chain, lowered (captured with `dsp/defn` on both sides)
@@ -442,42 +443,16 @@
   (publish-bus-shared! live)
   nil)
 
-(defn- default-voice-kernel
-  "The voice `Kernel` for a program's artifact in this world.
-
-  The JVM builds it from the compiled artifact and the runtime's fusion policy.
-  A browser host has no compiler-side assembler here, so it passes `:kernel`
-  built from the served bundle."
-  [bundle options]
-  #?(:clj
-     (hosts/voice-kernel (:artifact bundle)
-                         {:containment (get options :containment
-                                            (get bundle :containment :reset))
-                          :fusion (:fusion (:runtime bundle))})
-     :cljs
-     (throw (ex-info "an instrument pool needs an explicit :kernel in this world"
-                     {:description (:id (:description bundle))
-                      :options (vec (sort (keys options)))}))))
-
-(defn- default-bus-kernel
-  "The bus kernel for a program's compiled bus in this world.
-
-  The JVM builds it from the bus artifact. A browser host passes `:bus-kernel`
-  built from the served bundle's bus artifact."
-  [bus]
-  #?(:clj (hosts/bus-kernel bus)
-     :cljs (throw (ex-info (str "an instrument pool needs an explicit"
-                                " :bus-kernel in this world")
-                           {:target (:target bus) :entry (:entry bus)}))))
-
 (defn instrument-pool
   "Build the live instrument from a program: the voice pool plus **one**
   multi-channel bus instance (N2).
 
-  `:kernel` and `:bus-kernel` are the host's voice `Kernel` and bus kernel. The
-  JVM builds them from the program's artifacts when they are not supplied; a
-  browser host passes the ones it built from the served bundle. `:containment`
-  selects the voice pool's non-finite policy, as in `hosts/compile-synth`.
+  `:kernel` and `:bus-kernel` are the host's voice `Kernel` and bus kernel, and
+  they are required: this namespace builds kernels in neither world. The JVM
+  host builds them with `omkamra.dsp.hosts.jvm/instrument-pool`, a browser host
+  from the served bundle (`omkamra.dsp.hosts.browser/instrument-pool!`).
+  `:containment` selects the voice pool's non-finite policy, as in
+  `omkamra.dsp.hosts.jvm/compile-synth`.
 
   The pool renders into a scratch buffer of its own width and the single bus
   instance reads that scratch and writes the caller's output — a different width
@@ -494,7 +469,12 @@
          ;; runtime the bundle already carries (F1). Without this the pool builds
          ;; a plain kernel over a fused artifact, which throws at the first
          ;; note-on; a process-shaped voice is still refused earlier, by `poly`.
-         voice-kernel (or kernel (default-voice-kernel bundle options))
+         voice-kernel (or kernel
+                          (throw (ex-info
+                                  (str "an instrument pool needs an explicit"
+                                       " :kernel; build it from the program's artifact")
+                                  {:description (:id (:description bundle))
+                                   :options (vec (sort (keys options)))})))
          live-pool (pool/voice-pool runtime voice-kernel)
          shared (pool/shared-parameter-values live-pool)
          channels (long (:channels runtime))
@@ -505,7 +485,12 @@
          f64? (= :f64 (or (get-in bundle [:artifact :physical-type :precision])
                           (:precision runtime)))
          bus (:bus program)
-         bus-kernel (or bus-kernel (when bus (default-bus-kernel bus)))
+         bus-kernel (or bus-kernel
+                        (when bus
+                          (throw (ex-info
+                                  (str "an instrument pool needs an explicit"
+                                       " :bus-kernel for this program's post-mix chain")
+                                  {:target (:target bus) :entry (:entry bus)}))))
          abi-controls (if bus (vec (get-in bus [:abi :controls])) [])
          control-names (mapv :name abi-controls)
          ;; A block-rate control is bound to the `:shared` parameter of the same

@@ -14,7 +14,8 @@
   the target does not have — there are no JavaScript forms for a Wasm compile —
   is simply absent from `:target-output`."
   (:require [omkamra.dsp.compiler :as compiler]
-            [omkamra.dsp.ir :as ir]))
+            [omkamra.dsp.ir :as ir]
+            [omkamra.dsp.source :as source]))
 
 (defn- target-output
   "The target's own output, reduced to pure data.
@@ -36,9 +37,11 @@
 (defn dump
   "Return each stage of compiling `definition`, as pure data.
 
-  `definition` is a descriptor or a linked unit, as for `compiler/compile`;
-  `options` are the compile options (`:target`, `:entry`, `:precision`, …). The
-  result carries:
+  `definition` is a descriptor, a JVM Var, a linked unit, or a source string, as
+  for `dsp/compile`; `options` are the compile options (`:target`, `:entry`,
+  `:precision`, …) plus the front end's (`:resolve`, `:definitions`,
+  `:namespaces`, `:definition`), and they reach the pipeline through
+  `omkamra.dsp.source/prepare`. The result carries:
 
   - `:target`, `:entry`, `:options` — what was compiled, and with what;
   - `:descriptor` — the normalized entry definition the linker produced;
@@ -54,8 +57,9 @@
   every target shares, plus that target's emission, so it works for all four."
   ([definition] (dump definition {}))
   ([definition options]
-   (let [{:keys [target entry options unit descriptor lowered abi artifact]}
-         (compiler/stages definition options)]
+   (let [[unit compiler-options] (source/prepare definition options)
+         {:keys [target entry options unit descriptor lowered abi artifact]}
+         (compiler/stages unit compiler-options)]
      {:target target
       :entry entry
       :options options

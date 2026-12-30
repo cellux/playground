@@ -1,15 +1,12 @@
-# omkamra.dsp — Current Architecture
+# omkamra.dsp — Architecture
 
 A human-readable guide to what `omkamra.dsp` does, how its pieces fit
 together, and the workflows for writing, compiling, running, and testing DSP
-code as of **2026-12-31** — the plan's slices C1–C7 are done, including
-[`PLAN.md`](PLAN.md) §7 (P16) and H1's last acceptance items (`D137`).
+code.
 
-For the defect/gap audit this work started from, see
-[`CURRENT_STATUS.md`](CURRENT_STATUS.md); for the roadmap and the state of each
-slice, [`PLAN.md`](PLAN.md) and [`PHASES.md`](PHASES.md). For durable design
-rationale, see [`DECISIONS.md`](DECISIONS.md) (`D97`–`D143`) and
-[`../20261023-mvp/DECISIONS.md`](../20261023-mvp/DECISIONS.md) (`D1`–`D96`).
+This guide lives outside the dated `YYYYMMDD-*` directories under
+`docs/omkamra/dsp/` because those directories are historical plan records that
+may be superseded by newer work.
 
 ---
 
@@ -41,10 +38,10 @@ pipeline runs both on the JVM and inside the browser** (via SCI + Squint).
 Since `D96`, the codebase separates three distinct axes:
 
 1. **World** (where compilation/hosting happens): **JVM** vs **browser**.
-   - JVM world: `omkamra.dsp` (`dsp.clj`), `omkamra.dsp.hosts.jvm`.
-   - Browser world: `omkamra.dsp` (`dsp.cljs`) over `hosts/browser.cljs`, which
+   - JVM world: `omkamra.dsp` (`dsp.cljc`), `omkamra.dsp.hosts.jvm`.
+   - Browser world: `omkamra.dsp` (`dsp.cljc`) over `hosts/browser.cljs`, which
      assembles whatever it is asked for from an artifact — a WABT capability
-     probe and `assemble-wasm!`, `host-kernel!`/`bus-kernel!`,
+     probe and `assemble-wasm!`, `voice-kernel!`/`bus-kernel!`,
      `compile-synth!`/`synth-pool!`, and `install-worklet!` with the per-artifact
      registration shim. The testbed reconstructs nothing any more.
 2. **Target** (what code is emitted): `:interpreter`, `:jvm`, `:js`, `:wasm`
@@ -79,14 +76,14 @@ Since `D96`, the codebase separates three distinct axes:
   scratch arrays are inlined (`^:inline` or `D47`'s `uncallable` set).
 
 ### Standard library (`src/omkamra/dsp/library/*.cljc`)
-9 portable `.cljc` namespaces (see
-[`../20261023-mvp/LIBRARY.md`](../20261023-mvp/LIBRARY.md)):
+9 portable `.cljc` namespaces (reference rendered by `omkamra.dsp.library.doc`):
 `oscillator`, `envelope`, `noise`, `pitch`, `control`, `effect`, `filter`,
 `delay`, and `math`. All compile identically on JVM and browser.
 
 ### Instrument, pool, fusion & modulation layer
-- **Process instances** (`instance.cljc`, `instance/jvm.clj`): independent
-  mutable state handles over one immutable compiled artifact.
+- **Process instances** (`instance.cljc`): independent mutable state handles
+  over one immutable compiled artifact; the JVM's raw primitive ABIs live in
+  `targets/jvm.clj`, beside the target rather than in a separate namespace.
 - **Events, scheduling & sequencer** (`event.cljc`, `schedule.cljc`,
   `sequencer.cljc`, `worker.cljc`): validated timestamped events, lock-free
   ring buffer on JVM, exact frame-offset block splitting, Web Worker event
@@ -98,9 +95,9 @@ Since `D96`, the codebase separates three distinct axes:
   and non-finite containment (`:reset`, `:sanitize`, `:off`).
 - **Combinators & fusion** (`combinators.cljc`, `fusion.cljc`, `graph.cljc`):
   `unison`, `poly` (fusing `S` voice slots into one compiled process with
-  per-slot identity even when stateless, `D70`), `guard` (per-slot skipping for
-  module-shaped *and* process-shaped `:void` voices, `D106`), `through` / effect
-  chaining.
+  per-slot identity even when stateless, `D70`), `gate-latch` (per-call-site
+  gate skipping for module-shaped *and* process-shaped `:void` voices, `D106`),
+  `through` / effect chaining.
 - **Instrument & modulation** (`instrument.cljc`, `instrument/program.cljc`,
   `modulation.cljc`): named instrument parameters, post-mix effect chain with
   its own lane and shared regions (`D67`) and the voice pool's non-finite
@@ -109,12 +106,20 @@ Since `D96`, the codebase separates three distinct axes:
   `instrument-reducer` kept as the oracle it is held against) or directly into the
   DSP kernel (`kernel-reducer` with `:delay n` shift registers).
 
-- **Safety, diagnostics & optimization** (`error.cljc`, `debug.cljc`,
-  `ir/optimize.cljc`): one `:dsp/error` envelope with a closed kind taxonomy and a
-  boundary per pipeline stage; `:strict-safety?` turning an unbounded loop or a
-  dynamic index into a refusal before target dispatch; entry and callee
-  diagnostics; a debug-dump API (`dsp/dump`); and a conservative `:optimize true`
-  whose rewrites are bit-exact against `:optimize false` on all four targets.
+- **Safety & diagnostics** (`error.cljc`, `debug.cljc`, `ir/policy.cljc`): one
+  `:dsp/error` envelope with a closed kind taxonomy and a boundary per pipeline
+  stage; `:strict-safety?` turning an unbounded loop or a dynamic index into a
+  refusal before target dispatch; entry and callee diagnostics; and a debug-dump
+  API (`dsp/dump`) that runs the same front end (`omkamra.dsp.source/prepare`) as
+  `dsp/compile`.
+- **Offline rendering** (`offline.cljc`, `hosts/browser.cljs`):
+  `bounce-process!` drives a `dsp/process!` holder — interpreter, JVM, or the
+  browser's synchronous JS/Wasm runner — in blocks, with an optional fixed or
+  threshold tail drain, caller-owned or auto-materialized output, a streaming
+  `:on-chunk` sink, progress, and cancellation. `bounce-target!` drives a
+  `RenderTarget` or a `Sequencer` the same way. The browser runner
+  (`hosts.browser/process-runner`) takes an already-loaded `createKernel` factory
+  or `WebAssembly.Module`, so a batch render needs no `OfflineAudioContext`.
 - **Reference synth** (`examples/reference_synth.cljc`): portable voice and
   instrument definition used across JVM, JS, and Wasm acceptance checks.
 - **AudioWorklet adapters** (`worklet_adapters/{js,wasm,pool_worklet}.cljs`):
@@ -151,20 +156,20 @@ flowchart LR
 
 | Path | Role |
 |---|---|
-| `src/omkamra/dsp.clj` | JVM facade: macros, `link`, `compile`, `:jvm` target registration, `:native` evaluator, re-exported instance lifecycle |
-| `src/omkamra/dsp.cljs` | Browser facade: `compile` seeded with library registry |
+| `src/omkamra/dsp.cljc` | The facade for both worlds: the definition macros, `link`, `compile` (the JVM side registering the `:jvm` target), and the re-exported instance lifecycle. A browser has no runtime namespace resolution, so it reaches a definition's calls through `:dsp/dependencies` or supplied `:definitions`/`:namespaces` rather than a seeded registry (`T7`). |
 | `src/omkamra/dsp/capture.cljc`, `source.cljc`, `source_reader.cljc`, `sci.cljc`, `registry.cljc`, `library_registry.cljc` | Source-text reading, literal recovery, SCI evaluation, portable definition lookup |
 | `src/omkamra/dsp/descriptor.cljc`, `literals.cljc`, `numbers.cljc`, `names.cljc`, `readers.cljc`, `builtins.cljc`, `linker.cljc`, `compiler.cljc`, `capabilities.cljc`, `forms.cljc`, `error.cljc`, `debug.cljc` | Portable front end, linking, ABI calculation, compilation dispatch, the one target list, shared form predicates, the `:dsp/error` envelope, and the debug dumps |
-| `src/omkamra/dsp/ir.cljc` over `ir/{lowering,inline,canonical,policy,optimize}.cljc` | The IR: a facade over lowering, inlining, canonical text, host policy, and the conservative optimizer |
+| `src/omkamra/dsp/ir.cljc` over `ir/{lowering,inline,canonical,policy}.cljc` | The IR: a facade over lowering, inlining, canonical text, and host policy |
 | `src/omkamra/dsp/targets/{capability,common,interpreter,js,wasm}.cljc`, `jvm.clj` | Target capabilities, the shared identifier/ABI-flag rules, and the four backends |
 | `src/omkamra/dsp/kernels/{mixing,regions,pool_support,interpreter}.cljc`, `jvm.clj`, `{js,wasm}.cljs` | Voice and bus kernels wrapping compiled artifacts for pools and instruments, and the pool description they share |
-| `src/omkamra/dsp/hosts/jvm.clj` | JVM world assembler (`host-kernel`, `bus-kernel`, `compile-synth`, `synth-pool`) |
+| `src/omkamra/dsp/hosts/jvm.clj` | JVM world assembler (`voice-kernel`, `bus-kernel`, `compile-synth`, `synth-pool`, `compile-instrument`, `instrument-pool`) |
 | `src/omkamra/dsp/hosts/browser.cljs` | Browser world assembler: WABT probe and `assemble-wasm!`, kernels, synths, instruments, and `install-worklet!` |
-| `src/omkamra/dsp/instance.cljc`, `instance/jvm.clj` | Process instance lifecycle (portable, with the JVM's raw primitive ABIs beside it) |
+| `src/omkamra/dsp/instance.cljc` | Process instance lifecycle (portable; the JVM's raw primitive ABIs are in `targets/jvm.clj`) |
 | `src/omkamra/dsp/synth.cljc`, `synth/{bundle,pool}.cljc` | Synth description normalization, world-independent bundle, polyphonic voice pool |
 | `src/omkamra/dsp/instrument.cljc`, `instrument/program.cljc` | Instrument abstraction and post-mix chain lowering / live host |
 | `src/omkamra/dsp/combinators.cljc`, `fusion.cljc`, `graph.cljc`, `modulation.cljc` | Definition transformers, fusion mapping, modulation matrix |
 | `src/omkamra/dsp/event.cljc`, `schedule.cljc`, `sequencer.cljc`, `worker.cljc` | Events, sample-accurate scheduling, Web Worker entry |
+| `src/omkamra/dsp/offline.cljc` | The portable offline bounce (`bounce-process!`, `bounce-target!`); `hosts/browser.cljs` adds the synchronous JS/Wasm `process-runner` |
 | `src/omkamra/dsp/worklet_adapters/{js,wasm,pool_worklet}.cljs` | Squint-compiled per-voice `AudioWorkletProcessor` adapters, and the pool runtime's Shadow `:esm` module |
 | `src/omkamra/dsp/library/*.cljc`, `library/doc.clj` | Standard library and reference generator |
 | `src/omkamra/dsp/examples/{demo_synth.clj,reference_synth.cljc}` | Example synths and reference acceptance fixture |
@@ -180,11 +185,14 @@ flowchart LR
 ```clojure
 (require '[omkamra.dsp :as dsp])
 
-(dsp/defn one-pole [sample coeff]
-  {:process {:inputs 1
-             :outputs 1
-             :controls [{:name coeff :default 0.5 :min 0.0 :max 1.0}]
-             :state [{:name y :type :float :init 0.0}]}}
+;; The options map precedes the params vector (N7); `:state` and `:process`
+;; are its keys, and a control names one of the parameters.
+(dsp/defn one-pole
+  "A one-pole lowpass, as a process."
+  {:state [{:name y :init 0.0}]
+   :process {:input :sample
+             :controls [{:name coeff :default 0.5}]}}
+  [sample coeff]
   (let [next (+ (* (- 1.0 coeff) sample) (* coeff y))]
     (set! y next)
     next))
@@ -194,9 +202,12 @@ flowchart LR
 (def js-art   (dsp/compile one-pole {:entry :process :target :js  :precision :f32}))
 (def wasm-art (dsp/compile one-pole {:entry :process :target :wasm :precision :f32}))
 
-;; Run an independent JVM instance
+;; Run an independent JVM instance through one explicit ABI context
 (def inst (dsp/create-instance jvm-art))
-(dsp/process! inst input-buf output-buf frames 48000.0 {"coeff" 0.25})
+(def input (float-array 4))
+(def output (float-array 4))
+(dsp/process! inst {:input input :output output :frames 4 :sample-rate 48000.0
+                    :controls [0.25]})
 (dsp/destroy! inst)
 ```
 
@@ -225,7 +236,7 @@ subprocess JVMs, see `RULES.md` `R1`/`R2`):
 
 - **Reload changed namespaces:** `(omkamra.dev.tools/reload)` (`R3`).
 - **Lint & format changed paths:** `clj-kondo` / `cljfmt` over
-  `src/omkamra/dsp`, `src/omkamra/dsp.clj`, and `src/omkamra/dsp.cljs` (`R4`).
+  `src/omkamra/dsp` and `src/omkamra/dsp.cljc` (`R4`).
 - **JVM test suite:** `(omkamra.dsp.tests.suite/run-jvm)` via nREPL.
 - **Browser test suite:** driven from nREPL through
   `omkamra.dsp.harness.browser` (headless Chromium via spel against the
@@ -250,11 +261,8 @@ subprocess JVMs, see `RULES.md` `R1`/`R2`):
   the catalog and the source cases, guaranteeing the JVM and browser compilers
   agree.
 
-`PLAN.md` §7 (P16) replaced the older two-suite description with those three
-nREPL-runnable target suites over the shared comparison and vector modules. Its
-budgets are real (`budgets.edn`, six JVM and three browser sensors), and the
-worklet-isolate zero-allocation check is the CDP runtime arm with §7's documented
-page-side fallback (`D135`), because a worklet isolate is unaddressable.
-
-Detailed test commands and troubleshooting live in
-[`../20261023-mvp/TESTING.md`](../20261023-mvp/TESTING.md).
+The suite runs as three nREPL-runnable target verdicts over the shared
+comparison and vector modules. Its budgets are real (`budgets.edn`, six JVM and
+three browser sensors), and the worklet-isolate zero-allocation check is the CDP
+runtime arm with its documented page-side fallback (`D135`), because a worklet
+isolate is unaddressable.

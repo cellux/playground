@@ -7,10 +7,19 @@
   on function/process roots.
 
   `lower` lowers one form, `lower-unit` a whole unit, and `lower-process` a unit
-  into a process root; `omkamra.dsp.ir` re-exports all three. Three things here
-  are public beyond those -- `fail`, `collect-effects`, and `effect-types` --
-  because the inlining and policy code that still lives in `omkamra.dsp.ir`
-  shares them. Everything else is this namespace's own business."
+  into a process root; `omkamra.dsp.ir` re-exports all three. Four things here
+  are public beyond those -- `fail`, `collect-effects`, `effect-types`, and
+  `path-label` -- because the inlining and policy code in `omkamra.dsp.ir.inline`
+  and `omkamra.dsp.ir.policy` shares them. Everything else is this namespace's
+  own business.
+
+  **Error kinds.** A malformed *author* input -- a descriptor or source
+  expression the language does not accept -- is `:invalid-definition`, and that
+  is what `fail` raises. A violated invariant of *lowered* IR -- something the
+  monotonic pipeline should have made impossible, such as an unlinked call or an
+  effect the grammar has not got -- is `:invalid-ir`. `omkamra.dsp.ir.policy`
+  states the same rule for the checks it owns; whichever side is reached first
+  decides, and both agree."
   (:require [clojure.string :as str]
             [clojure.walk :as walk]
             [omkamra.dsp.builtins :as builtins]
@@ -59,10 +68,22 @@
 (defn fail
   "Refuse to lower this IR, with `message` and `data`.
 
-  Public because the inlining and policy code that still lives in
-  `omkamra.dsp.ir` refuses in the same way this namespace does."
+  This is the `:invalid-definition` side of the error split (see the namespace
+  docstring): a malformed author input. The inlining and policy code that calls
+  it shares that classification; a violated *lowered* invariant is `:invalid-ir`
+  instead. Public because that code lives in `omkamra.dsp.ir.inline` and
+  `omkamra.dsp.ir.policy`."
   [message data]
   (error/fail message :invalid-definition data))
+
+(defn invalid-ir
+  "Refuse a malformed *lowered* IR invariant, with `message` and `data`.
+
+  The counterpart of `fail` (see the namespace docstring): `fail` is for author
+  input, this is for something the monotonic pipeline should have made
+  impossible -- an unlinked call, or an effect the grammar has not got."
+  [message data]
+  (error/fail message :invalid-ir data))
 
 (defn- valid-name?
   [x]
@@ -3319,6 +3340,6 @@
 
 (defn lower-process
   "Lower the entry descriptor directly, with deterministic generated names."
-  ([unit] (lower-process* unit))
+  ([unit] (names/with-fresh-names (fn [] (lower-process* unit))))
   ([unit opts] (names/with-fresh-names (fn [] (lower-process* unit opts)))))
 

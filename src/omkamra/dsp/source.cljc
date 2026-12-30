@@ -122,25 +122,49 @@
   (reject-evaluator! options)
   (evaluate-with-sci source options))
 
-(defmethod compile* :definition
-  [definition options]
-  (let [options (or options {})
-        unit (if (unit? definition)
-               definition
-               (link-definition definition options))]
-    (compiler/compile unit (apply dissoc options front-end-options))))
+(defn prepare
+  "Resolve `definition` into `[unit compiler-options]`, running the front end.
 
-(defmethod compile* :source
-  [source options]
-  (let [namespaces (:namespaces options)
-        {:keys [definition definitions]} (evaluate source options)]
-    ;; A source string's own definitions are not the only ones reachable: SCI
-    ;; seeds `:namespaces` so the source may call them, and the linked unit needs
-    ;; those same entries — functions and structs alike — as supplied
-    ;; definitions (N1/R6b). The source's own definitions win a collision.
-    (compile definition
+  This is the front half of `compile`, split out so a caller that only wants to
+  inspect the pipeline gets the same resolution `compile` does.
+  `omkamra.dsp.debug/dump` is that caller: it must reach an unlinked descriptor's
+  `:dsp/dependencies`, `:namespaces`, `:definitions`, and `:resolve`, and a
+  source string, exactly as `compile` would.
+
+  A source string is evaluated with SCI and its own definitions merged with the
+  supplied ones (the source's win a collision, N1/R6b); a linked unit passes
+  through; anything else is linked through `link-definition`. The returned
+  options have the front-end keys (`:resolve`, `:definitions`, `:namespaces`,
+  `:definition`) stripped, so they are the compiler's own."
+  [definition options]
+  (reject-evaluator! options)
+  (let [options (or options {})
+        [definition options]
+        (if (string? definition)
+          ;; A source string's own definitions are not the only ones reachable:
+          ;; SCI seeds `:namespaces` so the source may call them, and the linked
+          ;; unit needs those same entries — functions and structs alike — as
+          ;; supplied definitions (N1/R6b).
+          (let [namespaces (:namespaces options)
+                evaluated (evaluate definition options)]
+            [(:definition evaluated)
              (update options :definitions
                      (fn [supplied]
                        (merge (registry/bundle-definitions namespaces)
                               supplied
-                              definitions))))))
+                              (:definitions evaluated))))])
+          [definition options])
+        unit (if (unit? definition)
+               definition
+               (link-definition definition options))]
+    [unit (apply dissoc options front-end-options)]))
+
+(defmethod compile* :definition
+  [definition options]
+  (let [[unit compiler-options] (prepare definition options)]
+    (compiler/compile unit compiler-options)))
+
+(defmethod compile* :source
+  [source options]
+  (let [[unit compiler-options] (prepare source options)]
+    (compiler/compile unit compiler-options)))

@@ -1,5 +1,6 @@
 (ns omkamra.dsp.targets.jvm
-  "Lower explicit typed f32-audio DSP IR to JVM bytecode using insn."
+  "Lower explicit typed DSP IR -- at either `:f32` or `:f64` precision -- to
+  JVM bytecode using insn."
   (:refer-clojure :exclude [compile])
   (:require [clojure.string :as str]
             [insn.core :as insn]
@@ -1480,3 +1481,27 @@
                 :controls controls-state
                 :process-ir ir
                 :create-instance create-instance})))))
+
+(defn compile-artifact
+  "The JVM artifact for prepared IR: the shared base decorated with the compiled
+  class and the executable it is driven through.
+
+  A function entry is `compile`'s result; a process entry is `compile-process`'s,
+  with the instance lifecycle. `:initialize` sits beside `:reset` on both the
+  artifact and every instance `:create-instance` returns, so
+  `omkamra.dsp.instance/initialize!` works on an instance as well as on the
+  artifact. The shared keys come from the pipeline's `artifact-base` (C2, D77)."
+  [{:keys [entry ir options] :as base}]
+  (case entry
+    :function
+    (merge base (compile (assoc ir :options options)))
+
+    :process
+    (let [compiled (compile-process (assoc ir :options options))
+          factory (:create-instance compiled)]
+      (assoc (merge base compiled)
+             :initialize (:reset compiled)
+             :create-instance
+             (fn []
+               (let [instance (factory)]
+                 (assoc instance :initialize (:reset instance))))))))

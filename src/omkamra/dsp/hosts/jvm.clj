@@ -22,6 +22,7 @@
   `Kernel` protocol's call overhead, which is deliberately a separately measured
   bound rather than folded into the guarantee."
   (:require [omkamra.dsp.fusion :as fusion]
+            [omkamra.dsp.instrument.program :as instrument-program]
             [omkamra.dsp.kernels.interpreter :as interpreter-kernels]
             [omkamra.dsp.kernels.jvm :as jvm-kernels]
             [omkamra.dsp.kernels.mixing :as mixing]
@@ -66,7 +67,7 @@
                                                            (fused-mapping artifact fusion))})
        (synth/fail (str "this DSP target has no JVM host kernel; a JavaScript"
                         " or Wasm kernel is built in the browser"
-                        " (omkamra.dsp.kernels.js)")
+                        " (omkamra.dsp.kernels.js or omkamra.dsp.kernels.wasm)")
                    {:target (:target artifact)
                     :supported [:jvm :interpreter]})))))
 
@@ -88,7 +89,7 @@
                   (get-in artifact [:physical-type :precision]))
     (synth/fail (str "this DSP target has no JVM-side bus kernel; a JavaScript"
                      " or Wasm bus kernel is built in the browser"
-                     " (omkamra.dsp.kernels.js)")
+                     " (omkamra.dsp.kernels.js or omkamra.dsp.kernels.wasm)")
                 {:target (:target artifact)
                  :supported [:jvm :interpreter]})))
 
@@ -119,10 +120,30 @@
 
   The JVM world is the one place an instrument's `:target` may default:
   `omkamra.dsp.instrument.program/compile-instrument` is portable and requires it
-  explicitly. The program namespace is resolved on first use rather than
-  required: it names this namespace's kernels, so a static require would be a
-  cycle."
+  explicitly."
   ([value] (compile-instrument value {}))
   ([value compile-options]
-   ((requiring-resolve 'omkamra.dsp.instrument.program/compile-instrument)
-    value (merge {:target :jvm} compile-options))))
+   (instrument-program/compile-instrument value (merge {:target :jvm} compile-options))))
+
+(defn instrument-pool
+  "The live instrument for a program compiled for the JVM world.
+
+  Builds the voice `Kernel` from the program's artifact — with the runtime's
+  fusion policy and the requested `:containment`, exactly as `compile-synth`
+  does — and the bus kernel when the post-mix chain compiled to one, then hands
+  both to the portable `omkamra.dsp.instrument.program/instrument-pool`.
+
+  `:kernel`/`:bus-kernel` in `options` override the built ones, for a caller
+  that already has them."
+  ([program] (instrument-pool program {}))
+  ([program options]
+   (let [bundle (:bundle program)
+         bus (:bus program)
+         voice (or (:kernel options)
+                   (voice-kernel (:artifact bundle)
+                                 {:containment (get options :containment
+                                                    (get bundle :containment :reset))
+                                  :fusion (:fusion (:runtime bundle))}))
+         bus-instance (or (:bus-kernel options) (when bus (bus-kernel bus)))]
+     (instrument-program/instrument-pool
+      program (assoc options :kernel voice :bus-kernel bus-instance)))))

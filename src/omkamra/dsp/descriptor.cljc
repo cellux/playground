@@ -152,18 +152,14 @@
 (def ^:private ControlSource
   [:or
    Reference
+   ;; How a control is *bound* -- a block-rate scalar, a per-frame lane, a
+   ;; scalar plus a lane, or a pool-wide shared value -- is a compile-time
+   ;; decision (N7), so it is not a declaration here. The map is closed, so
+   ;; writing `:lane`, `:has-lane`, or `:shared` is refused as an invalid shape.
    [:map {:closed true}
     [:name [:or symbol? keyword?]]
     [:type {:optional true} ValueType]
-    [:default {:optional true} any?]
-    ;; How a control is *bound* -- a block-rate scalar, a per-frame lane, a
-    ;; scalar plus a lane, or a pool-wide shared value -- is a compile-time
-    ;; decision (N7), so it is not a declaration here. These keys are still
-    ;; accepted by the schema only so that writing one is refused with a clear
-    ;; message rather than as a shape error.
-    [:lane {:optional true} any?]
-    [:has-lane {:optional true} any?]
-    [:shared {:optional true} any?]]])
+    [:default {:optional true} any?]]])
 
 (def ^:private BufferSource
   [:map {:closed true}
@@ -243,7 +239,6 @@
 (def ^:private SourceMetadata
   [:map {:closed true}
    [:namespace {:optional true} [:or symbol? string?]]
-   [:ns {:optional true} [:or symbol? string?]]
    [:file {:optional true} string?]
    [:line {:optional true} int?]
    [:column {:optional true} int?]])
@@ -268,7 +263,6 @@
    [:resolution {:optional true} [:or nil? ResolutionContext]]
    [:process {:optional true} [:or nil? ProcessSource]]
    [:options {:optional true} [:or nil? CompilerOptions]]
-   [:compiler-options {:optional true} [:or nil? CompilerOptions]]
    ;; The callee asks to be copied into its call sites rather than called
    ;; (D47). It is a property of the function, not of a call site.
    [:inline {:optional true} boolean?]
@@ -291,9 +285,7 @@
 (defn- source-location
   [source]
   (let [source (if (map? source) source {})]
-    (merge (select-keys source source-keys)
-           (when (contains? source :ns)
-             {:namespace (:ns source)}))))
+    (select-keys source source-keys)))
 
 (defn- integer-value?
   [value]
@@ -762,13 +754,9 @@
       (fail "DSP process control refers to an unknown parameter"
             source path {:name name :parameters (mapv :name params)}))
     ;; A control is pure DSP math: how it is *bound* is a compile-time decision
-    ;; (N7), so it is said with `:control-bindings` rather than declared here.
-    (when (and (map? control)
-               (some #(contains? control %) [:lane :has-lane :shared]))
-      (fail (str "DSP control binding is a compile option: say how the control is"
-                 " bound with :control-bindings instead of declaring :lane,"
-                 " :has-lane, or :shared in :process :controls")
-            source path {:name name :control control}))
+    ;; (N7), so it is said with `:control-bindings` rather than declared here;
+    ;; the closed `ControlSource` schema refuses a binding key written in a
+    ;; declaration.
     (cond-> {:name name :type type}
       (and (map? control) (contains? control :default))
       (assoc :default
@@ -1061,15 +1049,7 @@
           states (normalize-states (:state definition) source)
           body (:body definition)
           collisions (seq (filter (set (map :name params))
-                                  (map :name states)))
-          compiler-options (cond
-                             (and (contains? definition :options)
-                                  (contains? definition :compiler-options))
-                             (fail "DSP definitions cannot specify both :options and :compiler-options"
-                                   source nil {})
-                             (contains? definition :compiler-options)
-                             (:compiler-options definition)
-                             :else (:options definition))]
+                                  (map :name states)))]
       (when collisions
         (fail "DSP parameter and state names must be unique"
               source [:state]
@@ -1101,7 +1081,7 @@
                          :source source
                          :resolution (normalize-resolution (:resolution definition)
                                                            source)
-                         :options (validate-options (or compiler-options {})
+                         :options (validate-options (or (:options definition) {})
                                                     source [:options])}
                          (:inline definition) (assoc :inline true))]
         (validate-expression-types! (first body) params states return-type source)

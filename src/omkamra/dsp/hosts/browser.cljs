@@ -32,7 +32,9 @@
             [omkamra.dsp.instrument.program :as instrument-program]
             [omkamra.dsp.kernels.interpreter :as interpreter-kernels]
             [omkamra.dsp.kernels.js :as js-kernels]
+            [omkamra.dsp.kernels.pool-support :as support]
             [omkamra.dsp.kernels.wasm :as wasm-kernels]
+            [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.synth :as synth]
             [omkamra.dsp.synth.bundle :as bundle]
             [omkamra.dsp.synth.pool :as pool]
@@ -311,6 +313,254 @@
     program (merge {:kernel (get-in program [:bundle :kernel])
                     :bus-kernel (:bus-kernel program)}
                    options))))
+
+;; ---------------------------------------------------------------------------
+;; The synchronous offline process runner (E1)
+;; ---------------------------------------------------------------------------
+;;
+;; Loading and assembly are the asynchronous parts of a browser target; once a
+;; JS `createKernel` factory or a `WebAssembly.Module` is in hand, a block runs
+;; synchronously — `createKernel()` and `new WebAssembly.Instance(module)` are
+;; both plain calls. This wraps either in `omkamra.dsp.instance`'s artifact
+;; contract, so `dsp/process!` and `omkamra.dsp.offline/bounce-process!` drive a
+;; browser target with no `OfflineAudioContext` in sight.
+
+(defn- real-view
+  "A typed-array view of a module's linear memory at `byte-offset`."
+  [memory f64? byte-offset length]
+  (if f64?
+    (js/Float64Array. (.-buffer memory) byte-offset length)
+    (js/Float32Array. (.-buffer memory) byte-offset length)))
+
+(defn- channel-views
+  "The channels of a Wasm region as views: one view when mono, an array of views
+  otherwise — the planar shape a process's buffers have."
+  [memory f64? channels offset stride frame-capacity]
+  (if (= 1 (long channels))
+    (real-view memory f64? offset frame-capacity)
+    (let [block (js/Array. channels)]
+      (dotimes [channel channels]
+        (aset block channel
+              (real-view memory f64? (+ (long offset) (* (long channel) (long stride)))
+                         frame-capacity)))
+      block)))
+
+(defn- real-array?
+  [f64? value]
+  (if f64?
+    (instance? js/Float64Array value)
+    (instance? js/Float32Array value)))
+
+(defn- block-length
+  [channels value]
+  (if (= 1 (long channels))
+    (numbers/value-length value)
+    (numbers/value-length (aget value 0))))
+
+(defn- block?
+  [f64? channels value]
+  (if (= 1 (long channels))
+    (real-array? f64? value)
+    (and (js/Array.isArray value)
+         (= (long channels) (long (.-length value)))
+         (loop [index 0]
+           (if (< index (long channels))
+             (if (real-array? f64? (aget value index))
+               (recur (inc index))
+               false)
+             true)))))
+
+(defn- check-block!
+  [f64? channels value direction frames]
+  (when (nil? value)
+    (throw (ex-info "a DSP process block is missing" {:argument direction})))
+  (when-not (block? f64? channels value)
+    (throw (ex-info "a DSP process block is not a real array at the target's precision"
+                    {:argument direction :precision (if f64? :f64 :f32)})))
+  (when (< (long (block-length channels value)) (long frames))
+    (throw (ex-info "a DSP process block is shorter than the frame count"
+                    {:argument direction :frames (long frames)
+                     :length (long (block-length channels value))}))))
+
+(defn- copy-channels!
+  "Copy `frames` frames between two channel blocks of the same shape."
+  [target source channels frames]
+  (if (= 1 (long channels))
+    (dotimes [index frames]
+      (aset target index (aget source index)))
+    (dotimes [channel channels]
+      (let [^js to (aget target channel)
+            ^js from (aget source channel)]
+        (dotimes [index frames]
+          (aset to index (aget from index)))))))
+
+(defn process-runner
+  "A synchronous `dsp/process!` holder over an already-loaded JS or Wasm module.
+
+  `artifact` is a compiled `:process` artifact built for `:js` or `:wasm`, and
+  `loaded` is that module's `createKernel` factory (`:js`) or a
+  `WebAssembly.Module` (`:wasm`). Loading and assembly are the caller's business
+  and asynchronous; from this point a block is a plain synchronous call, which is
+  what lets an offline bounce drive a browser target (E1).
+
+  The returned map *is* an artifact: `dsp/process!` runs it directly as its
+  default instance, and `dsp/create-instance` makes independent ones. Each has
+  `:invoke-context`, `:initialize`, `:reset`, and `:destroy`. A Wasm instance is
+  seeded on creation, because a fresh linear memory is zeroed while the IR's
+  initial values are not."
+  [artifact loaded]
+  (let [abi (:abi artifact)
+        target (:target artifact)]
+    (when-not (= :process (:entry artifact))
+      (throw (ex-info "process-runner expects a process artifact"
+                      {:entry (:entry artifact) :target target})))
+    (when-not (contains? #{:js :wasm} target)
+      (throw (ex-info "process-runner drives the JS and Wasm targets"
+                      {:target target :supported [:js :wasm]})))
+    (let [f64? (= :f64 (or (:precision abi)
+                           (get-in artifact [:physical-type :precision])))
+          control-count (count (:controls abi))
+          has-input? (boolean (seq (:inputs abi)))
+          input-channels (long (get-in abi [:inputs 0 :channels] 1))
+          output-channels (long (get-in abi [:outputs 0 :channels]
+                                        (get-in abi [:channels :count] 1)))
+          fixed (if has-input? 4 3)
+          lane-count (count (:lanes abi))
+          shared-count (count (:shared abi))
+          {:keys [lane-slot shared-slot]}
+          (support/argument-slots fixed control-count lane-count shared-count)
+          wasm? (= :wasm target)
+          memory-layout (:memory artifact)
+          frame-capacity (long (or (:frame-capacity memory-layout)
+                                   (get-in artifact [:ir :frame-capacity]) 1))
+          channel-stride (long (or (:channel-stride memory-layout) 0))
+          lane-stride (long (:lane-stride abi))
+          shared-stride (long (:shared-stride abi))
+          input-offset (long (get-in memory-layout [:regions :input :offset] 0))
+          output-offset (long (get-in memory-layout [:regions :output :offset] 0))
+          lanes-offset (long (get-in memory-layout [:regions :lanes :offset] 0))
+          shared-offset (long (get-in memory-layout [:regions :shared :offset] 0))
+          arguments (js/Array. (+ fixed control-count
+                                  (if (pos? lane-count) 1 0)
+                                  (if (pos? shared-count) 1 0)))
+          output-index (long (get-in abi [:bindings :output :argument-index]))
+          frames-index (long (get-in abi [:bindings :frames :argument-index]))
+          sample-rate-index (long (get-in abi [:bindings :sample-rate :argument-index]))
+          input-index (long (get-in abi [:bindings :input :argument-index] 0))
+          control-indices (mapv :argument-index (get-in abi [:bindings :controls]))
+          check-frames! (fn [frames]
+                          (when (and wasm? (> (long frames) frame-capacity))
+                            (throw (ex-info (str "a Wasm instance was asked to render more"
+                                                 " frames than the capacity its ABI declares")
+                                            {:frames (long frames)
+                                             :frame-capacity frame-capacity}))))
+          validate! (fn [context]
+                      (let [frames (long (or (:frames context) 0))
+                            controls (or (:controls context) [])]
+                        (when (neg? frames)
+                          (throw (ex-info "a DSP process frame count must not be negative"
+                                          {:frames frames})))
+                        (when-not (= (count controls) control-count)
+                          (throw (ex-info "a DSP process control vector does not match its ABI"
+                                          {:expected control-count :actual (count controls)})))
+                        (check-frames! frames)
+                        (when has-input?
+                          (check-block! f64? input-channels (:input context)
+                                        :input frames))
+                        (check-block! f64? output-channels (:output context)
+                                      :output frames)
+                        {:frames frames
+                         :sample-rate (double (or (:sample-rate context) 0.0))
+                         :controls controls
+                         :input (:input context)
+                         :output (:output context)
+                         :lanes (:lanes context)
+                         :shared (:shared context)}))
+          fill-controls! (fn [frames sample-rate controls]
+                           (aset arguments frames-index frames)
+                           (aset arguments sample-rate-index sample-rate)
+                           (dotimes [position control-count]
+                             (aset arguments (nth control-indices position)
+                                   (nth controls position))))]
+      (if wasm?
+        (let [factory
+              (fn []
+                (let [instance (js/WebAssembly.Instance. loaded)
+                      exports (.-exports instance)
+                      memory (gobj/get exports "memory")
+                      reset (gobj/get exports "reset")
+                      init (gobj/get exports "init")
+                      input-view (when has-input?
+                                   (channel-views memory f64? input-channels input-offset
+                                                  channel-stride frame-capacity))
+                      output-view (channel-views memory f64? output-channels output-offset
+                                                 channel-stride frame-capacity)
+                      lanes-view (when (pos? lane-count)
+                                   (real-view memory f64? lanes-offset
+                                              (* lane-stride lane-count)))
+                      shared-view (when (pos? shared-count)
+                                    (real-view memory f64? shared-offset
+                                               (* shared-stride shared-count)))]
+                  ;; A fresh Wasm instance starts zeroed, so the module's own
+                  ;; `reset` seeds the IR's initial state before the first block.
+                  (when reset (reset))
+                  {:instance instance
+                   :reset-export reset
+                   :init-export init
+                   :input-view input-view
+                   :output-view output-view
+                   :lanes-view lanes-view
+                   :shared-view shared-view
+                   :invoke-context
+                   (fn [context]
+                     (let [{:keys [frames sample-rate controls output lanes shared]}
+                           (validate! context)]
+                       (when (pos? frames)
+                         (when has-input?
+                           (copy-channels! input-view (:input context) input-channels frames))
+                         (when lanes-view (copy-channels! lanes-view lanes 1
+                                                          (* lane-stride lane-count)))
+                         (when shared-view (copy-channels! shared-view shared 1
+                                                           (* shared-stride shared-count)))
+                         (fill-controls! frames sample-rate controls)
+                         (when has-input? (aset arguments input-index input-offset))
+                         (aset arguments output-index output-offset)
+                         (when lane-slot (aset arguments lane-slot lanes-offset))
+                         (when shared-slot (aset arguments shared-slot shared-offset))
+                         (.apply (.-process exports) nil arguments)
+                         (copy-channels! output output-view output-channels frames))
+                       nil))
+                   :initialize (fn [] (when init (.call init)))
+                   :reset (fn [] (when reset (.call reset)))
+                   :destroy (fn [] nil)}))
+              holder (factory)]
+          (assoc holder
+                 :target target :entry :process :abi abi
+                 :create-instance factory))
+        (let [factory
+              (fn []
+                (let [object (loaded)]
+                  {:object object
+                   :invoke-context
+                   (fn [context]
+                     (let [{:keys [frames sample-rate controls input output lanes shared]}
+                           (validate! context)]
+                       (when (pos? frames)
+                         (fill-controls! frames sample-rate controls)
+                         (when has-input? (aset arguments input-index input))
+                         (aset arguments output-index output)
+                         (when lane-slot (aset arguments lane-slot lanes))
+                         (when shared-slot (aset arguments shared-slot shared))
+                         (.apply (.-process object) object arguments))
+                       nil))
+                   :initialize (fn [] (when-let [init (.-init object)] (.call init object)))
+                   :reset (fn [] (when-let [reset (.-reset object)] (.call reset object)))
+                   :destroy (fn [] (when-let [destroy (.-destroy object)]
+                                     (.call destroy object)))}))
+              holder (factory)]
+          (assoc holder
+                 :target target :entry :process :abi abi
+                 :create-instance factory))))))
 
 ;; ---------------------------------------------------------------------------
 ;; AudioWorklet installation (P14)

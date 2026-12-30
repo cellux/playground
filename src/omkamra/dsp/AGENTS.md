@@ -21,15 +21,11 @@ check is what runs them (`omkamra.dsp.harness.browser/run!`).
   checks, and testbed, as `DSP-T*`. The repository-wide [`TRAPS.md`](../../../TRAPS.md)
   is for the tools and platforms the project is built on, and both say which is
   which when an entry moves.
-- Plans, newest first. Read the newest one first.
-  - [`docs/omkamra/dsp/20261227-completion/`](../../../docs/omkamra/dsp/20261227-completion/)
-    — the active plan. `CURRENT_STATUS.md` is what is open, `PLAN.md` and
-    `PHASES.md` the roadmap and each slice's state, `CURRENT_ARCHITECTURE.md` the
-    shape of the code, `DECISIONS.md` the numbered decisions, `DIARY.md` the
-    narrative (its last entry is the handoff).
-  - [`docs/omkamra/dsp/20261023-mvp/`](../../../docs/omkamra/dsp/20261023-mvp/) — the
-    MVP that got here: `README.md`, `LIBRARY.md`, `MODULATION.md`, `TESTING.md`,
-    and the same set of plan files.
+- [`ARCHITECTURE.md`](../../../docs/omkamra/dsp/ARCHITECTURE.md) — the current
+  shape of the code and workflows.
+- Dated `docs/omkamra/dsp/YYYYMMDD-*` directories are historical plan records
+  and may be superseded by newer work; do not treat them as authoritative
+  documentation.
 
 ## Feature discovery
 
@@ -124,7 +120,6 @@ Checks, fixtures, and measurement:
   repository's `.clj-kondo/` config, so the linter understands their bodies. Do not
   silence a complaint about them with an ignore before checking the hook.
 - Measurements this project has already been burned by: time Wasm in a browser,
-  never through Node, and read allocation at the JIT tier it settles at — the
-  reasons are in the completion plan's decisions (`D116`, `D119`).
+  never through Node, and read allocation at the JIT tier it settles at.
 - The library reference page is rendered from the library inventory, not written by
   hand (`omkamra.dsp.library.doc`).

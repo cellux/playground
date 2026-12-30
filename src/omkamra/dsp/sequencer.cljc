@@ -250,6 +250,26 @@
                    (mixing/scratch-buffer f64? channels max-block-frames)
                    f64? (make-target-cache))))))
 
+(defn sequencer?
+  "True when `value` is a sequencer."
+  [value]
+  (instance? Sequencer value))
+
+(defn sequencer-channels
+  "How many output channels this sequencer renders."
+  [^Sequencer sequencer]
+  (.-channels sequencer))
+
+(defn sequencer-f64?
+  "True when this sequencer's buffers hold doubles rather than floats."
+  [^Sequencer sequencer]
+  (.-f64? sequencer))
+
+(defn sequencer-max-block-frames
+  "The longest block this sequencer guarantees it can render."
+  [^Sequencer sequencer]
+  (.-max-block-frames sequencer))
+
 (defn sequencer-targets
   "The `name -> target` map this sequencer drives."
   [^Sequencer sequencer]

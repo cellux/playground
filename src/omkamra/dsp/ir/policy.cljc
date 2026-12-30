@@ -5,7 +5,13 @@
   flags -- an unbounded `while`, and a dynamic array, state, or buffer index --
   out of lowered IR, refusing an effect the grammar does not know.
   `omkamra.dsp.ir` re-exports it; its own docstring says which flags are
-  structural and which are derived, and what `:strict-safety?` does with them."
+  structural and which are derived, and what `:strict-safety?` does with them.
+
+  **Error kinds.** A check here reads *lowered* IR, so a failure is
+  `:invalid-ir`, never `:invalid-definition`: an effect the grammar has not got is
+  an invariant the pipeline should have made impossible, not something the author
+  wrote wrongly. `omkamra.dsp.ir.lowering` states the same rule for the author
+  side (see `lowering/fail` versus `lowering/invalid-ir`)."
   (:require [omkamra.dsp.ir.lowering :as lowering]))
 
 (defn validate-runtime-policy!

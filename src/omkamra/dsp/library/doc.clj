@@ -132,7 +132,9 @@
 
 (defn doc-file
   []
-  (io/file "docs/omkamra/dsp/20261023-mvp/LIBRARY.md"))
+  ;; Beside `ARCHITECTURE.md`, outside the dated plan directories: the reference
+  ;; is generated from the current inventory, not a slice of past work.
+  (io/file "docs/omkamra/dsp/LIBRARY.md"))
 
 (defn -main
   [& _]

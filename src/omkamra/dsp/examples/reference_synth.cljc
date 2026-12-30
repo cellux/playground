@@ -14,7 +14,7 @@
   modulation loop hold only primitive arrays and the pool API — except for
   `build-instrument`, which lowers and compiles the instrument value and is
   therefore JVM-side. A browser builds the same live host from a served program
-  with `hosts.instrument/instrument-pool` and the kernels it built there.
+  with `omkamra.dsp.instrument.program` and the kernels it built there.
 
   The DSP is assembled from library blocks and combinators (D38) rather than
   written as one large voice, so its structure is inspectable and each block is
@@ -50,7 +50,8 @@
             [omkamra.dsp.library.oscillator]
             [omkamra.dsp.library.pitch]
             [omkamra.dsp.reference :as reference]
-            #?(:cljs [omkamra.dsp.hosts.browser :as browser])))
+            #?(:clj [omkamra.dsp.hosts.jvm :as hosts-jvm]
+               :cljs [omkamra.dsp.hosts.browser :as browser])))
 
 ;; ---------------------------------------------------------------------------
 ;; The oscillator bank
@@ -319,7 +320,7 @@
         (build-instrument value {:target :jvm}))
        ([value compile-options]
         (let [program (inst-program/compile-instrument value compile-options)
-              live (inst-program/instrument-pool
+              live (hosts-jvm/instrument-pool
                     program (select-keys compile-options [:containment]))
               live-pool (inst-program/pool-of live)
               matrix (or (:routes value) reference/modulation-matrix)]

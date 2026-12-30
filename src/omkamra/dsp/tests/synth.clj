@@ -1710,7 +1710,7 @@
                                       :capacity 2 :max-block-frames 128))
         options {:target :jvm :precision :f32 :containment :off}
         play (fn [program]
-               (let [live (instrument-program/instrument-pool
+               (let [live (host/instrument-pool
                            program {:containment :off})
                      instrument-pool (instrument-program/pool-of live)
                      block (float-array 128)]
@@ -1748,7 +1748,7 @@
             "the chain declares the lane the stage was written with")
         (is (empty? (:controls bus-abi))
             "and a lane-only control leaves the scalar list")
-        (let [live (instrument-program/instrument-pool program {:containment :off})
+        (let [live (host/instrument-pool program {:containment :off})
               lane (mapv double (range 1 9))
               block (float-array 8)]
           (instrument-program/note-on! live 60 1.0)
@@ -1769,7 +1769,7 @@
         (let [program (instrument-program/compile-instrument
                        (inst/instrument fixtures/bus-lane-description)
                        {:target target :containment :off})
-              live (instrument-program/instrument-pool program {:containment :off})]
+              live (host/instrument-pool program {:containment :off})]
           (is (thrown-with-msg?
                clojure.lang.ExceptionInfo #"declares no lanes"
                (instrument-program/set-bus-lane! live 'amount [1.0]))))))))
@@ -1791,7 +1791,7 @@
             "the chain declares the shared control the stage was written with")
         (is (empty? (:controls bus-abi))
             "and it leaves the scalar list, so no block-rate value stands beside it")
-        (let [live (instrument-program/instrument-pool program {:containment :off})
+        (let [live (host/instrument-pool program {:containment :off})
               render (fn [frames]
                        (let [block (float-array frames)]
                          (instrument-program/render! live block frames)
@@ -2057,7 +2057,7 @@
       (let [program (instrument-program/compile-instrument
                      fixtures/cross-bus-instrument
                      {:target target :containment :off})
-            live (instrument-program/instrument-pool program {:containment :off})]
+            live (host/instrument-pool program {:containment :off})]
         (is (= 2 (:bus-channels program))
             "the chain returns a stereo frame")
         (is (= 2 (get-in program [:bus :abi :input-channels]))
@@ -2081,7 +2081,7 @@
       (let [program (instrument-program/compile-instrument
                      fixtures/widen-bus-instrument
                      {:target target :containment :off})
-            live (instrument-program/instrument-pool program {:containment :off})]
+            live (host/instrument-pool program {:containment :off})]
         (is (= 2 (:bus-channels program)) "the chain returns two channels")
         (is (= 1 (get-in program [:bus :abi :input-channels]))
             "fed by a one-channel input")
@@ -2106,7 +2106,7 @@
       (let [program (instrument-program/compile-instrument
                      fixtures/lift-bus-instrument
                      {:target target :containment :off})
-            live (instrument-program/instrument-pool program {:containment :off})]
+            live (host/instrument-pool program {:containment :off})]
         (instrument-program/note-on! live 60 1.0)
         (is (= [[0.0 1.0 2.0 3.0] [0.0 2.0 4.0 6.0]] (render-planar live 2))
             "the two channels accumulate independently — inputs 1.0 and 2.0")))))
@@ -2121,8 +2121,8 @@
         (let [program (instrument-program/compile-instrument
                        fixtures/widen-cross-instrument
                        {:target target :containment :off})
-              live (instrument-program/instrument-pool program
-                                                       {:containment :off})]
+              live (host/instrument-pool program
+                                         {:containment :off})]
           (is (= 1 (get-in program [:bus :abi :input-channels])))
           (is (= 2 (get-in program [:bus :abi :output-channels])))
           (instrument-program/note-on! live 60 1.0)
@@ -2132,8 +2132,8 @@
         (let [program (instrument-program/compile-instrument
                        fixtures/widen-lift-instrument
                        {:target target :containment :off})
-              live (instrument-program/instrument-pool program
-                                                       {:containment :off})]
+              live (host/instrument-pool program
+                                         {:containment :off})]
           (instrument-program/note-on! live 60 1.0)
           (is (= [[0.0 1.0 2.0 3.0] [0.0 0.0 0.0 0.0]] (render-planar live 2))
               "the mono stage accumulates once per channel, not once per chain"))))))
@@ -2148,8 +2148,8 @@
                      fixtures/bus-runaway-instrument
                      {:target target})
             block (float-array 8)
-            live (instrument-program/instrument-pool program
-                                                     {:containment :reset})]
+            live (host/instrument-pool program
+                                       {:containment :reset})]
         (is (= 0 (:containment (instrument-program/bus-stats live)))
             "nothing has been contained yet")
         (instrument-program/note-on! live 60 1.0)
@@ -2159,8 +2159,8 @@
         (is (every? zero? (vec block))
             "and the whole bus is zeroed, not only the channel that ran away")
         (testing "with the policy off, nothing is contained"
-          (let [quiet (instrument-program/instrument-pool program
-                                                          {:containment :off})
+          (let [quiet (host/instrument-pool program
+                                            {:containment :off})
                 quiet-block (float-array 8)]
             (instrument-program/note-on! quiet 60 1.0)
             (instrument-program/render! quiet quiet-block 8)
@@ -2176,8 +2176,8 @@
                      fixtures/stereo-runaway-instrument
                      {:target target})
             block (planar-block 2 8)
-            live (instrument-program/instrument-pool program
-                                                     {:containment :reset})]
+            live (host/instrument-pool program
+                                       {:containment :reset})]
         (is (= 0 (:containment (instrument-program/bus-stats live)))
             "nothing has been contained yet")
         (instrument-program/note-on! live 60 1.0)
@@ -2188,8 +2188,8 @@
                                   (vec (aget ^objects block 1))))
             "both channels are zeroed, not only the one that ran away")
         (testing "and only the runaway channel is what the reset reacted to"
-          (let [quiet (instrument-program/instrument-pool program
-                                                          {:containment :off})
+          (let [quiet (host/instrument-pool program
+                                            {:containment :off})
                 quiet-block (planar-block 2 8)]
             (instrument-program/note-on! quiet 60 1.0)
             (instrument-program/render! quiet quiet-block 8)

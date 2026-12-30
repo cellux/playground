@@ -11,22 +11,17 @@
   `:dsp/dependencies`, so a derived value links even when its callee is an
   anonymous `dsp/fn` with no Var to resolve (D37). The static graph is assembled
   in Clojure and crosses into the compiler once, at `dsp/link` (D38)."
-  (:require [omkamra.dsp.names :as names]))
+  (:require [omkamra.dsp.names :as names]
+            [omkamra.dsp.registry :as registry]))
 
 (defn definition-id
   "The fully-qualified id of a definition, as the linker computes it.
 
   The name is qualified with the definition's `:source :namespace` unless it is
-  already qualified."
+  already qualified; a definition with no namespace yields an unqualified id.
+  This is `omkamra.dsp.registry/definition-id`, the one implementation."
   [definition]
-  (let [name (:name definition)
-        ;; Not `namespace`: the local would shadow `clojure.core/namespace`, and
-        ;; a definition value with no `:source` would then crash on the call
-        ;; below instead of yielding an unqualified id.
-        ns-name (get-in definition [:source :namespace])]
-    (if (namespace name)
-      name
-      (symbol (str ns-name) (str name)))))
+  (registry/definition-id definition))
 
 (defn parameter-symbols
   "The parameter names of a definition, as symbols."

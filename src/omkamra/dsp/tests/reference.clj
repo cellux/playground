@@ -532,7 +532,7 @@
     (let [program (inst-program/compile-instrument ref/reference-instrument
                                                    {:target :jvm
                                                     :containment :off})
-          live (inst-program/instrument-pool program {})
+          live (host/instrument-pool program {})
           block (planar-output 128)]
       (ref/set-effect-control! live :post-drive Double/NaN)
       (ref/note-on! live 60 1.0)
@@ -543,7 +543,7 @@
   ;; 1.3: `:reset` re-seeds the chain, so the *next* block recovers rather than
   ;; inheriting the runaway's state.
   (testing "the reset policy recovers the chain for the next block"
-    (let [live (inst-program/instrument-pool
+    (let [live (host/instrument-pool
                 (inst-program/compile-instrument ref/reference-instrument
                                                  {:target :jvm
                                                   :containment :reset})

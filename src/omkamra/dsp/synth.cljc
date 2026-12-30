@@ -12,7 +12,8 @@
   host — the JVM, or ClojureScript inside a browser AudioWorklet — and never be
   compiled into the Wasm module. Nothing in this namespace knows how to compile
   anything, so a description can be validated, stored, sent, and compared with no
-  compiler in reach. `omkamra.dsp.synth.jvm` joins the two halves for the JVM and
+  compiler in reach. `omkamra.dsp.synth.bundle` compiles the two halves and
+  `omkamra.dsp.hosts.jvm` joins them with the JVM's kernel, while
   `omkamra.dsp.synth.pool` runs the result.
 
   **What a voice is.** A voice is an ordinary process artifact with no input port
