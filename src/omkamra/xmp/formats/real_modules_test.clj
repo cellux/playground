@@ -13,6 +13,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [omkamra.xmp.formats.it :as it]
             [omkamra.xmp.formats.mod :as mod]
             [omkamra.xmp.formats.s3m :as s3m]
             [omkamra.xmp.formats.xm :as xm]
@@ -54,12 +55,30 @@
   "Parse `buffer` with whichever parser recognizes it."
   [buffer]
   (cond
+    (it/probe buffer) (it/parse buffer)
     (xm/probe buffer) (xm/parse buffer)
     (s3m/probe buffer) (s3m/parse buffer)
     (mod/probe buffer) (mod/parse buffer)
     :else (throw (ex-info "no parser recognizes this file"
                           {:xmp/error :unsupported-format
                            :size (count buffer)}))))
+
+(def ^:private documented-features
+  "The capabilities a real module may legitimately ask for and not get. A module
+  that is *refused* for any other reason fails the check, so a new refusal cannot
+  hide here — which is the point: a refusal must be a decision, not an accident."
+  #{:adpcm-sample :vorbis-sample :xm-version-102 :it-version-1xx})
+
+(defn- parse-file
+  "`[module]` or `[nil error]` — the outcome of parsing one file."
+  [file]
+  (try
+    [(parse-any (read-bytes file)) nil]
+    (catch Exception e
+      [nil (let [data (ex-data e)]
+             (if (= :unsupported-feature (:xmp/error data))
+               (:feature data)
+               (or (:xmp/error data) :exception)))])))
 
 (deftest real-modules-parse
   (let [files (real-module-files)]
@@ -68,8 +87,12 @@
           "no test-modules/ directory: real-module smoke check skipped")
       (doseq [file files]
         (testing (.getName ^java.io.File file)
-          (let [module (parse-any (read-bytes file))]
-            (is (module/valid? module))
-            (is (pos? (count (:patterns module))))
-            (is (every? (fn [pattern] (<= 1 (:rows pattern) 256)) (:patterns module)))
-            (is (<= 1 (count (:orders module))))))))))
+          (let [[module error] (parse-file file)]
+            (if module
+              (do
+                (is (module/valid? module))
+                (is (pos? (count (:patterns module))))
+                (is (every? (fn [pattern] (<= 1 (:rows pattern) 256)) (:patterns module)))
+                (is (<= 1 (count (:orders module)))))
+              (is (contains? documented-features error)
+                  (str "a refusal this player does not document: " error)))))))))

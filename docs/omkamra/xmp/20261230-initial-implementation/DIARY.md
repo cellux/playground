@@ -525,29 +525,83 @@ Real modules added for the smoke check: three XM files — Necros' *distant
 lullaby* and Sonic's *astral motion* and *blue lotus*. `test-modules/` now holds
 sixteen: seven MOD-family, six S3M and three XM.
 
+## 2026-12-30T23:55Z — P11 done (IT parser), and stereo samples are served
+
+`omkamra.xmp.formats.it` (the parser), `omkamra.xmp.formats.itsex` (the
+IT214/IT215 block code) and `omkamra.xmp.formats.common` (loader helpers shared
+with S3M, mirroring `libxmp`'s `loaders/common.c`). Conventions are **D19**, and
+the model change stereo forced is **D18**.
+
+**The one piece that needed a reference, not a document.** IT214/IT215 has no
+specification outside the trackers' own source, so I transcribed `itsex.c` into a
+standalone C program that decodes from memory and compared frame for frame: all
+**51 compressed samples** in the real modules, plus **80 differential fuzz runs**
+over {8,16}-bit × {IT214,IT215} of random block streams. All matched, after two
+real bugs it located — host bytes are *signed* on the JVM, so an undmasked byte
+corrupted every 32-bit word; and the C's width-change escape is a `goto next`
+that lands *after* the `pos++`, so it consumes no output slot, which shifted
+every later frame by one. A 32-frame golden vector from that reference is baked
+into `it_test.clj` now, so the port has a hermetic regression test.
+
+**Stereo samples: the plan said refuse, and refusing was wrong.** Two of the
+eight Impulse Trackers I fetched name a stereo sample in every instrument and did
+not load at all. The refusal was a scope guess wearing the project's
+"never silently mis-read" rule as a justification, and the rule does not even
+point that way — reading one channel is invention; reading both is not. So all
+three formats that have stereo samples now serve them, in `libxmp`'s shape:
+interleaved values, `:length` and every loop in *frames*, `module/channels` the
+one place the flag is read (D18). `bookworm.it` and `beyond the network.it` now
+parse, with 21 and 37 stereo samples each.
+
+**Two things the IT work forced back onto P7's model.** An envelope needs *two*
+sustain bounds — `libxmp`'s `struct xmp_envelope` has `sus` *and* `sue`, and IT's
+`s`/`sle` are the ends of a sustain loop — so D16, which had one, is amended. And
+Impulse Tracker measures global volume against **128** where every other format
+uses 64, which cannot be normalized away because `Vxx`'s parameter is on the same
+scale; the module gained `:global-volume-base`. `pack/header-version` is 4.
+
+**A defect the stereo question exposed.** S3M and XM refused a stereo sample with
+`{:xmp/error :unsupported-feature :feature :stereo-sample}` and the new IT parser
+with `{:xmp/error :stereo-sample}` — and the real-modules smoke check keys off the
+error, so an XM or S3M refusal would have been reported as one this player does
+not document. All four parsers now use one shape, and the smoke check asserts the
+*feature*.
+
+**Gate.** `(omkamra.xmp.tests/run-jvm)` → `124 tests, 757 assertions, 0 failures,
+0 errors` over **24 real modules** (7 MOD-family, 6 S3M, 3 XM, 8 IT) — every one
+of which now parses or is refused for a *documented* feature. `.cljc` compiles
+into the `:omkamra.xmp` page build and each served `cljs-runtime/<ns>.js` carries
+the current code. `clj-kondo` and `cljfmt` clean.
+
+### Recreating the `itsex.c` reference
+
+The shim is not in the repository, so regenerating the golden vector means
+building one again: transcribe `itsex.c`'s `init_block`/`read_bits` and the two
+`itsex_decompress*` functions, replacing the `HIO_HANDLE` reads with reads from a
+`mmap`ed buffer (`gcc -O1 -o itref itsex_ref.c`), have `main` take
+`file offset frames width it215`, and compare its little-endian output with
+`omkamra.xmp.formats.itsex/decompress-*`. That is ~150 lines and half an hour;
+worth it again only if the port is ever changed.
+
 ## HANDOFF
 
-P0–P10 are complete (all `omkamra.dsp` extensions, the module model and packager,
-and the MOD-family, S3M and XM parsers). Next is **P11 — the IT parser**:
+P0–P11 are complete: all `omkamra.dsp` extensions, the module model and packager,
+and the MOD/FLT/ST, S3M, XM and IT parsers. Next is **P12 — the module scanner**:
 
-1. `omkamra.xmp.formats.it` (`.cljc`), following `libxmp/src/loaders/it_load.c`
-   and `itsex.c`. `IMPM` magic; header `cmwt` at 0x2a; the order list; instrument
-   and sample parapointers; patterns read through the `itsex.c` decompressor.
-   Little-endian throughout.
-2. Three sample encodings to get right: uncompressed, **IT214** and **IT215**
-   (both are byte-wise delta schemes, not XM's word-wise one; `itsex.c` has the
-   tables). Samples may be 8- or 16-bit.
-3. The instrument layer: volume/pan/pitch/filter envelopes with **sustain loops**
-   (`XMP_ENVELOPE_SLOOP` — note the sample's own sustain range is `xtra.sus`/`sue`
-   and the envelope has one `:sustain`, per `D16`), NNA/DCT/DCA, and the
-   initial filter cutoff/resonance the subinstrument carries.
-4. Reject cleanly: `cmwt < 0x0200` (`:it-version-1xx`) and stereo samples
-   (`IT_SMP_STEREO`). Sample-only mode (no instrument layer) must become
-   `instruments-for-samples`.
-5. Fixtures in `omkamra.xmp.tests.fixtures`, a test namespace added to
-   `omkamra.xmp.tests/test-namespaces`, the parser wired into
-   `omkamra.xmp.formats.real-modules-test`, and real `.it` files in
-   `test-modules/`.
+1. Read `PHASES.md`'s P12 and the plan's scanner section
+   (`PLAN.md`'s "Module scanner" — the pre-scanner that computes a module's
+   duration, loop points, and per-order/per-pattern timing *before* playback, as
+   `libxmp/src/scan.c` does). It is what the transport's position readout and
+   seek will be built on.
+2. It is engine-side work: `omkamra.dsp` kernels are compiled and cannot branch on
+   a module's contents, so the scanner is where "what does this module do" is
+   answered once and packed. Expect it to read the packed regions
+   (`omkamra.xmp.pack`'s accessors exist for exactly this) and to be a `.cljc`
+   namespace plus a `.cljs` page-side entry.
+3. Everything it needs from the model exists except what only it discovers —
+   check `omkamra.xmp.module`'s public API before adding anything.
 
-Then P12–P19 (scanner, engine, worklet host, UI). The rest of `PHASES.md` is
-unstarted.
+Then P13–P19 (engine, worklet host, UI). Known gaps carried forward for the
+engine phases: S3M's and IT's `flow_mode`, IT's MIDI macro table (`Zxx`/`SFx`
+translate to `FX_MACRO`/`FX_MACRO_SET` codes the engine cannot yet apply), and
+the `read_event_type` each format implies (derivable from `:format`).

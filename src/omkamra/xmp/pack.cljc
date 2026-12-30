@@ -51,7 +51,8 @@
 (def header-fields
   "The header region's field order. `:version` is the layout's own version, so a
   kernel can refuse a region it does not understand rather than misread it."
-  [:format :quirks :flags :initial-speed :initial-bpm :global-volume :channels
+  [:format :quirks :flags :initial-speed :initial-bpm :global-volume
+   :global-volume-base :channels
    :order-length :end-order :restart :pattern-count :track-count
    :instrument-count :sample-count :pcm-frames :tracker-version :master-volume
    :version])
@@ -60,8 +61,9 @@
   "The layout version, bumped whenever a region's shape changes: 2 added
   `:tracker-version` and `:master-volume`, 3 narrowed the sample region to what
   the engine reads from a sample (volume, pan, transpose and finetune moved to
-  the subinstrument)."
-  3)
+  the subinstrument), 4 added `:global-volume-base` and the envelope's
+  `:sustain-end`."
+  4)
 
 (def ^:private header-index
   (into {} (map-indexed (fn [index field] [field index])) header-fields))
@@ -105,12 +107,19 @@
 (def envelope-fields
   "One envelope header; `:points-offset` indexes `:envelope-points` (-1 for an
   empty envelope)."
-  [:flags :point-count :scale :sustain :loop-start :loop-end :points-offset])
+  [:flags :point-count :scale :sustain :sustain-end :loop-start :loop-end
+   :points-offset])
 
 (def sample-fields
-  "One sample header. `:pcm-offset` is a *frame* index into `:pcm`, pointing at
-  the sample's first real frame, so the leading guard frames are at
+  "One sample header. `:pcm-offset` is a *value* index into `:pcm`, pointing at
+  the sample's first real value, so the leading guard frames are at
   `offset - guard-frames`.
+
+  `:length` and the loop and sustain bounds stay in *frames*, as the model and
+  the files state them. A kernel reading a `:stereo` sample multiplies a frame
+  index by two to reach the pool — `libxmp`'s mixer does exactly that
+  (`ld->start <<= 1`) — so the pool counts values while a sample's own header
+  counts frames.
 
   Only what the engine reads from a *sample* is here: volume, pan, transpose and
   finetune are the instrument's (`subinstrument-fields`), because that is where
@@ -196,19 +205,23 @@
    instruments))
 
 (defn- plan-pcm
-  "The frame offset of every sample's first real frame in the pool, and the
-  pool's total length. A zero-length sample takes no room, so its offset is the
-  pool cursor and its length is zero."
+  "The pool offset of every sample's first real value, and the pool's total
+  length in values.
+
+  The pool counts *values*: a stereo sample's data holds two per frame, and the
+  pool is that data, so a sample's span is its data's length and not its
+  `:length`. A sample with no data takes no room, and its offset is the pool
+  cursor."
   [samples]
-  (reduce (fn [{:keys [frames offsets] :as plan} [index sample]]
-            (let [length (long (:length sample))]
-              (if (zero? length)
-                (assoc plan :offsets (assoc offsets index frames))
-                (let [offset (+ frames guard-frames)
-                      padded (+ length (* 2 guard-frames))]
-                  {:frames (+ frames padded)
+  (reduce (fn [{:keys [values offsets] :as plan} [index sample]]
+            (let [count (long (module/frame-count (:data sample)))]
+              (if (zero? count)
+                (assoc plan :offsets (assoc offsets index values))
+                (let [offset (+ values guard-frames)
+                      padded (+ count (* 2 guard-frames))]
+                  {:values (+ values padded)
                    :offsets (assoc offsets index offset)}))))
-          {:frames 0 :offsets {}}
+          {:values 0 :offsets {}}
           (map-indexed vector samples)))
 
 ;; ---------------------------------------------------------------------------
@@ -224,6 +237,7 @@
     (set-field! :initial-speed (:initial-speed module))
     (set-field! :initial-bpm (:initial-bpm module))
     (set-field! :global-volume (:global-volume module))
+    (set-field! :global-volume-base (:global-volume-base module))
     (set-field! :channels (:channels module))
     (set-field! :order-length (count (:orders module)))
     (set-field! :end-order (module/end-order module))
@@ -289,6 +303,8 @@
     (aset region (+ base (field-index envelope-fields :scale)) (int (:scale envelope)))
     (aset region (+ base (field-index envelope-fields :sustain))
           (int (:sustain envelope)))
+    (aset region (+ base (field-index envelope-fields :sustain-end))
+          (int (:sustain-end envelope)))
     (aset region (+ base (field-index envelope-fields :loop-start))
           (int (:loop-start envelope)))
     (aset region (+ base (field-index envelope-fields :loop-end))
@@ -438,20 +454,22 @@
       nil))
   ;; The pool, with each sample's guard frames. Done in its own pass so the
   ;; header pass above never interleaves with it.
+  ;; Copied *value* by value, because that is what the pool holds: a stereo
+  ;; sample contributes twice as many as its `:length`.
   (dotimes [index (count samples)]
     (let [sample (nth samples index)
-          length (long (:length sample))
-          data (:data sample)]
-      (when (pos? length)
+          data (:data sample)
+          count (long (module/frame-count data))]
+      (when (pos? count)
         (let [offset (long (get offsets index))
-              first-frame (short (module/frame-at data 0))
-              last-frame (short (module/frame-at data (dec length)))]
+              first-value (short (module/frame-at data 0))
+              last-value (short (module/frame-at data (dec count)))]
           (dotimes [step guard-frames]
-            (aset pcm-region (int (+ (- offset guard-frames) step)) first-frame))
-          (dotimes [frame length]
-            (aset pcm-region (int (+ offset frame)) (short (module/frame-at data frame))))
+            (aset pcm-region (int (+ (- offset guard-frames) step)) first-value))
+          (dotimes [value count]
+            (aset pcm-region (int (+ offset value)) (short (module/frame-at data value))))
           (dotimes [step guard-frames]
-            (aset pcm-region (int (+ offset length step)) last-frame))))))
+            (aset pcm-region (int (+ offset count step)) last-value))))))
   pcm-region)
 
 (defn pack
@@ -486,7 +504,7 @@
         {:header (write-header! (int32-region header-size)
                                 (assoc module
                                        :track-count (count (:tracks tracks))
-                                       :pcm-frames (:frames pcm-plan)))
+                                       :pcm-frames (:values pcm-plan)))
          :orders (let [^ints region (int32-region (count (:orders module)))]
                    (dotimes [index (count (:orders module))]
                      (aset region index (int (nth (:orders module) index))))
@@ -503,7 +521,7 @@
          :envelopes envelopes-region
          :envelope-points envelope-points-region
          :samples (int32-region (* (count samples) sample-size))
-         :pcm (int16-region (long (:frames pcm-plan)))}
+         :pcm (int16-region (long (:values pcm-plan)))}
         _ (write-samples! (:samples regions) (:pcm regions) samples (:offsets pcm-plan))]
     {:regions regions
      :types {:header :i32 :orders :i32 :patterns :i32 :tracks :i32 :channels :i32
@@ -517,7 +535,7 @@
             :track-count (count (:tracks tracks))
             :instrument-count (count instruments)
             :sample-count (count samples)
-            :pcm-frames (:frames pcm-plan)
+            :pcm-frames (:values pcm-plan)
             :lengths (into {}
                            (map (fn [[name region]] [name (region-length region)]))
                            regions)}}))

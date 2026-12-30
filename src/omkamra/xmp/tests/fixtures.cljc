@@ -553,3 +553,234 @@
                                     patterns))
         instruments-bytes (vec (mapcat xm-instrument instruments))]
     (->bytes (into [] (concat header order-bytes patterns-bytes instruments-bytes)))))
+
+;; ---------------------------------------------------------------------------
+;; Impulse Tracker
+;; ---------------------------------------------------------------------------
+
+(defn- it-note-byte
+  "The byte an IT pattern stores for a note.
+
+  A note is stored one lower than `libxmp` numbers it — `:note 49` is C-4 in the
+  model and `48` in the file — and the three markers are their own bytes."
+  [note]
+  (case note
+    :key-off 0xff
+    :key-cut 0xfe
+    :key-fade 0x80
+    (bit-and 0xff (dec (long note)))))
+
+(defn it-event
+  "One packed IT event: the channel byte, the mask, then the fields the mask's
+  low nibble names.
+
+  A field *present in the cell* is read from the file; a field named in
+  `:recall` is not, and the mask's high nibble says to copy the channel's
+  previous event instead. The two are independent, which is exactly what makes
+  the format compact."
+  [cell]
+  (let [channel (long (:channel cell))
+        recall (set (:recall cell))
+        mask (bit-or (if (contains? cell :note) 0x01 0)
+                     (if (contains? cell :ins) 0x02 0)
+                     (if (contains? cell :vol) 0x04 0)
+                     (if (or (contains? cell :fxt) (contains? cell :fxp)) 0x08 0)
+                     (if (contains? recall :note) 0x10 0)
+                     (if (contains? recall :ins) 0x20 0)
+                     (if (contains? recall :vol) 0x40 0)
+                     (if (contains? recall :fxt) 0x80 0))]
+    (into [(bit-or 0x80 (bit-and 0x3f (inc channel))) mask]
+          (concat (when (contains? cell :note) [(it-note-byte (:note cell))])
+                  (when (contains? cell :ins) [(bit-and 0xff (long (:ins cell)))])
+                  (when (contains? cell :vol) [(bit-and 0xff (long (:vol cell)))])
+                  (when (or (contains? cell :fxt) (contains? cell :fxp))
+                    [(bit-and 0xff (long (or (:fxt cell) 0)))
+                     (bit-and 0xff (long (or (:fxp cell) 0)))])))))
+
+(defn it-pattern
+  "A packed IT pattern from rows of cells, each with a `:channel`. A row is
+  ended by a `0` byte.
+
+  The pattern header's length counts the events only: a file's patterns are
+  stored back to back, so the eight bytes of header are not part of it."
+  [rows]
+  (let [stream (vec (mapcat (fn [row]
+                              (concat (mapcat it-event row) [0]))
+                            rows))]
+    ;; `into` a *vector*: onto a seq, `conj` prepends, which would put the
+    ;; header at the end of the pattern.
+    (into []
+          (concat (little-pair (count stream))
+                  (little-pair (count rows))
+                  (little-quad 0)
+                  stream))))
+
+(defn it-envelope
+  "An 82-byte IT envelope. A point is `[frame value]`; the file holds
+  twenty-five of them and the count says how many are real."
+  [{:keys [flags points loop-start loop-end sustain-start sustain-end]
+    :or {flags 0 points [] loop-start 0 loop-end 0 sustain-start 0 sustain-end 0}}]
+  (into []
+        (concat [(bit-and (long flags) 0xff) (count points)
+                 (bit-and (long loop-start) 0xff) (bit-and (long loop-end) 0xff)
+                 (bit-and (long sustain-start) 0xff) (bit-and (long sustain-end) 0xff)]
+                (mapcat (fn [[x y]]
+                          [(bit-and (long y) 0xff)
+                           (bit-and (long x) 0xff)
+                           (bit-and (bit-shift-right (long x) 8) 0xff)])
+                        (take 25 (concat points (repeat [0 0]))))
+                [0])))
+
+(defn it-instrument
+  "A 550-byte IT instrument: the 64-byte header, the 240-byte key table
+  (120 pairs of `[note sample-plus-one]`), then the volume, pan and
+  pitch-or-filter envelopes."
+  [{:keys [name nna dct dca fadeout gbv dfp rv rp trkvers ifc ifr keys
+           volume-envelope pan-envelope frequency-envelope]
+    :or {name "" nna 0 dct 0 dca 0 fadeout 0 gbv 128 dfp 32 rv 0 rp 0
+         trkvers 0x0214 ifc 0 ifr 0 keys (vec (repeat 120 [0 0]))}}]
+  (into []
+        (concat (mapv int "IMPI")
+                (repeat 12 0)
+                [0 (bit-and nna 0xff) (bit-and dct 0xff) (bit-and dca 0xff)]
+                (little-pair fadeout)
+                [0 32 (bit-and gbv 0xff) (bit-and dfp 0xff)
+                 (bit-and rv 0xff) (bit-and rp 0xff)]
+                (little-pair trkvers)
+                [(count keys) 0]
+                (padded name 26)
+                [(bit-and ifc 0xff) (bit-and ifr 0xff) 0 0]
+                (little-pair 0)
+                (mapcat (fn [[note sample]] [(bit-and note 0xff) (bit-and sample 0xff)])
+                        (take 120 (concat keys (repeat [0 0]))))
+                (it-envelope (or volume-envelope {}))
+                (it-envelope (or pan-envelope {}))
+                (it-envelope (or frequency-envelope {})))))
+
+(defn it-sample-header
+  "An 80-byte IT sample header. `:length` is in *frames*; `:data` is not part
+  of the header but wherever `:sample-pointer` says."
+  [{:keys [name gvl flags vol convert dfp length loop-begin loop-end c5spd
+           sustain-begin sustain-end sample-pointer vis vid vir vit]
+    :or {name "" gvl 64 flags 1 vol 64 convert 1 dfp 32 length 0 loop-begin 0
+         loop-end 0 c5spd 8363 sustain-begin 0 sustain-end 0 sample-pointer 0
+         vis 0 vid 0 vir 0 vit 0}}]
+  (into []
+        (concat (mapv int "IMPS")
+                (repeat 12 0)
+                [0 (bit-and gvl 0xff) (bit-and flags 0xff) (bit-and vol 0xff)]
+                (padded name 26)
+                [(bit-and convert 0xff) (bit-and dfp 0xff)]
+                (little-quad length)
+                (little-quad loop-begin)
+                (little-quad loop-end)
+                (little-quad c5spd)
+                (little-quad sustain-begin)
+                (little-quad sustain-end)
+                (little-quad sample-pointer)
+                [(bit-and vis 0xff) (bit-and vid 0xff)
+                 (bit-and vir 0xff) (bit-and vit 0xff)])))
+
+(defn- place
+  "Lay blocks end to end from `offset`, returning `[offsets end]` — the file
+  offset of each block, and where the last one ended. A nil block takes no room
+  and gets offset zero, which is how a file says “no such pattern”."
+  [blocks offset]
+  (loop [blocks (seq blocks) offset (long offset) offsets []]
+    (if-let [block (first blocks)]
+      (if block
+        (recur (next blocks) (+ offset (count block)) (conj offsets offset))
+        (recur (next blocks) offset (conj offsets 0)))
+      [offsets offset])))
+
+(defn it-file
+  "Assemble a synthetic IT byte buffer.
+
+  The file is laid out the way Impulse Tracker writes one: a 192-byte header,
+  the order list, an instrument pointer table, a sample pointer table and a
+  pattern pointer table, then patterns, instruments, sample headers and sample
+  data — each at an absolute file offset its pointer names.
+
+  Options:
+
+  * `:name` `:orders`
+  * `:cwt` `:cmwt` `:flags` `:gv` `:mv` `:is` `:it` `:special`
+  * `:channel-pans` `:channel-volumes` — the header's two 64-byte tables
+  * `:patterns`    — rows of cells, `nil` for a pattern whose pointer is `0`, or
+                     `{:bytes [...]}` for exact bytes
+  * `:instruments` — `it-instrument` argument maps
+  * `:samples`     — `it-sample-header` argument maps, each with `:data` (the
+                     raw source bytes it points at)"
+  [{:keys [name orders patterns instruments samples cwt cmwt flags gv mv is it
+           special channel-pans channel-volumes declared-counts]
+    :or {name "" orders [] patterns [] instruments [] samples []
+         cwt 0x0217 cmwt 0x0214 flags 0x0d gv 128 mv 48 is 6 it 125 special 0
+         channel-pans (vec (repeat 64 0x20))
+         channel-volumes (vec (repeat 64 64))}}]
+  (let [patterns (vec patterns)
+        instruments (vec instruments)
+        samples (vec samples)
+        ordnum (count orders)
+        insnum (count instruments)
+        smpnum (count samples)
+        patnum (count patterns)
+        ;; A header may *declare* a count the file does not have; that is a
+        ;; thing to be able to build, so the declared counts are overridable.
+        declared (merge {:ordnum ordnum :insnum insnum :smpnum smpnum :patnum patnum}
+                        declared-counts)
+        table-end (+ 192 (long (:ordnum declared)) (* 4 (long (:insnum declared)))
+                     (* 4 (long (:smpnum declared))) (* 4 (long (:patnum declared))))
+        packed (mapv (fn [pattern]
+                       (cond
+                         (nil? pattern) nil
+                         (= :empty pattern) nil
+                         (and (map? pattern) (contains? pattern :bytes))
+                         (vec (:bytes pattern))
+                         :else (it-pattern pattern)))
+                     patterns)
+        [pattern-offsets after-patterns] (place packed table-end)
+        instrument-blocks (mapv it-instrument instruments)
+        [instrument-offsets headers-start] (place instrument-blocks after-patterns)
+        [sample-header-offsets data-start]
+        (place (repeat smpnum (vec (repeat 80 0))) headers-start)
+        data-blocks (mapv (fn [sample] (vec (:data sample))) samples)
+        [data-offsets total] (place data-blocks data-start)
+        sample-headers (mapv (fn [sample offset]
+                               (it-sample-header (assoc sample :sample-pointer offset)))
+                             samples data-offsets)
+        header (into []
+                     (concat (mapv int "IMPM")
+                             (padded name 26)
+                             [8 16]
+                             (little-pair (:ordnum declared)) (little-pair (:insnum declared))
+                             (little-pair (:smpnum declared)) (little-pair (:patnum declared))
+                             (little-pair cwt) (little-pair cmwt)
+                             (little-pair flags) (little-pair special)
+                             [(bit-and (long gv) 0xff) (bit-and (long mv) 0xff)
+                              (bit-and (long is) 0xff) (bit-and (long it) 0xff)
+                              0x80 0]
+                             (little-pair 0) (little-quad 0) (little-quad 0)
+                             (mapv #(bit-and 0xff (long %)) channel-pans)
+                             (mapv #(bit-and 0xff (long %)) channel-volumes)))
+        tables (concat orders
+                       (mapcat little-quad instrument-offsets)
+                       (mapcat little-quad sample-header-offsets)
+                       (mapcat little-quad pattern-offsets))
+        out (vec (repeat total 0))
+        put (fn [out offset values]
+              (reduce-kv (fn [out index value]
+                           (assoc out (+ (long offset) (long index))
+                                  (bit-and 0xff (long value))))
+                         out (vec values)))]
+    (->bytes
+     (as-> out out
+       (put out 0 (concat header tables))
+       (reduce (fn [out [offset block]]
+                 (if block (put out offset block) out))
+               out (map vector pattern-offsets packed))
+       (reduce (fn [out [offset block]] (put out offset block))
+               out (map vector instrument-offsets instrument-blocks))
+       (reduce (fn [out [offset block]] (put out offset block))
+               out (map vector sample-header-offsets sample-headers))
+       (reduce (fn [out [offset block]] (put out offset block))
+               out (map vector data-offsets data-blocks))))))

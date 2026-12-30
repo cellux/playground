@@ -518,6 +518,14 @@ hand its sample header's parameters to the instrument explicitly. `pack`'s sampl
 region shrank from 16 fields to 8 and its envelope region from 8 to 7;
 `pack/header-version` is **3**.
 
+**Amended in P11.** An envelope needs *two* sustain bounds, not one: `libxmp`'s
+`struct xmp_envelope` has both `sus` and `sue`, and while XM only ever sets the
+first, Impulse Tracker's `slb`/`sle` are the *ends of a sustain loop*, so a model
+with one point cannot hold an IT envelope. The envelope now carries `:sustain`
+and `:sustain-end` exactly as it carries `:loop-start`/`:loop-end`, `pack`'s
+envelope region is 8 fields, and `pack/header-version` is **4** (which is also
+where the module gained `:global-volume-base`; see D18/D19).
+
 ## D17 — the XM parser's decisions (P10)
 
 `omkamra.xmp.formats.xm` follows `libxmp`'s `xm_load.c`. What follows is where it
@@ -609,3 +617,172 @@ pass, which names a tracker “ModPlug Tracker 1.16” and selects `FLOW_MODE_MP
 — are not read. They select engine behaviour, so they belong with the engine
 (P13/P16), as with S3M's `flow_mode`; and the mix volume they set is the base,
 unity, which is the model's default anyway.
+
+## D18 — a stereo sample is interleaved values, and every index into it is a frame (P11)
+
+P7's model had a `:stereo` sample flag and a docstring that said the player
+refuses one; P9 and P10 made S3M and XM refuse them, P11 made IT refuse them, and
+the reason given was the project's standing rule that a parser must not silently
+mis-read. That rule is right, but it was answering the wrong question: taking one
+channel of a stereo sample *is* invention, while reading both is not. What made
+the refusal look attractive was scope, not the format — and the cost was hidden
+until there were real modules to measure. Two of the eight Impulse Trackers
+fetched for the smoke check (`bookworm.it`, `beyond the network.it`) name a
+stereo sample in *every* instrument and did not load at all.
+
+So the player serves them, with the shape `libxmp` already has:
+
+* **a sample's `:data` holds `channels` values per frame**, interleaved left then
+  right, and `:channels` is two exactly when the `:stereo` flag is set;
+* **every index into a sample is a frame** — `:length`, `:loop-start`/`:loop-end`,
+  `:sustain-start`/`:sustain-end` — because that is the unit the files state them
+  in and the unit `libxmp`'s `xmp_sample.len`/`lps`/`lpe` are in;
+* `module/channels` is the only place the flag is read, so a count and a flag
+  cannot disagree.
+
+Two consequences, both deliberate:
+
+* **the pool counts values while a sample header counts frames.** `pack`'s PCM
+  plan sizes and fills each sample by its data's length, not by its `:length`,
+  and a kernel reading a stereo sample multiplies a frame index by two —
+  `libxmp`'s `ld->start <<= 1`. Putting the doubling in the kernel rather than
+  the packer is what keeps the units honest: `:length` in the sample region still
+  means what the model says it means.
+* **the packer needs no stride and the model needs no second field.** A kernel
+  reads `channels` values from `(* frame channels)` onward, which is the same
+  thing the mixer does with `FLAG_STEREO`.
+
+The layout is the same in all three formats that have stereo samples: a whole
+left channel followed by a whole right one. What differs is what a channel is:
+
+* **IT**: two channels of `length` frames. Uncompressed, they are contiguous
+  PCM; *compressed, each channel is its own IT214/IT215 block stream*, one after
+  the other, so the decompressor now reports where a stream ended.
+* **XM**: two channels of the same byte length, **each delta-encoded on its own**
+  — `convert_delta` runs its accumulator per channel — so each is integrated
+  separately and then woven.
+* **S3M**: two channels of `length` frames, signed or unsigned by `ffi`.
+
+`omkamra.xmp.formats.pcm` gained `interleave-channels` (two mono buffers woven,
+a short one contributing silence, as `libxmp`'s `convert_stereo_interleaved`
+does) and `stereo` (read one channel, then the second where the *declared* length
+of the first ends, so a truncated file still has its channels where its header
+says). Nothing else moved: the mono readers, `from-8-bit`/`from-16-bit`, the
+delta decoders and the model's sample schema are unchanged.
+
+### The refusal error shape is now one shape
+
+The three parsers disagreed: S3M and XM refused with
+`{:xmp/error :unsupported-feature :feature :stereo-sample}` and the new IT parser
+with `{:xmp/error :stereo-sample}`. That is not cosmetic — the real-modules smoke
+check keys off the error, so an XM or S3M refusal would have been reported as one
+"this player does not document". Every unsupported feature is now
+`{:xmp/error :unsupported-feature :feature …}` with the feature named
+(`:adpcm-sample`, `:vorbis-sample`, `:xm-version-102`, `:it-version-1xx`), and
+the smoke check asserts the *feature* rather than the error.
+
+## D19 — the Impulse Tracker parser's decisions (P11)
+
+`omkamra.xmp.formats.it` follows `libxmp`'s `it_load.c`, and its compressed
+sample code is `itsex.c`. What follows is where they had to decide something.
+
+### Layout and pointers
+
+A 192-byte header, the order list, then three little-endian 32-bit pointer
+tables: instruments, samples, patterns. The pointers are **absolute file
+offsets**, so nothing else about the order matters — which is why the loader
+needs no seeking and why the *only* order-dependent fact is ModPlug's early habit
+of writing patterns before samples, which is one of the things that dates a file.
+The order table's position, though, does depend on the declared order count, so
+the tables start at `192 + ordnum` and a file that declares more orders than it
+has is `:truncated` rather than read from the wrong place.
+
+A pattern's header is eight bytes and its length field counts the *events only*.
+That is checkable rather than assumed: in real modules the next pattern begins
+exactly `8 + len` bytes along, so a pattern's region is contiguous and reading
+`len` bytes after the header is what `libxmp` does and is also exact.
+
+### Packed events are a state machine, and one branch does not advance
+
+An event's byte names a channel and a row; a second byte is a mask whose **low**
+nibble says which fields are in the file and whose **high** nibble says which are
+recalled from that channel's last event. A field named by neither is zero:
+`libxmp` starts every event zeroed and keeps `lastevent` as a separate record, so
+"absent" is not "unchanged".
+
+The one thing a port gets wrong by default: the C's width-change escape does
+`goto next`, and `next:` sits *after* the `pos++`, so a step that only changes
+the field width consumes **no output slot**. Advancing the destination every step
+shifts every later sample by one — which is exactly what the first working
+version did.
+
+### The C reference is what made `itsex.c` trustworthy
+
+IT214/IT215 is a bit-level delta code with adaptive field widths whose only
+specification is the trackers' own source. So the port was verified against
+`libxmp` itself: a standalone transcription of `itsex.c` reading from memory,
+compared frame for frame on **all 51 compressed samples** in the real modules
+(8- and 16-bit, IT214) and on **80 differential fuzz runs** over
+{8,16}-bit × {IT214,IT215} of random block streams. Every one matched. It found
+two real bugs (signed host bytes corrupting each 32-bit word; the advancing
+`goto next` above) that the tests alone would have taken much longer to localise.
+A 32-frame golden vector from that reference is now in `it_test.clj`, so the port
+keeps a hermetic regression test; regenerating it needs the C shim, which is not
+in the repository (see the DIARY for the recipe).
+
+### Effects
+
+The IT effect byte becomes `libxmp`'s `FX_*` code through `it_load.c`'s table,
+and `Sxx` is not one effect but sixteen: its sub-effect nibble is rewritten into
+the `EX_*` encoding the player already uses, a plain `S00` recalls the channel's
+last extended parameter, and a sub-effect with no code is dropped whole. Two
+transcriptions are easy to get backwards: `Vxx` past `0x80` is dropped, and
+`Ixx` is *incremented* only in **old**-effects mode (`if (!new_fx …)`).
+
+The volume column is a volume or a second effect, never both: a byte up to `0x40`
+is a volume stored one higher than it means, and the column's other ranges become
+`f2t`/`f2p`. On recall the *raw* byte is re-translated, which is why the channel's
+record keeps the byte and not the value it decoded to.
+
+### Instruments
+
+The key table is 120 pairs, and its map is 121 entries: the last is not in the
+file and keeps the zero `libxmp` leaves there. A key's second byte is the sample
+*plus one*, so zero means "this key plays nothing" and becomes `0xff`; its first
+byte is a note stored as a difference from the key, in a signed byte, so the
+difference wraps.
+
+The three envelopes are volume, pan and pitch-*or*-filter, and each is scaled on
+the way in: pan values are shifted by 32 to centre them, a pitch envelope's values
+are hundredths of a semitone so they are multiplied by 50, and a filter
+envelope's are `(y + 32) * 4` and the envelope is marked `:filter`. A sustain loop
+is both `:sustain` and `:sustain-loop`, and an envelope that is on but names no
+points is given one at the origin. Nothing is a guess here — the order of those
+adjustments changes the result, so they are in `libxmp`'s order.
+
+ModPlug's header claims are corrected (`cmwt 0x0200` with `cwt 0x0217` is a 1.16
+file, and its instrument layout is the modern one), that correction is what
+`:tracker-version` and `:type` report, and the file's master volume is scaled down
+by its channel count when it is one of those. `flow-mode` is deliberately not
+decided: it is playback, and belongs with the engine (P13/P16), as with S3M's.
+
+### Samples and what is refused
+
+Three encodings: uncompressed, IT214 and IT215, chosen by the `convert` byte
+rather than by any version — bit 2 is the IT215 flag, bit 0 is signedness. A
+loop is tested against the range the *header declares*, not the range that fits,
+because dropping a wrong loop differs from clamping it; a loop or sustain range
+that no longer encloses anything is dropped.
+
+A sample-only file is read **whatever version it claims**, because with no
+instrument layer there is nothing for a version to differ about: refusing was
+scoped to the *old instrument layout*, which puts the same fields in different
+places and is not implemented. That is the only version check, and it is
+`:unsupported-feature :it-version-1xx`. ModPlug's ADPCM4 is refused for the same
+reason as S3M's and XM's.
+
+Two things are deliberately *not* read: the song message (display metadata, not
+playback data) and the MIDI macro table. The macros are a real if narrow gap —
+`Zxx` and `SFx` translate to `FX_MACRO`/`FX_MACRO_SET` codes whose effect the
+engine cannot yet apply — and they belong with the engine, so they are recorded
+in the HANDOFF rather than half-implemented here.

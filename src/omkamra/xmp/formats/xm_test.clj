@@ -377,18 +377,22 @@
     (is (= 0x0103 (:version data)))))
 
 (deftest a-sample-this-player-cannot-decode-is-refused
-  (is (= :adpcm4-sample
+  (is (= :adpcm-sample
          (:feature (refusal {:orders [0] :patterns [nil]
                              :instruments [{:samples [{:length 8 :reserved 0xad
                                                        :data [0 0 0 0 0 0 0 0]}]}]}))))
   (is (= :vorbis-sample
          (:feature (refusal {:orders [0] :patterns [nil]
                              :instruments [{:samples [{:length 8
-                                                       :data (concat [0 0 0 0] (mapv int "OggS"))}]}]}))))
-  (is (= :stereo-sample
-         (:feature (refusal {:orders [0] :patterns [nil]
-                             :instruments [{:samples [{:length 8 :type 0x20
-                                                       :data [0 0 0 0 0 0 0 0]}]}]})))))
+                                                       :data (concat [0 0 0 0] (mapv int "OggS"))}]}]})))))
+
+(deftest a-stereo-sample-is-two-channels-woven
+  (let [sample (first (samples-of {:samples [{:length 6 :type 0x20
+                                              :data [1 2 3 4 5 6]}]}))]
+    (is (= [256 1024 768 2304 1536 3840] (vec (:data sample)))
+        "each channel is delta-decoded on its own, then the two are woven")
+    (is (= 3 (:length sample)) "the length counts frames, not the data's values")
+    (is (contains? (:flags sample) :stereo))))
 
 (deftest a-header-that-declares-more-than-an-xm-can-hold-is-refused
   (is (= :corrupt-header (:xmp/error (refusal {:orders (vec (repeat 257 0))}))))

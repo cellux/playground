@@ -169,12 +169,18 @@
     (is (= pack/guard-frames (:pcm-offset (pack/sample packed 1))))
     (is (= 9 (:pcm-frames (:meta packed))) "one padded frame and its two guards")))
 
-(deftest a-stereo-sample-flag-is-packable-but-the-player-refuses-it
-  ;; The model can express a stereo sample so a parser can *reject* one with a
-  ;; clear message rather than silently dropping the flag; the packed bit is
-  ;; still just a bit.
+(deftest a-stereo-sample-puts-two-values-per-frame-in-the-pool
+  ;; A sample's `:length` counts frames, but its data holds two values per frame
+  ;; when it is stereo — so the pool, which counts values, takes twice the
+  ;; length while the sample header still reports frames for a kernel to double.
   (let [packed (pack/pack (module/module
                            {:format :it :channels 1 :orders [0]
                             :patterns [{:rows 1 :tracks [[]]}]
-                            :samples [{:name "s" :data [1 2] :flags #{:stereo}}]}))]
-    (is (pos? (long (:flags (pack/sample packed 0)))))))
+                            :samples [{:name "s" :data [1 2 3 4] :flags #{:stereo}}]}))
+        sample (pack/sample packed 0)
+        offset (long (:pcm-offset sample))]
+    (is (= 2 (:length sample)) "two frames")
+    (is (= [1 2 3 4] (mapv #(pack/pcm-frame packed (+ offset %)) (range 4)))
+        "the pool holds the interleaved values as they came")
+    (is (= (+ 4 (* 2 pack/guard-frames)) (:pcm-frames (:meta packed)))
+        "four values and their two guards")))

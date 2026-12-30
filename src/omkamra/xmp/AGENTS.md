@@ -35,14 +35,19 @@ namespaces when necessary.
   samples, quirks and flags. It stores each fact the engine reads **once**: a
   sample holds its frames, loops and base rate, and the *instrument* holds
   volume, pan, transpose and finetune even for a format with no instrument layer
-  (see `D16`).
+  (see `D16`). A sample's indices are all in **frames**; a `:stereo` sample's
+  `:data` is interleaved and twice as long, and `module/channels` is the only
+  place that flag is read (see `D18`).
 - `omkamra.xmp.pack` — the flat `:i32`/`:i16` regions the playback kernel reads,
   with their field order, strides and the PCM pool's guard frames; also the
   accessors the pre-scanner and the tests read those regions back with.
 - `omkamra.xmp.bytes` — reading a file's bytes: unsigned reads, big/little
   endian, name fields, and the `:xmp/error` failure envelope every parser throws.
+- `omkamra.xmp.formats.common` — loader helpers a format does not own:
+  `c2spd->note`, the Schism/Tracker version strings, zero-padded hex.
 - `omkamra.xmp.formats.pcm` — the one place sample bytes become the pool's
-  signed 16-bit frames (8→16 scaling, signed/unsigned, 8/16-bit little-endian).
+  signed 16-bit values (8→16 scaling, signed/unsigned, 8/16-bit little-endian,
+  delta decoding, and the weaving of a stereo sample's two channels).
 - `omkamra.xmp.formats.mod` — the MOD family (ProTracker/Noisetracker, Startrekker
   `FLT4`/`FLT8`, 15-sample Soundtracker): `parse`, `probe`, and one function per
   variant.
@@ -51,6 +56,12 @@ namespaces when necessary.
 - `omkamra.xmp.formats.xm` — FastTracker II: `parse`, `probe`, the packed events,
   the instrument layer (keymaps, envelopes, auto-vibrato) and the delta-encoded
   samples.
+- `omkamra.xmp.formats.it` — Impulse Tracker: `parse`, `probe`, the pointer
+  tables, the packed events with their recall bits, the effect and volume-column
+  translation, instruments (keymaps, three envelopes, NNA/DCT/DCA) and samples.
+- `omkamra.xmp.formats.itsex` — Impulse Tracker's IT214/IT215 compressed-sample
+  code, and the reason it has a golden test: it is the one piece of the parsers
+  whose specification is only the trackers' own source (`D19`).
 - `omkamra.xmp.tests` — the JVM test entrypoint (`run-jvm`);
   `omkamra.xmp.tests.fixtures` assembles synthetic files byte by byte for it.
 - `omkamra.xmp` — the browser page (ClojureScript), served at `/omkamra/xmp`.
@@ -79,5 +90,11 @@ for how to fetch some).
   (the MOD family: byte order, period→note, how an order table becomes the
   played sequence, sample truncation), `D15` (S3M: the file layout, the effect
   translation, dropped AdLib channels, and the model fields a parser may need to
-  *add* rather than drop) and `D16`/`D17` (the model's single-valued shape, and
-  XM) before adding a parser.
+  *add* rather than drop), `D16`/`D17` (the model's single-valued shape, and XM)
+  and `D18`/`D19` (how a stereo sample is stored, and IT) before adding a parser.
+- A sample's bytes become pool values only in `omkamra.xmp.formats.pcm`, and a
+  *stereo* sample is two whole channels the model keeps interleaved: `:length`
+  and every loop are in frames while `:data` is twice that long (`D18`). A
+  parser that meets a stereo sample reads both channels through `pcm/stereo`
+  rather than refusing it — the refusal that P9/P10/P11 shipped was a scope
+  guess, and it cost whole published modules.

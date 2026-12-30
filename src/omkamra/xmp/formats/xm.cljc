@@ -27,9 +27,12 @@
   before it, summed in the source width — so it is integrated by
   `omkamra.xmp.formats.pcm` before it reaches the pool.
 
+  A *stereo* sample is two channels laid one after the other and delta-encoded
+  each on its own, which the model keeps interleaved.
+
   Refused, each with its own `:feature`, rather than mis-read: version 1.02/1.03,
-  ADPCM4 samples (`reserved == 0xad`), stereo samples, and an Ogg-Vorbis sample
-  (an OXM), which is recognised by its `OggS` magic.
+  ADPCM4 samples (`reserved == 0xad`) and an Ogg-Vorbis sample (an OXM), which
+  is recognised by its `OggS` magic.
 
   See `omkamra.xmp.bytes` for the failure envelope and
   `docs/.../DECISIONS.md` (D17) for what the model carries."
@@ -438,14 +441,15 @@
       :loop-start (long loop-start)
       :loop-end (long loop-end)})))
 
+(defn- stereo-sample?
+  "True when a sample header's flags say its two channels are there."
+  [header]
+  (pos? (bit-and sample-stereo (long (:type header)))))
+
 (defn- read-sample-header
   "One 40-byte XM sample header."
-  [buffer offset context sample-index]
+  [buffer offset context]
   (let [type (long (bytes/byte! buffer (+ offset 14) context))]
-    (when (pos? (bit-and sample-stereo type))
-      (fail! context "the sample is stereo, which this player does not serve"
-             {:xmp/error :unsupported-feature :feature :stereo-sample
-              :sample sample-index}))
     {:length (bytes/u32le! buffer offset context)
      :loop-start (bytes/u32le! buffer (+ offset 4) context)
      :loop-length (bytes/u32le! buffer (+ offset 8) context)
@@ -460,23 +464,33 @@
 (defn- read-sample-pcm
   "One sample's frames and where the next sample's data begins.
 
-  The header's length is in *bytes*: a 16-bit sample's frame count is half of
-  it, and the next sample begins a whole declared length along either way, which
-  is how `libxmp` steps over a 16-bit sample of odd byte length."
+  The header's length is in *bytes*, so a 16-bit sample's frame count is half of
+  it and a stereo one's half again — and the next sample begins a whole declared
+  length along however odd those halvings leave it, which is how `libxmp` steps
+  over a sample whose byte length does not divide.
+
+  A stereo sample is two channels laid one after the other, each delta-encoded on
+  its own, so each is integrated on its own before the two are woven."
   [buffer offset header context sample-index]
   (let [length (long (:length header))
-        sixteen? (pos? (bit-and sample-16-bit (long (:type header))))]
+        sixteen? (pos? (bit-and sample-16-bit (long (:type header))))
+        channels (if (stereo-sample? header) 2 1)
+        frames (quot length (* channels (if sixteen? 2 1)))
+        channel-bytes (quot length channels)
+        read (if sixteen? pcm/delta-16-bit pcm/delta-8)]
     (when (= pack-adpcm4 (long (:reserved header)))
       (fail! context "the sample is ADPCM4, which this player does not decode"
-             {:xmp/error :unsupported-feature :feature :adpcm4-sample
+             {:xmp/error :unsupported-feature :feature :adpcm-sample
               :sample sample-index}))
     (when (and (>= length 8) (= oggs-magic (bytes/string-at buffer (+ offset 4) 4)))
       (fail! context "the sample is Ogg Vorbis (an OXM), which this player does not decode"
              {:xmp/error :unsupported-feature :feature :vorbis-sample
               :sample sample-index}))
-    [(if sixteen?
-       (pcm/delta-16-bit buffer offset (quot length 2))
-       (pcm/delta-8 buffer offset length))
+    [(if (= 2 channels)
+       (pcm/interleave-channels (read buffer offset frames)
+                                (read buffer (+ (long offset) channel-bytes) frames)
+                                frames)
+       (read buffer offset frames))
      (+ (long offset) length)]))
 
 (defn- sample-bounds
@@ -485,7 +499,12 @@
   dropped."
   [header actual]
   (let [sixteen? (pos? (bit-and sample-16-bit (long (:type header))))
-        half (fn [value] (if sixteen? (bit-shift-right (long value) 1) (long value)))
+        stereo? (stereo-sample? header)
+        ;; A header's lengths are in bytes, so a frame is two of them when it is
+        ;; 16-bit and four when it is also stereo.
+        half (fn [value]
+               (bit-shift-right (long value)
+                                (+ (if sixteen? 1 0) (if stereo? 1 0))))
         loop-start (min (max 0 (half (:loop-start header))) actual)
         loop-end (min (half (+ (long (:loop-start header))
                                (long (:loop-length header))))
@@ -498,7 +517,8 @@
      :flags (cond-> #{}
               looped? (conj :loop)
               (and looped? (pos? (bit-and loop-pingpong type))) (conj :loop-bidir)
-              sixteen? (conj :16-bit))}))
+              sixteen? (conj :16-bit)
+              stereo? (conj :stereo))}))
 
 (defn- keymap
   "The 121-entry keymap `xm_load.c` builds from an instrument's 96-entry sample
@@ -545,7 +565,7 @@
             headers (mapv (fn [index]
                             (read-sample-header
                              buffer (+ headers-start (* index sample-header-size))
-                             context (+ sample-base index)))
+                             context))
                           (range samples))
             data-start (+ headers-start (* sample-header-size samples))
             [decoded next-cursor]
@@ -583,8 +603,10 @@
                      :vibrato-sweep (long (or (:vibrato-sweep extended) 0))}))
                  (range) decoded)})
          :samples (mapv (fn [{:keys [header data]}]
-                          (let [{:keys [loop-start loop-end flags]}
-                                (sample-bounds header (long (module/frame-count data)))]
+                          (let [frames (quot (long (module/frame-count data))
+                                             (if (stereo-sample? header) 2 1))
+                                {:keys [loop-start loop-end flags]}
+                                (sample-bounds header frames)]
                             (module/sample {:name (:name header)
                                             :data data
                                             :loop-start loop-start

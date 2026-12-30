@@ -19,12 +19,16 @@
   (end of row) or a flag whose low five bits are a channel, with a note and
   instrument, a volume and an effect following when their flag bits say so.
 
+  A *stereo* sample is two whole channels, left first, which the model keeps
+  interleaved.
+
   Deliberately out of scope, and refused or silenced explicitly rather than
   mis-read: AdLib/OPL FM instruments (which this player cannot synthesise, so
-  they become an instrument with no PCM, as in `libxmp`'s non-core build), ADPCM
-  samples (`pack == 4`) and stereo samples. See `omkamra.xmp.bytes` for the
-  failure envelope and `docs/.../DECISIONS.md` (D15) for what the model carries."
+  they become an instrument with no PCM, as in `libxmp`'s non-core build) and
+  ADPCM samples (`pack == 4`). See `omkamra.xmp.bytes` for the failure envelope
+  and `docs/.../DECISIONS.md` (D15) for what the model carries."
   (:require [omkamra.xmp.bytes :as bytes]
+            [omkamra.xmp.formats.common :as common]
             [omkamra.xmp.formats.pcm :as pcm]
             [omkamra.xmp.module :as module]))
 
@@ -36,7 +40,6 @@
 (def ^:private instrument-header-size 80)
 (def ^:private rows-per-pattern 64)
 (def ^:private paragraph-size 16)
-(def ^:private c4-rate 8363)
 
 ;; Channel settings (`s3m.h`).
 (def ^:private channel-off 0xff)
@@ -110,13 +113,6 @@
 ;; Effects
 ;; ---------------------------------------------------------------------------
 
-(def ^:private no-effect 0xff)
-
-(defn- log2
-  [x]
-  #?(:clj (/ (Math/log (double x)) (Math/log 2.0))
-     :cljs (/ (js/Math.log x) (js/Math.log 2))))
-
 (def ^:private fx-set-pan 0x08)
 (def ^:private fx-extended 0x0e)
 (def ^:private fx-global-volume 0x10)
@@ -131,7 +127,7 @@
   Slots `NONE` map to a code `translate-effect` drops; the spelling of a *code*
   is `libxmp`'s (`FX_*` in `src/effects.h`), which for the MOD range is just the
   MOD nibble."
-  [no-effect        ; 0
+  [common/no-effect        ; 0
    fx-s3m-speed     ; A  set speed
    0x0b             ; B  jump to order
    0x0d             ; C  break to row
@@ -144,20 +140,20 @@
    fx-s3m-arpeggio  ; J  arpeggio
    0x06             ; K  vibrato + volume slide
    0x05             ; L  tone portamento + volume slide
-   no-effect        ; M
-   no-effect        ; N
+   common/no-effect        ; M
+   common/no-effect        ; N
    0x09             ; O  sample offset
-   no-effect        ; P
+   common/no-effect        ; P
    0x1b             ; Q  retrigger + volume slide
    0x07             ; R  tremolo
    0x0e             ; S  extended
    fx-s3m-bpm       ; T  set tempo
    fx-fine-vibrato  ; U  fine vibrato
    fx-global-volume ; V  set global volume
-   no-effect        ; W
+   common/no-effect        ; W
    0x08             ; X  set pan
-   no-effect        ; Y
-   no-effect])      ; Z
+   common/no-effect        ; Y
+   common/no-effect])      ; Z
 
 ;; `EX_*` sub-effects of `FX_EXTENDED` (`src/effects.h`).
 (def ^:private ex-gliss 0x03)
@@ -197,7 +193,7 @@
     [0 0]
     (let [code (long (nth s3m-effects (long fxt)))]
       (cond
-        (= no-effect code) [0 0]
+        (= common/no-effect code) [0 0]
         (= fx-s3m-bpm code) (if (< (long fxp) 0x20) [0 0] [code (long fxp)])
         (= fx-extended code) (translate-extended fxp)
         (= fx-set-pan code) (if (= 0xa4 (long fxp))
@@ -274,63 +270,6 @@
 ;; Trackers
 ;; ---------------------------------------------------------------------------
 
-(defn- days-from-civil
-  "Days from 1970-01-01 to `year-month-day`.
-
-  Howard Hinnant's civil-date algorithm, on a March-based year so a leap day is
-  the last day of a year and the era arithmetic is exact — the same encoding
-  Schism Tracker's version stamp is."
-  [year month day]
-  (let [month (long month)
-        year (if (<= month 2) (dec (long year)) (long year))
-        era (quot (if (neg? year) (- year 399) year) 400)
-        yoe (- year (* era 400))
-        day-of-year (+ (quot (+ (* 153 (+ month (if (> month 2) -3 9))) 2) 5)
-                       (dec (long day)))]
-    (+ (* era 146097)
-       (* yoe 365) (quot yoe 4) (- (quot yoe 100)) (quot (+ yoe 300) 400)
-       day-of-year
-       -719468)))
-
-(defn- padded
-  "`text` zero-padded on the left to `width`.
-
-  Spelled out rather than `format`: `goog.string.format`'s width and radix
-  directives are not the same set the JVM has, and this runs in both."
-  [text width]
-  (let [text (str text)]
-    (str (apply str (repeat (max 0 (- (long width) (count text))) \0)) text)))
-
-(defn- zero-padded
-  "`value` written in base 16, zero-padded to `width`."
-  [value width]
-  (padded (.toLowerCase #?(:clj (Long/toString (long value) 16)
-                           :cljs (.toString (long value) 16)))
-          width))
-
-(defn- schism-tracker-name
-  "The `Schism Tracker` version string `libxmp` builds from the version word and
-  the two reserved bytes."
-  [version low]
-  (let [s (bit-and 0x0fff (long version))
-        low (long low)]
-    (if (>= s 0x50)
-      (let [days (+ (days-from-civil 2009 10 31) (if (= s 0xfff) low (- s 0x50)))
-            year (quot (+ (* days 10000) 14780) 3652425)
-            day-of-year (- days (+ (* 365 year) (quot year 4) (- (quot year 100))
-                                   (quot year 400)))
-            [year day-of-year] (if (neg? (long day-of-year))
-                                 (let [year (dec (long year))]
-                                   [year (- days (+ (* 365 year) (quot year 4)
-                                                    (- (quot year 100))
-                                                    (quot year 400)))])
-                                 [(long year) (long day-of-year)])
-            month (quot (+ (* 100 day-of-year) 52) 3060)
-            day (inc (- day-of-year (quot (+ (* month 306) 5) 10)))]
-        (str "Schism Tracker " (padded year 4)
-             "-" (zero-padded month 2) "-" (zero-padded day 2)))
-      (str "Schism Tracker 0." (zero-padded s 1)))))
-
 (defn- tracker
   "The tracker that wrote `header`, and the quirks its writing implies.
 
@@ -346,7 +285,7 @@
         low (bit-or (long (first reserved2)) (bit-shift-left (long (second reserved2)) 8))
         text (fn [name] [name #{}])
         buggy (fn [name] [name #{:st3-bugs}])
-        st3 (fn [] (str "Scream Tracker " digit "." (zero-padded minor 2)))]
+        st3 (fn [] (str "Scream Tracker " digit "." (common/zero-padded minor 2)))]
     (case (long major)
       1 (cond
           (and (= 0x1320 version) (zero? (long special))
@@ -365,22 +304,22 @@
           :else (buggy (st3)))
       2 (if (= 0x2013 version)
           (text "PlayerPRO")
-          (text (str "Imago Orpheus " digit "." (zero-padded minor 2))))
+          (text (str "Imago Orpheus " digit "." (common/zero-padded minor 2))))
       3 (text (cond
                 (= 0x3216 version) "Impulse Tracker 2.14v3"
                 (= 0x3217 version) "Impulse Tracker 2.14v5"
-                :else (str "Impulse Tracker " digit "." (zero-padded minor 2))))
+                :else (str "Impulse Tracker " digit "." (common/zero-padded minor 2))))
       4 (if (= 0x4100 version)
-          (text (str "BeRoTracker " digit "." (zero-padded minor 2)))
-          (text (schism-tracker-name version low)))
+          (text (str "BeRoTracker " digit "." (common/zero-padded minor 2)))
+          (text (common/schism-tracker-name version low)))
       5 (buggy (cond
                  (= 0x5447 version) "Graoumf Tracker"
-                 (pos? (long low)) (str "OpenMPT " digit "." (zero-padded minor 2)
-                                        "." (zero-padded (second reserved2) 2)
-                                        "." (zero-padded (first reserved2) 2))
-                 :else (str "OpenMPT " digit "." (zero-padded minor 2))))
-      6 (text (str "BeRoTracker " digit "." (zero-padded minor 2)))
-      (text (str "unknown (" (zero-padded version 4) ")")))))
+                 (pos? (long low)) (str "OpenMPT " digit "." (common/zero-padded minor 2)
+                                        "." (common/zero-padded (second reserved2) 2)
+                                        "." (common/zero-padded (first reserved2) 2))
+                 :else (str "OpenMPT " digit "." (common/zero-padded minor 2))))
+      6 (text (str "BeRoTracker " digit "." (common/zero-padded minor 2)))
+      (text (str "unknown (" (common/zero-padded version 4) ")")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Patterns
@@ -469,24 +408,15 @@
 ;; Instruments
 ;; ---------------------------------------------------------------------------
 
-(defn- c2spd->note
-  "`libxmp`'s `libxmp_c2spd_to_note`: the transpose (semitones) and finetune
-  (1/128 semitone) that put a sample tuned to `c2spd` at C-4.
-
-  Truncation, not rounding, and the remainder keeps the dividend's sign, exactly
-  as the C does — real modules lean on both."
-  [c2spd]
-  (if (<= (long c2spd) 0)
-    [0 0]
-    (let [c (long (* 1536.0 (log2 (/ (double c2spd) (double c4-rate)))))]
-      [(quot c 128) (rem c 128)])))
-
 (defn- read-instrument
   "One instrument: an S3M instrument is a sample, or an AdLib FM patch.
 
   `ffi` 1 means the sample data is signed and `ffi` 2 unsigned (`libxmp`'s
   `SAMPLE_FLAG_UNS`). A loop that no longer encloses anything is dropped, and a
-  sample with no frames has no subinstrument, so nothing can sound on it."
+  sample with no frames has no subinstrument, so nothing can sound on it.
+
+  A stereo sample is two whole channels, left first, which the model keeps interleaved;
+  `length` counts frames, so its data is twice that long."
   [buffer pointer index ffi context]
   (let [base (* paragraph-size (long pointer))
         name (bytes/string-at buffer (+ base 48) 28)
@@ -505,7 +435,7 @@
           (bytes/fail! context "an AdLib instrument header has no SCRI signature"
                        {:xmp/error :corrupt-header :offset base :instrument index}))
         (let [c2spd (bytes/u16le! buffer (+ base 32) context)
-              [xpo fin] (c2spd->note c2spd)]
+              [xpo fin] (common/c2spd->note c2spd)]
           ;; An FM patch has no PCM, but it still has an instrument:
           ;; `libxmp` sets `nsm = 1` for one explicitly, where a sample with no
           ;; frames gets `nsm = 0`.
@@ -528,30 +458,28 @@
             (bytes/fail! context "the sample is ADPCM-compressed, which this player does not decode"
                          {:xmp/error :unsupported-feature :feature :adpcm-sample
                           :sample index}))
-          (when (pos? (bit-and sample-stereo-bit (long sample-flags)))
-            (bytes/fail! context "the sample is stereo, which this player does not serve"
-                         {:xmp/error :unsupported-feature :feature :stereo-sample
-                          :sample index}))
           (let [memseg (+ (long (bytes/u16le! buffer (+ base 14) context))
                           (bit-shift-left (long (bytes/byte! buffer (+ base 13) context)) 16))
                 length (bytes/u32le! buffer (+ base 16) context)
                 sixteen? (pos? (bit-and sample-16-bit-bit (long sample-flags)))
+                stereo? (pos? (bit-and sample-stereo-bit (long sample-flags)))
                 data-offset (* paragraph-size memseg)
-                data (if (= 1 (long ffi))
-                       (if sixteen?
-                         (pcm/signed-16-bit buffer data-offset length)
-                         (pcm/signed-8 buffer data-offset length))
-                       (if sixteen?
-                         (pcm/unsigned-16-bit buffer data-offset length)
-                         (pcm/unsigned-8 buffer data-offset length)))
-                actual (long (module/frame-count data))
+                read (cond
+                       (= 1 (long ffi)) (if sixteen? pcm/signed-16-bit pcm/signed-8)
+                       sixteen? pcm/unsigned-16-bit
+                       :else pcm/unsigned-8)
+                data (if stereo?
+                       ;; Two whole channels, the left one first.
+                       (pcm/stereo read (if sixteen? 2 1) length buffer data-offset length)
+                       (read buffer data-offset length))
+                actual (quot (long (module/frame-count data)) (if stereo? 2 1))
                 loop-start (min (max 0 (long (bytes/u32le! buffer (+ base 20) context))) actual)
                 loop-end (min (long (bytes/u32le! buffer (+ base 24) context)) actual)
                 looped? (and (pos? (bit-and sample-loop-bit (long sample-flags)))
                              (< loop-start actual) (< loop-start loop-end))
                 c2spd (bytes/u16le! buffer (+ base 32) context)
                 volume (long (bytes/byte! buffer (+ base 28) context))
-                [xpo fin] (c2spd->note c2spd)]
+                [xpo fin] (common/c2spd->note c2spd)]
             {:name name
              :sample (module/sample
                       {:name name
@@ -560,7 +488,8 @@
                        :loop-end (if looped? loop-end 0)
                        :flags (cond-> #{}
                                 looped? (conj :loop)
-                                sixteen? (conj :16-bit))})
+                                sixteen? (conj :16-bit)
+                                stereo? (conj :stereo))})
              ;; A sample with no frames cannot sound, so it gets no
              ;; subinstrument.
              :subinstruments (if (pos? actual)

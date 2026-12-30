@@ -257,12 +257,16 @@ unsupported sub-variant rejected with a specific message.
 
 ---
 
-## P11 — IT parser
+## P11 — IT parser (done)
 
 **Deliverables.** IT v2.xx, instruments + sample-only mode, delta/IT214/IT215
 compression, volume/pan/pitch/filter envelopes, sustain loops, NNA/DCA/DCT data,
 2-pole filter, surround panning, global/channel/sample volume. Clean rejection of
 `cmwt < 0x0200` and `IT_SMP_STEREO`.
+
+**Done, with one deliberate departure.** `IT_SMP_STEREO` is *served*, not
+refused: refusing it was a scope guess and it cost whole published modules. The
+model's stereo shape is D18; the parser's decisions are D19.
 
 **Gate.** IT214/IT215 fixtures decode to expected PCM; each rejection verified.
 

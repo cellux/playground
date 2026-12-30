@@ -394,15 +394,18 @@
   (is (= :corrupt-header (:xmp/error (refusal {:orders [0xff] :patterns []
                                                :instruments []})))))
 
-(deftest adpcm-and-stereo-samples-are-refused-rather-than-misread
+(deftest adpcm-samples-are-refused-rather-than-misread
   (is (= :adpcm-sample (:feature
                         (refusal {:orders [0] :patterns [[]]
                                   :instruments [{:length 4 :pack 4
-                                                 :data (vec (repeat 17 0))}]}))))
-  (is (= :stereo-sample (:feature
-                         (refusal {:orders [0] :patterns [[]]
-                                   :instruments [{:length 4 :flags 2
-                                                  :data [128 128 128 128]}]})))))
+                                                 :data (vec (repeat 17 0))}]})))))
+
+(deftest a-stereo-sample-is-two-channels-woven
+  (let [sample (first (samples-of [{:length 3 :flags 2
+                                    :data [0 128 255 10 20 30]}]))]
+    (is (= [-32768 -30208 0 -27648 32512 -25088] (vec (:data sample))))
+    (is (= 3 (:length sample)) "the length counts frames, not the data's values")
+    (is (contains? (:flags sample) :stereo))))
 
 (deftest an-instrument-without-its-signature-is-refused
   (is (= :corrupt-header (:xmp/error

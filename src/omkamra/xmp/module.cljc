@@ -131,9 +131,7 @@
   (bit-mask flags flag-set))
 
 (def sample-flags
-  "Sample flag bits, in `libxmp`'s order (`XMP_SAMPLE_*`). `:stereo` and
-  `:sloop-bidir` exist so a parser can reject them explicitly rather than drop
-  them; the player serves mono samples."
+  "Sample flag bits, in `libxmp`'s order (`XMP_SAMPLE_*`)."
   [:16-bit         ; 0  the source was 16-bit
    :loop           ; 1  the sample loops
    :loop-bidir     ; 2  …backwards on alternate passes
@@ -141,7 +139,7 @@
    :loop-full      ; 4  play the whole sample before looping
    :sustain-loop   ; 5  a second, key-held loop
    :sustain-bidir  ; 6  …backwards on alternate passes
-   :stereo])       ; 7  interleaved stereo (rejected by the player)
+   :stereo])       ; 7  interleaved stereo: two values per frame
 
 (def envelope-flags
   "Envelope flag bits (`XMP_ENVELOPE_*`)."
@@ -200,6 +198,7 @@
    [:flags {:optional true} [:set [:enum :on :sustain :loop :filter :sustain-loop :carry]]]
    [:scale {:optional true} :int]
    [:sustain {:optional true} :int]
+   [:sustain-end {:optional true} :int]
    [:loop-start {:optional true} :int]
    [:loop-end {:optional true} :int]
    [:points {:optional true} [:vector [:tuple :int :int]]]])
@@ -272,7 +271,13 @@
   *instrument*'s (`Subinstrument`), even for a format with no instrument layer,
   because that is where `libxmp`'s mixer reads them; a format whose sample header
   carries them hands them to `instruments-for-samples`. Nothing is stored twice,
-  so a voice cannot apply a finetune twice."
+  so a voice cannot apply a finetune twice.
+
+  Every index into a sample — `:length`, the loops, the sustain range — is in
+  *frames*, which is the unit the files state them in. A `:stereo` sample's
+  `:data` is interleaved, so it holds `channels` times as many values as its
+  `:length`, and a voice wanting frame `i` reads `channels` values from
+  `(* i channels)`. `channels` says which, and nothing else does."
   [:map {:closed true}
    [:name {:optional true} :string]
    [:length :int]
@@ -306,6 +311,11 @@
    [:initial-speed {:optional true} :int]
    [:initial-bpm {:optional true} :int]
    [:global-volume {:optional true} :int]
+   ;; The maximum `:global-volume` can hold, which is also the unit it is on:
+   ;; 64 for the trackers that reserve a byte for it, 128 for Impulse Tracker.
+   ;; Both the `Vxx` effect parameter and the mixer's scale are on it, so a
+   ;; parser cannot normalize it away without changing the parameters too.
+   [:global-volume-base {:optional true} :int]
    [:flags {:optional true}
     [:set [:enum :linear-frequency :instrument-mode :stereo :amiga-mod-range]]]
    [:quirks {:optional true} [:set [:enum :s3m-loop :env-fade :protracker :rt-once
@@ -363,17 +373,28 @@
 ;; Constructors
 ;; ---------------------------------------------------------------------------
 
+(defn channels
+  "How many values of a sample's `:data` sound together: two for the interleaved
+  stereo a later Impulse Tracker writes, one otherwise.
+
+  The *only* place the model looks at the `:stereo` flag, so a count and a flag
+  cannot disagree."
+  [sample]
+  (if (contains? (:flags sample) :stereo) 2 1))
+
 (defn sample
   "A sample with the model's defaults filled in. `:data` is the unguarded PCM;
   `:length` is always its frame count, even when a source header disagrees with
-  the bytes actually read. `:c2spd` is the sample's *base rate* (the speed of
-  C-4), 8363 when the format has no per-sample speed."
+  the bytes actually read — so a `:stereo` sample's `:data` is twice that long.
+  `:c2spd` is the sample's *base rate* (the speed of C-4), 8363 when the format
+  has no per-sample speed."
   [fields]
-  (let [data (or (:data fields) [])]
-    (merge {:name "" :loop-start 0 :loop-end 0
-            :sustain-start 0 :sustain-end 0 :c2spd 8363 :flags #{}}
-           fields
-           {:data data :length (frame-count data)})))
+  (let [data (or (:data fields) [])
+        sample (merge {:name "" :loop-start 0 :loop-end 0
+                       :sustain-start 0 :sustain-end 0 :c2spd 8363 :flags #{}}
+                      fields
+                      {:data data})]
+    (assoc sample :length (quot (frame-count data) (channels sample)))))
 
 (defn subinstrument
   [fields]
@@ -384,11 +405,16 @@
          fields))
 
 (defn envelope
-  "An envelope. `:sustain` is the one point a held note sustains at, and
-  `:loop-start`/`:loop-end` the loop around it, as `libxmp`'s `xmp_envelope`
-  keeps them (`sus`, `lps`, `lpe`)."
+  "An envelope. `:sustain`/`:sustain-end` are the range a held note sustains
+  over and `:loop-start`/`:loop-end` the loop around it, as `libxmp`'s
+  `xmp_envelope` keeps them (`sus`, `sue`, `lps`, `lpe`).
+
+  A format that sustains on one *point* rather than over a range sets
+  `:sustain` and leaves `:sustain-end` zero, which is what `libxmp` does with
+  `sue` when it never assigns it."
   [fields]
-  (merge {:flags #{} :scale 1 :sustain 0 :loop-start 0 :loop-end 0 :points []}
+  (merge {:flags #{} :scale 1 :sustain 0 :sustain-end 0
+          :loop-start 0 :loop-end 0 :points []}
          fields))
 
 (defn instrument
@@ -476,7 +502,8 @@
         defaults (vec (:channel-defaults fields))]
     (merge {:name "" :type "" :tracker-version 0 :master-volume 48
             :restart 0 :initial-speed 6 :initial-bpm 125
-            :global-volume 64 :flags #{} :quirks #{} :instruments [] :samples []}
+            :global-volume 64 :global-volume-base 64
+            :flags #{} :quirks #{} :instruments [] :samples []}
            fields
            {:orders (vec (:orders fields))
             :channels channels

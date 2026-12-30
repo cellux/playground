@@ -23,6 +23,7 @@
     omkamra.xmp.formats.mod-test
     omkamra.xmp.formats.s3m-test
     omkamra.xmp.formats.xm-test
+    omkamra.xmp.formats.it-test
     ;; Optional: asserts only when the gitignored `test-modules/` is present.
     omkamra.xmp.formats.real-modules-test])
 
