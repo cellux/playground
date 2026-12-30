@@ -202,7 +202,7 @@ structured error rather than corruption; an old view is never used after growth;
 
 ---
 
-## P7 — Module model and packager
+## P7 — Module model and packager (done)
 
 **Goal.** A flat typed-array representation modeled on `libxmp`'s `xmp_module`,
 independent of any parser, plus the guard-frame padding rules.

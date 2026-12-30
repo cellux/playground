@@ -1,0 +1,470 @@
+(ns omkamra.xmp.module
+  "The normalized, parser-independent tracker module model.
+
+  A parser (`omkamra.xmp.formats.mod`, `…s3m`, `…xm`, `…it`) reads one file
+  format and produces one of these maps; the packager (`omkamra.xmp.pack`) turns
+  it into the flat typed regions the playback kernel reads. Nothing here knows a
+  file layout, an offset, or a byte order — those live in the parsers — and
+  nothing here knows an audio block, a channel or a voice — those live in the
+  kernel.
+
+  The shape follows `libxmp`'s `xmp_module` closely enough that a reader of
+  `libxmp/src` can follow it, but it is ordinary Clojure data:
+
+  * a **module** is a map of header scalars, an order table, a vector of
+    patterns, and vectors of instruments and samples;
+  * a **pattern** is a row count plus one **track** per channel, and a track is
+    a vector of one **event** per row;
+  * an **event** is a fixed 8-integer tuple, mirroring `struct xmp_event`
+    (`note ins vol fxt fxp f2t f2p flag`) so the packer and the kernel can index
+    it without a map lookup.
+
+  Two normalization rules keep the model single-valued for the packager and the
+  engine: a track is exactly its pattern's row count long (padding with
+  `no-event`), and a sample's PCM is a sequence of signed 16-bit frames (an
+  8-bit source is scaled by 256), so the kernel has one sample path rather than
+  one per source width."
+  (:require [malli.core :as malli]))
+
+;; ---------------------------------------------------------------------------
+;; Formats, quirks and flags
+;; ---------------------------------------------------------------------------
+
+(def formats
+  "The container formats the player understands. `:flt` is the 4/8-channel
+  FastTracker `FLT4`/`FLT8` variant and `:st` is 15-sample Soundtracker; both
+  parse through the MOD model but keep their own id so quirks and tests can
+  name them."
+  #{:mod :flt :st :s3m :xm :it})
+
+(def quirks
+  "The format-quirk bits, in `libxmp`'s bit order (`QUIRK_*` in
+  `libxmp/src/common.h`), as a keyword per bit. Bit 12 is unused upstream and
+  bit 31 is never used here: the kernel stores the mask in a signed 32-bit
+  `:int`, so the top bit must stay zero.
+
+  A quirk is a property of the *format* (or a per-file override a parser
+  detects), read by the engine's effect code; the model carries it as a set of
+  keywords and the packager turns it into the bitmask in the header."
+  [:s3m-loop       ; 0  S3M loop mode
+   :env-fade       ; 1  fade at the end of an envelope
+   :protracker     ; 2  Protracker-specific quirks
+   :rt-once        ; 3  retrigger one time only
+   :st3-bugs       ; 4  Scream Tracker 3 bug compatibility
+   :fine-fx        ; 5  enable 0xf/0xe for fine effects
+   :vol-in-all     ; 6  volume slides in all frames
+   :pitch-in-all   ; 7  pitch bending in all frames
+   :per-pat        ; 8  cancel persistent effects at pattern start
+   :vol-down       ; 9  priority to volume slide down
+   :uni-slide      ; 10 unified pitch slide/portamento
+   :it-vol-por     ; 11 disable fine bends in IT volume column
+   nil             ; 12 unused
+   :inv-loop       ; 13 invert loop
+   :ins-vol        ; 14 use instrument volume
+   :virtual        ; 15 enable virtual channels
+   :filter         ; 16 enable the resonant filter
+   :ignore-stray-por ; 17 ignore stray tone portamento
+   :keyoff-fade    ; 18 key-off does not reset fade-out
+   :vib-half       ; 19 vibrato half as deep
+   :vib-in-all     ; 20 vibrato in all frames
+   :vib-inverse    ; 21 vibrato inverse waveform
+   :pre-env        ; 22 portamento resets envelope and fade
+   :it-old-fx      ; 23 IT old-effects mode
+   :s3m-retrig     ; 24 S3M-style retrigger when count is zero
+   :ft2-env        ; 25 FT2-style envelope handling
+   :ft2-bugs       ; 26 FT2 bug compatibility
+   :marker         ; 27 patterns 0xfe/0xff are reserved
+   :no-bpm         ; 28 speed only, no BPM
+   :arpeggio-mem   ; 29 arpeggio has memory
+   :reset-channel]) ; 30 reset the channel on sample end
+
+(defn bit-mask
+  "The bitmask for a set of keywords, according to the ordered vector that names
+  each bit. An unknown keyword throws: a silently dropped one would change
+  playback rather than fail it.
+
+  `nil` is allowed as a placeholder for a bit the format leaves unused (quirk 12
+  upstream), so the order stays the source of truth."
+  [ordered keywords]
+  (let [bits (into {} (comp (map-indexed (fn [bit keyword] [keyword bit]))
+                            (remove (comp nil? first)))
+                   ordered)]
+    (reduce (fn [mask keyword]
+              (if-let [bit (get bits keyword)]
+                (bit-or mask (bit-shift-left 1 bit))
+                (throw (ex-info "unknown bit keyword"
+                                {:keyword keyword :known (vec (remove nil? ordered))}))))
+            0
+            keywords)))
+
+(defn quirk-mask
+  "The 31-bit mask for a set of quirk keywords."
+  [quirk-set]
+  (bit-mask quirks quirk-set))
+
+;; Presets, exactly as `libxmp` assigns them (`QUIRKS_ST3`, `QUIRKS_FT2`,
+;; `QUIRKS_IT`). MOD and Soundtracker carry no quirks beyond the Protracker set,
+;; which the effects code keys off its own way.
+(def st3-quirks
+  #{:s3m-loop :vol-down :fine-fx :s3m-retrig :marker :reset-channel})
+
+(def ft2-quirks
+  #{})
+
+(def it-quirks
+  #{:s3m-loop :fine-fx :vib-in-all :env-fade :it-vol-por :keyoff-fade
+    :virtual :filter :reset-channel :ignore-stray-por :s3m-retrig :marker})
+
+(def flags
+  "Module-level playback flags, packed into the header's flag word. These are
+  the choices a *parser* makes that the engine otherwise cannot see."
+  [:linear-frequency  ; 0  linear period table (XM/IT) rather than Amiga
+   :instrument-mode   ; 1  notes trigger instruments, not bare samples
+   :stereo])          ; 2  the module declares more than one pan position
+
+(defn flag-mask
+  "The mask for a set of module flag keywords."
+  [flag-set]
+  (bit-mask flags flag-set))
+
+(def sample-flags
+  "Sample flag bits, in `libxmp`'s order (`XMP_SAMPLE_*`). `:stereo` and
+  `:sloop-bidir` exist so a parser can reject them explicitly rather than drop
+  them; the player serves mono samples."
+  [:16-bit         ; 0  the source was 16-bit
+   :loop           ; 1  the sample loops
+   :loop-bidir     ; 2  …backwards on alternate passes
+   :loop-reverse   ; 3  …starts backwards
+   :loop-full      ; 4  play the whole sample before looping
+   :sustain-loop   ; 5  a second, key-held loop
+   :sustain-bidir  ; 6  …backwards on alternate passes
+   :stereo])       ; 7  interleaved stereo (rejected by the player)
+
+(def envelope-flags
+  "Envelope flag bits (`XMP_ENVELOPE_*`)."
+  [:on :sustain :loop :filter :sustain-loop :carry])
+
+;; ---------------------------------------------------------------------------
+;; Events
+;; ---------------------------------------------------------------------------
+
+(def event-fields
+  "The eight integers of an event, in `struct xmp_event` order. An event is a
+  vector in exactly this order."
+  [:note :ins :vol :fxt :fxp :f2t :f2p :flag])
+
+(defn field-index
+  "The position of `field` in an ordered field vector (an event's fields, a
+  region's fields), or nil. One lookup, so a field is named rather than counted."
+  [fields field]
+  (first (keep-indexed (fn [index candidate] (when (= field candidate) index))
+                       fields)))
+
+(def no-event
+  "The empty event: every field zero, which is how `libxmp` spells “nothing
+  happens on this row”."
+  [0 0 0 0 0 0 0 0])
+
+(defn event
+  "Build an event from a (possibly partial) map of `event-fields`. Unlisted
+  fields are zero; an unknown field is an error rather than a silently dropped
+  value."
+  [fields]
+  (reduce-kv (fn [event field value]
+               (if-let [position (field-index event-fields field)]
+                 (assoc event position value)
+                 (throw (ex-info "unknown event field"
+                                 {:field field :known event-fields}))))
+             no-event
+             fields))
+
+(defn event? [value]
+  (and (vector? value) (= 8 (count value))))
+
+;; ---------------------------------------------------------------------------
+;; The module model
+;; ---------------------------------------------------------------------------
+
+(def ^:private Event [:tuple :int :int :int :int :int :int :int :int])
+(def ^:private Track [:vector Event])
+(def ^:private Pattern
+  [:map {:closed true}
+   [:rows :int]
+   [:tracks [:vector Track]]])
+
+(def ^:private Envelope
+  [:map {:closed true}
+   [:flags {:optional true} [:set [:enum :on :sustain :loop :filter :sustain-loop :carry]]]
+   [:scale {:optional true} :int]
+   [:sustain-start {:optional true} :int]
+   [:sustain-end {:optional true} :int]
+   [:loop-start {:optional true} :int]
+   [:loop-end {:optional true} :int]
+   [:points {:optional true} [:vector [:tuple :int :int]]]])
+
+(def ^:private Subinstrument
+  [:map {:closed true}
+   [:volume :int]
+   [:global-volume {:optional true} :int]
+   [:pan {:optional true} :int]
+   [:transpose {:optional true} :int]
+   [:finetune {:optional true} :int]
+   [:vibrato-waveform {:optional true} :int]
+   [:vibrato-depth {:optional true} :int]
+   [:vibrato-rate {:optional true} :int]
+   [:vibrato-sweep {:optional true} :int]
+   [:random-variation {:optional true} :int]
+   [:sample :int]
+   [:nna {:optional true} [:enum :cut :continue :off :fade]]
+   [:dct {:optional true} [:enum :off :note :sample :instrument]]
+   [:dca {:optional true} [:enum :cut :off :fade]]
+   [:initial-filter-cutoff {:optional true} :int]
+   [:initial-filter-resonance {:optional true} :int]])
+
+(def ^:private Instrument
+  [:map {:closed true}
+   [:name {:optional true} :string]
+   [:volume :int]
+   [:fadeout {:optional true} :int]
+   [:keymap {:optional true} [:vector [:tuple :int :int]]]
+   [:subinstruments [:vector Subinstrument]]
+   [:volume-envelope {:optional true} Envelope]
+   [:pan-envelope {:optional true} Envelope]
+   [:frequency-envelope {:optional true} Envelope]])
+
+(defn frame-count
+  "How many PCM frames a sample's `:data` holds, whether it is an ordinary
+  sequence or the primitive typed array a parser decodes into."
+  [data]
+  #?(:clj (count data)
+     :cljs (if (and (some? data) (some? (.-length data)))
+             (.-length data)
+             (count data))))
+
+(defn pcm?
+  "True for anything the packager can read frames from."
+  [value]
+  (and (some? value)
+       (or (sequential? value)
+           #?(:clj (and (.isArray (class value))
+                        (= "short" (.getName (.getComponentType (class value)))))
+              :cljs (or (array? value) (instance? js/Int16Array value))))))
+
+(defn frame-at
+  "One PCM frame, whether `data` is an ordinary sequence or a typed array."
+  [data index]
+  #?(:clj (long (nth data index))
+     :cljs (if (and (some? data) (some? (.-length data)))
+             (aget data index)
+             (nth data index))))
+
+(def ^:private Pcm
+  [:fn {:error/message "a sequence of signed 16-bit PCM frames"} pcm?])
+
+(def ^:private Sample
+  [:map {:closed true}
+   [:name {:optional true} :string]
+   [:length :int]
+   [:loop-start {:optional true} :int]
+   [:loop-end {:optional true} :int]
+   [:sustain-start {:optional true} :int]
+   [:sustain-end {:optional true} :int]
+   [:volume {:optional true} :int]
+   [:finetune {:optional true} :int]
+   [:relative-note {:optional true} :int]
+   [:c2spd {:optional true} :int]
+   [:pan {:optional true} :int]
+   [:flags {:optional true} [:set [:enum :16-bit :loop :loop-bidir :loop-reverse
+                                   :loop-full :sustain-loop :sustain-bidir :stereo]]]
+   [:data Pcm]])
+
+(def Module
+  "The normalized module. `:data` of a sample is any `nth`-able sequence of
+  signed 16-bit frames — a vector in a test, a `short-array`/`Int16Array` in a
+  parser — so a large sample need not be boxed on its way to the pool."
+  [:map {:closed true}
+   [:format [:enum :mod :flt :st :s3m :xm :it]]
+   [:name {:optional true} :string]
+   [:type {:optional true} :string]
+   [:channels :int]
+   [:orders [:vector :int]]
+   [:channel-defaults {:optional true}
+    [:vector [:map {:closed true}
+              [:pan {:optional true} :int]
+              [:volume {:optional true} :int]
+              [:flags {:optional true} [:set [:enum :mute :surround :split]]]]]]
+   [:restart {:optional true} :int]
+   [:initial-speed {:optional true} :int]
+   [:initial-bpm {:optional true} :int]
+   [:global-volume {:optional true} :int]
+   [:flags {:optional true} [:set [:enum :linear-frequency :instrument-mode :stereo]]]
+   [:quirks {:optional true} [:set [:enum :s3m-loop :env-fade :protracker :rt-once
+                                    :st3-bugs :fine-fx :vol-in-all :pitch-in-all
+                                    :per-pat :vol-down :uni-slide :it-vol-por
+                                    :inv-loop :ins-vol :virtual :filter
+                                    :ignore-stray-por :keyoff-fade :vib-half
+                                    :vib-in-all :vib-inverse :pre-env :it-old-fx
+                                    :s3m-retrig :ft2-env :ft2-bugs :marker :no-bpm
+                                    :arpeggio-mem :reset-channel]]]
+   [:instruments {:optional true} [:vector Instrument]]
+   [:samples {:optional true} [:vector Sample]]
+   [:patterns [:vector Pattern]]])
+
+(defn valid?
+  "True when `module` matches the model."
+  [module]
+  (malli/validate Module module))
+
+(defn explain
+  "A malli explanation of why `module` does not match the model, or nil."
+  [module]
+  (malli/explain Module module))
+
+;; ---------------------------------------------------------------------------
+;; Order-table helpers
+;; ---------------------------------------------------------------------------
+
+(def order-skip
+  "S3M/IT “skip this position” marker (libxmp `XMP_MARK_SKIP`)."
+  0xfe)
+
+(def order-end
+  "S3M/IT “end of sequence” marker (libxmp `XMP_MARK_END`)."
+  0xff)
+
+(defn end-order
+  "The index one past the last order the player reaches in sequence 0.
+
+  An order table may be longer than what is played: it can end with `0xff`, and
+  the module declares a `:length` in some formats. The player stops at the first
+  end marker, so the packager records this rather than every consumer re-deriving
+  it."
+  [module]
+  (let [orders (:orders module)]
+    (or (first (keep-indexed (fn [index order] (when (= order-end order) index)) orders))
+        (count orders))))
+
+(defn played-orders
+  "Sequence-0 orders up to the first end marker, skip markers included."
+  [module]
+  (subvec (vec (:orders module)) 0 (end-order module)))
+
+;; ---------------------------------------------------------------------------
+;; Constructors
+;; ---------------------------------------------------------------------------
+
+(defn sample
+  "A sample with the model's defaults filled in. `:data` is the unguarded PCM;
+  `:length` is always its frame count, even when a source header disagrees with
+  the bytes actually read."
+  [fields]
+  (let [data (or (:data fields) [])]
+    (merge {:name "" :loop-start 0 :loop-end 0
+            :sustain-start 0 :sustain-end 0
+            :volume 64 :finetune 0 :relative-note 0 :c2spd 8363 :pan -1
+            :flags #{}}
+           fields
+           {:data data :length (frame-count data)})))
+
+(defn subinstrument
+  [fields]
+  (merge {:volume 64 :global-volume 64 :pan -1 :transpose 0 :finetune 0
+          :vibrato-waveform 0 :vibrato-depth 0 :vibrato-rate 0 :vibrato-sweep 0
+          :random-variation 0 :sample 0 :nna :cut :dct :off :dca :cut
+          :initial-filter-cutoff 0 :initial-filter-resonance 0}
+         fields))
+
+(defn envelope
+  [fields]
+  (merge {:flags #{} :scale 1 :sustain-start 0 :sustain-end 0
+          :loop-start 0 :loop-end 0 :points []}
+         fields))
+
+(defn instrument
+  "An instrument. A keymap defaults to a one-sample map over every key, which is
+  what a sample-playing format effectively has."
+  [fields]
+  (let [subs (mapv subinstrument (or (:subinstruments fields) [{}]))
+        keymap (or (:keymap fields) (mapv (constantly [0 0]) (range 121)))
+        ;; A provided envelope is completed too, not just replaced: a parser
+        ;; that fills only the points it read still gets the flags and bounds.
+        envelopes {:volume-envelope (envelope (:volume-envelope fields))
+                   :pan-envelope (envelope (:pan-envelope fields))
+                   :frequency-envelope (envelope (:frequency-envelope fields))}]
+    (merge {:name "" :volume 64 :fadeout 0}
+           fields
+           envelopes
+           {:keymap keymap :subinstruments subs})))
+
+(defn- rows-of
+  "Pad or truncate `track` to exactly `rows` events."
+  [rows track]
+  (let [track (vec track)]
+    (into (subvec track 0 (min rows (count track)))
+          (repeat (max 0 (- rows (count track))) no-event))))
+
+(defn pattern
+  "A pattern from `:rows`, `:channels`, and either `:tracks` or `:events`
+  (row-major events, one per row per channel).
+
+  The result has exactly `:channels` tracks and every track has exactly `:rows`
+  events, whatever the source left short: the packager and the kernel both index
+  a track by the pattern's row count, so the model is where that is made true."
+  [fields]
+  (let [rows (int (:rows fields))
+        channels (int (or (:channels fields)
+                          (if (contains? fields :tracks)
+                            (count (:tracks fields))
+                            (count (:events fields)))))
+        raw (if (contains? fields :events)
+              (let [events (vec (:events fields))]
+                (mapv (fn [channel]
+                        (mapv (fn [row] (get events (+ (* row channels) channel) no-event))
+                              (range rows)))
+                      (range channels)))
+              (vec (:tracks fields)))
+        raw (into (subvec raw 0 (min channels (count raw)))
+                  (repeat (max 0 (- channels (count raw))) []))]
+    {:rows rows
+     :tracks (mapv (fn [track] (rows-of rows track)) raw)}))
+
+(defn module
+  "A module with the model's defaults filled in and every pattern normalized to
+  `:channels` tracks. The parser supplies the format-specific parts; this only
+  fills what is common to all of them."
+  [fields]
+  (let [channels (int (:channels fields))
+        defaults (vec (:channel-defaults fields))]
+    (merge {:name "" :type "" :restart 0 :initial-speed 6 :initial-bpm 125
+            :global-volume 64 :flags #{} :quirks #{} :instruments [] :samples []}
+           fields
+           {:orders (vec (:orders fields))
+            :channels channels
+            ;; Every channel has a default pan/volume so the packager never has
+            ;; to grow the region to fit an undeclared channel.
+            :channel-defaults (mapv (fn [channel]
+                                      (merge {:pan 0x80 :volume 64 :flags #{}}
+                                             (get defaults channel)))
+                                    (range channels))
+            :instruments (mapv instrument (:instruments fields))
+            :samples (mapv sample (:samples fields))
+            :patterns (mapv (fn [p]
+                              (pattern (assoc p :channels channels)))
+                            (:patterns fields))})))
+
+;; ---------------------------------------------------------------------------
+;; Derived facts
+;; ---------------------------------------------------------------------------
+
+(defn pattern-event
+  "The event at `(pattern, channel, row)`."
+  [pattern channel row]
+  (get-in pattern [:tracks channel row] no-event))
+
+(defn channel-count
+  "The number of channels a module actually uses: its declared width, or the
+  widest pattern, whichever is larger."
+  [module]
+  (reduce max (int (:channels module))
+          (map (comp count :tracks) (:patterns module))))
+

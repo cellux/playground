@@ -262,3 +262,66 @@ Two invariants make the whole thing safe:
 
 The interpreter and JS targets are unchanged: they hold the host's array, so
 their data length is already the uploaded length (Ext 1).
+
+## D13 — the packed region layout (P7)
+
+A parsed module becomes the external typed data regions an `omkamra.dsp`
+process uploads (Ext 1). The layout is fixed here because the playback kernel
+(compiled later) and the pre-scanner (JS) both read it, and a disagreement would
+show up as wrong audio rather than as an error.
+
+**Two namespaces, one boundary.** `omkamra.xmp.module` is the *normalized model*
+— ordinary Clojure data, parser-independent: a module of header scalars, an
+order table, patterns, instruments and samples. `omkamra.xmp.pack` is the only
+namespace that knows offsets; it turns a module into named regions and also
+reads them back (the accessors the scanner and the tests use). A parser produces
+a model and never does offset arithmetic.
+
+**Element types.** Every region but the PCM pool is `:i32`; the pool is `:i16`.
+Integers address everything (a sample's frame offset, a track's offset, an
+envelope's point offset), so the metadata is exact and signed. All PCM is
+normalized to signed 16-bit on the way in (an 8-bit source is scaled by 256):
+the kernel then has one sample path, not one per source width.
+
+**Regions, by field order** (the vectors are the constants in `omkamra.xmp.pack`):
+
+| region | type | layout |
+|---|---|---|
+| `header` | `i32` | `[format quirks flags initial-speed initial-bpm global-volume channels order-length end-order restart pattern-count track-count instrument-count sample-count pcm-frames version]` |
+| `orders` | `i32` | one entry per order; a pattern number, or `0xfe` skip / `0xff` end |
+| `patterns` | `i32` | per pattern: `[rows track-offset₁ … track-offset_channels]`; offsets index `tracks` |
+| `tracks` | `i32` | 8 integers per event (`note ins vol fxt fxp f2t f2p flag`), `rows` events per track |
+| `channels` | `i32` | per channel: `[pan volume flags reserved]` |
+| `instruments` | `i32` | `[volume fadeout subinstrument-count subinstrument-offset keymap-offset keymap-length envelope-offset reserved×9]` |
+| `keymaps` | `i32` | `[sample transpose]` per key, contiguous per instrument |
+| `subinstruments` | `i32` | `[volume global-volume pan transpose finetune vibrato-waveform vibrato-depth vibrato-rate vibrato-sweep random-variation sample nna dct dca initial-filter-cutoff initial-filter-resonance]` |
+| `envelopes` | `i32` | `[flags point-count scale sustain-start sustain-end loop-start loop-end points-offset]`; three contiguous per instrument (volume, pan, frequency), `points-offset` is `-1` when empty |
+| `envelope-points` | `i32` | `[x y]` pairs, contiguous |
+| `samples` | `i32` | `[pcm-offset length loop-start loop-end sustain-start sustain-end volume finetune relative-note c2spd pan flags reserved×4]`; `pcm-offset` is a *frame* index into `pcm`, pointing at the first real frame |
+| `pcm` | `i16` | the sample frames, each bracketed by guard frames |
+
+**Track sharing.** Identical tracks across patterns are stored once and a pattern
+holds offsets (libxmp's `xxt`/`xxp` split); repeated patterns then cost the
+pattern header and nothing more. This is why `header` carries `track-count`
+beside `pattern-count`.
+
+**Guard frames.** Each sample's frames are surrounded by `guard-frames` (= 4)
+frames copied from its own first frame (before) and last frame (after), so a
+resampler may read one frame before the start or after the end with no branch
+and without hearing the next sample. libxmp reserves four *bytes* before a
+sample and four (doubled for 16-bit) after; our pool is one element type, so the
+same guarantee is stated as four frames each side. The pool never enters
+`init`/`reset`, so a reset never clears uploaded PCM.
+
+**Encoded keywords.** `:format` is an index into `omkamra.xmp.pack/format-ids`;
+quirks, module flags, sample flags and envelope flags are bitmasks built from
+the ordered keyword vectors in `omkamra.xmp.module` (`quirks`, `flags`,
+`sample-flags`, `envelope-flags`) with `omkamra.xmp.module/bit-mask`. The quirk
+order is libxmp's `QUIRK_*` bit order; bits `0..30` only, since the mask is a
+signed 32-bit `:int`. `nna`/`dct`/`dca` keywords use libxmp's numeric codes.
+
+**Two normalization rules make the model single-valued:** a track is always
+exactly its pattern's `rows` events (padded with `no-event`), a pattern always
+has exactly `channels` tracks, and a sample's `:length` is always its frame
+count. A parser may leave any of those short; `omkamra.xmp.module` completes
+them.

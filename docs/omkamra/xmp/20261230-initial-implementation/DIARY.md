@@ -349,22 +349,66 @@ reset keeps the data, a stale view is never used), and `Wasm data out-of-memory`
 
 `clj-kondo` and `cljfmt` are clean over the touched paths.
 
+## 2026-12-30T18:45Z — P7 done (module model and packager)
+
+The first `omkamra.xmp` code. Two `.cljc` namespaces and their tests; no
+`omkamra.dsp` change (P7 does not touch the engine).
+
+- **`omkamra.xmp.module`** — the normalized, parser-independent model: header
+  scalars, an order table, patterns of channel tracks of 8-integer events,
+  instruments (keymap, subinstruments, three envelopes), and samples whose PCM
+  is a sequence of signed 16-bit frames. Constructors complete what a parser may
+  leave short (a track padded to its pattern's rows, a pattern widened to the
+  module's channels, a sample's length taken from its data, envelopes and
+  subinstruments filled with defaults), so the packager and the kernel can index
+  without re-checking. Also the quirk/flag/sample-flag/envelope-flag keyword
+  tables and `bit-mask`, and the `st3`/`ft2`/`it` quirk presets.
+- **`omkamra.xmp.pack`** — the flat regions (layout `D13`): `pack` turns a model
+  into named `:i32`/`:i16` arrays; identical tracks are stored once; the PCM pool
+  brackets each sample with four guard frames copied from its own first and last
+  frame. Decode accessors (`header`, `pattern`, `event`, `sample`, `pcm-frame`,
+  `instrument`, `subinstrument`, `envelope`, `keymap-entry`, …) read the regions
+  back, and the pre-scanner and the tests both go through them rather than
+  spelling an offset.
+- **Tests** — `omkamra.xmp.module-test` and `omkamra.xmp.pack-test` (19 tests,
+  111 assertions): event shape and refusals, pattern padding/widening, order
+  markers, quirk and flag bit values plus the upstream presets, sample length,
+  header round-trip, track sharing, event round-trip, guard frames on both sides
+  and the next sample's guard boundary, sample flags, instrument/keymap/subs/
+  envelope round-trip, region types, a zero-length sample, and a stereo flag
+  that is packable but left for the player to refuse.
+- **Entrypoint** — `omkamra.xmp.tests/run-jvm` is the one call that runs them;
+  `src/omkamra/xmp/AGENTS.md` marks the project and points at the plan, the
+  decisions, and that entrypoint.
+
+**Fixing the model, not the test.** Three failures were real model bugs found by
+writing the tests: `pattern` ignored `:channels` when given `:tracks` (so a
+module's patterns were not widened), a provided envelope or subinstrument was
+replaced rather than completed (so a parser filling only the fields it read got
+nils), and `pack` built the keymap/subinstrument/envelope/point regions but
+never put them in the result. Each is now covered by an assertion.
+
+**Gate.** `(omkamra.xmp.tests/run-jvm)` → `19 tests, 111 assertions, 0 failures,
+0 errors`. The `.cljc` also compiles into the `:omkamra.xmp` browser page with 0
+warnings (verified by adding the two requires temporarily and building the page,
+then reverting). `clj-kondo` and `cljfmt` are clean over `src/omkamra/xmp`.
+
 ## HANDOFF
 
-P0–P6 are complete: every `omkamra.dsp` extension the plan needs (Ext 1, 2, 3, 4,
-5, 6) is implemented, and `run-all!` is green. Next is **P7 — the module model and
-packager**:
+P0–P7 are complete: every `omkamra.dsp` extension (Ext 1–6) and the module model
+and packager. Next is **P8 — the MOD / FLT / ST parser**:
 
-1. `omkamra.xmp.module` (`.cljc`): header/meta, order table, pattern index plus
-   packed 8-byte track events, channel defaults, instruments/subinstruments/
-   keymaps, envelopes, sample headers, and a PCM pool with guard frames
-   (following `libxmp/src/loaders/sample.c`).
-2. A packager from a normalized in-memory module to the external buffers Ext 1
-   uploads, plus the metadata/scanner inputs.
-3. JVM unit tests over hand-built structures: round-trip, guard frames at start /
-   end / loop points, offset arithmetic.
+1. `omkamra.xmp.formats.mod` (`.cljc`): Protracker `M.K.`/`M!K!`/`xCHN`/`xxCH`,
+   the `FLT4`/`FLT8` variant (`FLT8` interleaves two 4-channel patterns, so
+   `order[i] >> 1` picks the half), and 15-sample Soundtracker (no magic — apply
+   strict header/length/sample-size/period heuristics so a corrupt or random
+   file is refused, not misparsed). Produce `omkamra.xmp.module` maps; put PCM in
+   `short-array` (not a boxed vector).
+2. Committed synthetic fixtures plus clean rejections of corrupt/truncated files.
+   Verify `FLT8`'s order mapping explicitly.
+3. Add the namespace to `omkamra.xmp.tests/test-namespaces`; the gate is
+   `(omkamra.xmp.tests/run-jvm)` green.
 
-This is the first `omkamra.xmp` code: it is host-side `.cljc` (no engine changes),
-so it is JVM-testable before the engine consumes it. Then P8–P19 (MOD/FLT/ST,
-S3M, XM, IT parsers, scanner, engine, worklet host, UI). The rest of `PHASES.md`
-is unstarted.
+Read `libxmp/src/loaders/{mod,flt,st}_load.c` for the exact period table and
+sample heuristics. Then P9–P19 (S3M, XM, IT parsers, scanner, engine, worklet
+host, UI). The rest of `PHASES.md` is unstarted.
