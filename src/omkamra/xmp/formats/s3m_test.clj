@@ -104,6 +104,52 @@
                                     :version 0x1300}))
                    :vol-in-all))))
 
+(deftest a-version-word-also-becomes-a-flow-mode
+  ;; The version says which *loop* semantics the file was written for, which is
+  ;; a fact about the file rather than a playback policy: a Scream Tracker 3.01
+  ;; file returns an `E6x` loop somewhere else than a 3.21 one.
+  (let [parse-version (fn [version] (:flow-mode (parse {:orders [0] :patterns [[]]
+                                                        :instruments []
+                                                        :version version})))]
+    (is (= module/flow-st3-321 (parse-version 0x1320))
+        "3.20 and later, the S3M default")
+    (is (= module/flow-st3-301 (parse-version 0x1302))
+        "before 3.03, where `E6x` sets the loop target to its own row")
+    (is (= module/flow-it-210 (parse-version 0x3216))
+        "an S3M Impulse Tracker wrote follows IT's loops, not ST3's")
+    (is (= module/flow-st3-321 (parse-version 0x2013))
+        "an S3M 0x2013 calls itself PlayerPRO and keeps Scream Tracker's loops…")
+    (is (= module/flow-orpheus (parse-version 0x2000))
+        "…while any other 2.xx is Imago Orpheus, which only resets on some
+         pattern changes")
+    (is (contains? (parse-version 0x1320) :loop-pattern-reset)
+        "Scream Tracker's loops reset on a pattern change")
+    (is (not (contains? (parse-version 0x3216) :loop-pattern-reset))
+        "Impulse Tracker's do not")
+    (is (= :st3 (:read-event-type (parse {:orders [0] :patterns [[]]
+                                          :instruments []})))))
+  (testing "the ModPlug fingerprint downstream of the version word"
+    ;; The fingerprint is a whole-header claim, so it needs every one of its
+    ;; fields: no special or pan-count bits, a flags word inside `0x50`, a
+    ;; default-pan table, and an order count a multiple of sixteen.
+    (is (= module/flow-mpt-116
+           (:flow-mode (parse {:orders (vec (repeat 16 0)) :patterns [[]]
+                               :instruments [] :version 0x1320 :flags 0
+                               :uc 0 :dp 0xfc :mv 0x80})))
+        "a ModPlug 1.17 header is not a Scream Tracker one, whatever it claims")
+    (is (= module/flow-mpt-116
+           (:flow-mode (parse {:orders (vec (repeat 16 0)) :patterns [[]]
+                               :instruments [] :version 0x1320 :flags 0
+                               :uc 0 :dp 0xfc :mv 0x30})))
+        "…and ModPlug 1.0 alpha is the same flow mode")
+    (is (= ["ModPlug Tracker / OpenMPT 1.17 S3M" "ModPlug Tracker 1.0 alpha S3M"]
+           (mapv #(:type (parse {:orders (vec (repeat 16 0)) :patterns [[]]
+                                 :instruments [] :version 0x1320 :flags 0
+                                 :uc 0 :dp 0xfc :mv %}))
+                 [0x80 0x30]))
+        "the master-volume bit only chooses which ModPlug the file claims to
+         be — both flow the same way")))
+
 (deftest the-order-list-is-kept-as-written
   (let [m (parse {:orders [3 1 0 0xfe 2 0xff] :patterns [[] [] [] []] :instruments []})]
     (is (= [3 1 0 0xfe 2 0xff] (:orders m)))

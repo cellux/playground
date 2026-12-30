@@ -186,7 +186,12 @@
   Soundtracker writes the bytes *before* the loop too, so a sample occupies
   `2 × words` bytes on disk and the parser keeps only the part after
   `:loop-start`. `:len` must be at least one and no more than the number of
-  patterns played."
+  patterns played.
+
+  **A fixture that is meant to be a module needs a sample with data**:
+  `st_load.c` refuses one whose samples total fewer than eight bytes
+  (`smp_size < 8`), which is four words, because nothing else in a fifteen-sample
+  header says the file is a module at all. `fixtures_test` holds that rule."
   [{:keys [title orders patterns samples len restart]
     :or {title "fixture" orders [0] patterns [] samples [] len 1 restart 0}}]
   (let [sample-headers (into (vec (map sample-header-bytes samples))
@@ -266,11 +271,25 @@
                   (when f? [(bit-and 0xff (long (or fxt 0)))
                             (bit-and 0xff (long (or fxp 0)))])))))
 
+(def s3m-rows-per-pattern
+  "Scream Tracker's patterns are always sixty-four rows, whatever a fixture asks
+  for; `s3m-pattern` says why that has to be written down."
+  64)
+
 (defn s3m-pattern
   "A packed S3M pattern from rows of cells, each cell a map with a `:channel` and
-  any of `:note` `:ins` `:vol` `:fxt` `:fxp`. A row is ended by a `0` byte."
+  any of `:note` `:ins` `:vol` `:fxt` `:fxp`. A row is ended by a `0` byte.
+
+  A pattern is sixty-four rows, so a short one is padded with empty rows. That is
+  not decoration: `libxmp`'s S3M loader reads rows until it has sixty-four
+  whatever the length field says — a short pattern makes it read on into whatever
+  follows the pattern, and off the end of the file if nothing does, which makes
+  the module fail to load at all. A *longer* row list is left alone, so a test can
+  still show the parser stopping at sixty-four; and a test that wants exact bytes
+  (a truncated pattern, say) passes them as `{:bytes [...]}`."
   [rows]
-  (let [stream (vec (mapcat (fn [row]
+  (let [rows (into (vec rows) (repeat (max 0 (- s3m-rows-per-pattern (count rows))) []))
+        stream (vec (mapcat (fn [row]
                               (concat (mapcat (fn [cell] (s3m-event-bytes (:channel cell) cell))
                                               row)
                                       [0]))
@@ -322,7 +341,10 @@
   [{:keys [name orders patterns instruments chset default-pans
            flags version ffi gv is it mv uc dp]
     :or {name "" orders [] patterns [] instruments []
-         flags 0 version 0x1320 ffi 2 gv 64 is 6 it 125 mv 0x30 uc 0 dp 0
+         ;; `uc 16` is what Scream Tracker 3.20 itself writes, and it keeps the
+         ;; header out of the ModPlug/PlayerPRO fingerprints (`s3m_load.c` reads a
+         ;; header with `uc` and `dp` both zero as somebody else's).
+         flags 0 version 0x1320 ffi 2 gv 64 is 6 it 125 mv 0x30 uc 16 dp 0
          chset (s3m-chset 4)}}]
   (let [orders (vec orders)
         ordnum (count orders)

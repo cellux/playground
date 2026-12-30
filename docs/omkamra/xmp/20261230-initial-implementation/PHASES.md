@@ -272,7 +272,31 @@ model's stereo shape is D18; the parser's decisions are D19.
 
 ---
 
-## P12 — Module scanner
+## P12 — Module scanner (done)
+
+**Step 1, done.** `omkamra.xmp.flow` — `libxmp`'s `flow.c` (the pattern loop,
+jump and break handlers, and the resets a pattern change and a row end perform)
+as a pure state machine the scanner can thread. It is *not* shared with the
+engine, which is a compiled kernel; `D21` records that the semantics therefore
+exist twice and that P13 should choose between transcribing them again and
+following a scanned schedule. Verified by calling the real `flow.c` from a C
+driver and diffing ~70,000 states across four seeded scripts — which found a
+dropped `pbreak != 0` gate — with a golden script committed in `flow_test.clj`.
+
+**Step 0, done.** The loader facts the scanner cannot compute for itself are now
+on the model: `:flow-mode` (a keyword set — the pattern-loop, jump and break
+semantics `libxmp`'s `flow.c` reads, which P9–P11 had deferred as playback) and
+`:read-event-type`, with `header-version` 5 and a preset-mask test against
+`common.h`'s own numbers. See `D20`; the earlier decisions that deferred them are
+amended in place. MOD's CIA/VBlank timing detection is the one loader fact still
+missing, deliberately (the same decision records why it is bounded).
+
+**Done, with the plan's one departure.** `omkamra.xmp.scan` follows `scan.c` for
+sequence 0 and produces everything the plan asks for, but the flow semantics are
+resolved *once*, in the scanner, and handed to the player as a program of
+`[order row next]` steps (`D22`) rather than re-derived in the kernel's IR. On the
+24 real modules the durations and the walks match `libxmp` exactly (the DIARY has
+the recipe and the two defects it caught — one here, one in the IT parser).
 
 **Deliverables.** `omkamra.xmp.scan` (`.cljc`), sequence 0 only, following
 `libxmp/src/scan.c`: total duration/frames, loop order/row/time, per-order

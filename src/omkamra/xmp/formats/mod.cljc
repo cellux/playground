@@ -182,12 +182,14 @@
             (let [channels (+ (* 10 (- (long a) 0x30)) (- (long b) 0x30))]
               (when (<= 1 channels max-channels)
                 {:format :mod :tracker "FastTracker" :channels channels
-                 :quirks #{:protracker} :flags #{:amiga-mod-range}}))
+                 :quirks #{:protracker} :flags #{:amiga-mod-range}
+                 :read-event-type :ft2}))
             (and (digit? a) (= 0x43 b) (= 0x48 c) (= 0x4e d))
             (let [channels (- (long a) 0x30)]
               (when (<= 1 channels max-channels)
                 {:format :mod :tracker "FastTracker" :channels channels
-                 :quirks #{:protracker} :flags #{:amiga-mod-range}}))
+                 :quirks #{:protracker} :flags #{:amiga-mod-range}
+                 :read-event-type :ft2}))
             :else nil)))))
 
 ;; ---------------------------------------------------------------------------
@@ -323,6 +325,16 @@
               (module/pattern {:rows rows-per-pattern :channels channels :tracks tracks})))
           (range count))))
 
+(defn- read-event-type
+  "How `mod_load.c` chooses the event reading for a module: FastTracker's own
+  writers get FT2's, and so does any module wider than four channels whatever
+  wrote it — which is what gives a Startrekker `FLT8` its reading, and what
+  makes a six-channel `M.K.` (Mod's Grave) differ from a four-channel one."
+  [descriptor]
+  (if (> (long (:channels descriptor)) 4)
+    :ft2
+    (or (:read-event-type descriptor) :mod)))
+
 (defn- parse-tracker
   "The shared body of the MOD and Startrekker parsers."
   [buffer descriptor context]
@@ -390,6 +402,11 @@
       :global-volume 64
       :flags (or (:flags descriptor) #{})
       :quirks (:quirks descriptor)
+      ;; No MOD variant this parser reads selects a flow mode — the two that do
+      ;; upstream (Atari Octalyser and Digital Tracker) are formats it does not
+      ;; read — so every loop here is per-channel and no jump is delayed.
+      :flow-mode module/flow-generic
+      :read-event-type (read-event-type descriptor)
       :samples samples
       :instruments (module/instruments-for-samples samples subinstruments)
       :patterns patterns})))
@@ -569,6 +586,8 @@
       :global-volume 64
       :flags #{:amiga-mod-range}
       :quirks #{:no-bpm}
+      :flow-mode module/flow-generic
+      :read-event-type :mod
       :samples samples
       :instruments (module/instruments-for-samples samples subinstruments)
       :patterns patterns-models})))

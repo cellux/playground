@@ -350,10 +350,7 @@
   claims 2.00 while the file is really its own older layout, and the correction
   is what tells the two apart — and what the version a player shows has to
   agree with. The third value says the file needs ModPlug's pre-amp, which
-  scales the master volume down by the channel count.
-
-  `flow-mode` is deliberately not decided here: it is playback, and belongs with
-  the engine (P13/P16), exactly as with S3M's."
+  scales the master volume down by the channel count."
   [header pat-before-samples? sample-mode?]
   (let [{:keys [cwt cmwt flags special hilite-min hilite-maj ordnum insnum patnum
                 gv mv is sep pwd msglen msgofs rsvd]} header
@@ -408,6 +405,31 @@
                             "." (two-digit cwt))
                    (str "unknown (" (common/zero-padded cwt 4) ")"))]
         (conj (version-name name cmwt) false)))))
+
+(defn- flow-mode
+  "The pattern-loop semantics the file was written for — `it_load.c`'s
+  `FLOW_MODE_*` selection, which is what decides where an `E6x` loop returns to.
+
+  Impulse Tracker's own files follow their version: 2.10 and later advance a
+  loop's target the way Scream Tracker does, 2.00 delays a break after a loop
+  jump, and the 1.0x files treat loops as global. ModPlug's are the exception
+  that makes this share `identify-tracker`'s fingerprints rather than repeat
+  them: the files it flags for its pre-amp are exactly the ones it wrote, and
+  those follow ModPlug's own flow mode whatever their version field claims.
+
+  The version ladder is deliberately inside the `0x01`/`0x02` branch, as in the
+  C: a file whose tracker major is `0x00` (unmo3), `0x1xxx` (Schism), `0x5xxx`
+  (OpenMPT) or `0x6xxx` (BeRoTracker) keeps 2.10's semantics however old the
+  version it reports."
+  [cwt mpt-116?]
+  (let [cwt (long cwt)
+        it-file? (contains? #{0x01 0x02} (bit-shift-right cwt 8))]
+    (cond
+      mpt-116? module/flow-mpt-116
+      (and it-file? (< cwt 0x104)) module/flow-it-100
+      (and it-file? (< cwt 0x200)) module/flow-it-104
+      (and it-file? (< cwt 0x210)) module/flow-it-200
+      :else module/flow-it-210)))
 
 ;; ---------------------------------------------------------------------------
 ;; Channels
@@ -582,16 +604,28 @@
     (when (> end (bytes/byte-count buffer))
       (bytes/fail! context "a pattern's events run past the end of the file"
                    {:xmp/error :truncated :pattern pointer :length length}))
+    ;; A row-major grid, because a row is what an event belongs to: a zero byte
+    ;; ends a row, and a channel with nothing to say on a row must keep that row
+    ;; *empty* rather than pull its next event up into it. (This is the one thing
+    ;; a per-channel list of events cannot express, and getting it wrong
+    ;; compresses every sparse channel onto the top rows — which sounds like
+    ;; nothing until a scan reads a position jump off the wrong row.)
     (let [masks (long-array 64)
           last-fxp (long-array 64)
           last-events (object-array 64)
-          tracks (vec (repeatedly channels #(transient [])))]
-      (loop [row 0 position start tracks tracks]
+          cells (transient (vec (repeat (* rows channels) module/no-event)))
+          finish (fn []
+                   (let [grid (persistent! cells)]
+                     (mapv (fn [channel]
+                             (mapv (fn [row] (nth grid (+ (* row channels) channel)))
+                                   (range rows)))
+                           (range channels))))]
+      (loop [row 0 position start cells cells]
         (if (or (>= row rows) (>= position end))
-          (mapv persistent! tracks)
+          (finish)
           (let [b (long (bytes/byte-at buffer position))]
             (if (zero? b)
-              (recur (inc row) (inc position) tracks)
+              (recur (inc row) (inc position) cells)
               (let [channel (bit-and (dec b) 63)
                     [mask position] (if (pos? (bit-and b 0x80))
                                       (if (< (inc position) end)
@@ -600,20 +634,20 @@
                                         [nil nil])
                                       [(aget masks channel) (inc position)])]
                 (if (nil? mask)
-                  (mapv persistent! tracks)
+                  (finish)
                   (do
                     (aset masks channel mask)
                     (let [result (decode-event buffer position end channel mask
                                                (aget last-fxp channel) last-events
                                                new-effects?)]
                       (if (nil? result)
-                        (mapv persistent! tracks)
+                        (finish)
                         (let [[event position recalled] result
                               _ (aset last-fxp channel (long recalled))
-                              tracks (if (< channel channels)
-                                       (update tracks channel conj! event)
-                                       tracks)]
-                          (recur row position tracks))))))))))))))
+                              cells (if (< channel channels)
+                                      (assoc! cells (+ (* row channels) channel) event)
+                                      cells)]
+                          (recur row position cells))))))))))))))
 
 (defn- read-pattern
   "One pattern as `{:rows :tracks}`."
@@ -1083,6 +1117,8 @@
                    (not sample-mode?) (conj :instrument-mode)
                    (pos? (bit-and flag-stereo (long flags))) (conj :stereo))
           :quirks (it-quirks flags sample-mode? new-effects?)
+          :flow-mode (flow-mode (:cwt header) mpt-116?)
+          :read-event-type :it
           :samples samples
           :instruments instruments
           :patterns (read-patterns buffer pattern-pointers patnum channels

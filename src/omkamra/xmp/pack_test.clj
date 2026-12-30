@@ -18,6 +18,8 @@
     :orders [0 1 module/order-end]
     :flags #{:linear-frequency :instrument-mode}
     :quirks #{:ft2-env :marker}
+    :flow-mode #{:jump-no-row-set}
+    :read-event-type :ft2
     :patterns [{:rows 2 :events [(module/event {:note 49 :ins 1 :vol 64})
                                  (module/event {:note 50 :ins 1 :vol 32})
                                  (module/event {:note 51 :fxt 0xc :fxp 0x40})
@@ -44,6 +46,10 @@
         header (pack/header packed)]
     (is (= 4 (:format header)) "the XM format id")
     (is (= (module/quirk-mask #{:ft2-env :marker}) (:quirks header)))
+    (is (= (module/flow-mode-mask #{:jump-no-row-set}) (:flow-mode header))
+        "the flow mode goes over as the mask its keyword set names")
+    (is (= 1 (:read-event-type header))
+        "the index into `module/event-types`, not the keyword — FT2 is 1")
     (is (= (module/flag-mask #{:linear-frequency :instrument-mode}) (:flags header)))
     (is (= 6 (:initial-speed header)))
     (is (= 125 (:initial-bpm header)))

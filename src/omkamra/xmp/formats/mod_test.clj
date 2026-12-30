@@ -104,6 +104,26 @@
         (is (= (module/event {:note 49 :ins 1})
                (get-in module [:patterns 0 :tracks 0 0])))))))
 
+(deftest a-module-wider-than-four-channels-reads-events-fasttrackers-way
+  ;; `mod_load.c` gives FastTracker's own writers FT2's event reading, and so
+  ;; does any module wider than four channels whatever wrote it — which is what
+  ;; tells an eight-channel Startrekker `FLT8` from a four-channel `FLT4`, and a
+  ;; six-channel `M.K.` (Mod's Grave) from a four-channel one.
+  (let [parse-magic (fn [magic]
+                      (mod/parse (fx/mod-file {:magic magic :orders [0] :len 1
+                                               :patterns
+                                               [(assoc (empty-rows)
+                                                       0 [{:period 856 :ins 1}])]})))]
+    (is (= :mod (:read-event-type (parse-magic "M.K."))))
+    (is (= :mod (:read-event-type (parse-magic "FLT4"))))
+    (is (= :ft2 (:read-event-type (parse-magic "FLT8"))))
+    (is (= :ft2 (:read-event-type (parse-magic "6CHN"))))
+    (is (= :ft2 (:read-event-type (parse-magic "4CHN")))
+        "a narrow magic of FastTracker's own is still FastTracker's reading")
+    (doseq [magic ["M.K." "FLT8" "6CHN"]]
+      (is (= module/flow-generic (:flow-mode (parse-magic magic)))
+          "no MOD variant this parser reads selects a flow mode"))))
+
 (deftest an-flt8-order-table-counts-paired-blocks
   ;; A real pattern is two 4-channel blocks, and the order table counts blocks,
   ;; so `order 2` is pattern 1. The parser rewrites the table and reads the
@@ -157,7 +177,10 @@
           "the looped part, signed")
       (is (= 0 (:loop-start sample)))
       (is (= 4 (:loop-end sample)))
-      (is (= #{:loop} (:flags sample))))))
+      (is (= #{:loop} (:flags sample))))
+    (is (= :mod (:read-event-type module))
+        "Soundtracker is the original four-channel case")
+    (is (= module/flow-generic (:flow-mode module)))))
 
 (deftest the-period-to-note-table-is-fixed
   (is (= 0 (mod/period->note 0)))

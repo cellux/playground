@@ -484,6 +484,13 @@ guessed at in a parser; `:tracker-version` is carried precisely so that phase ca
 derive it without re-reading the file. The tracker *name* and the `:st3-bugs`
 quirk it implies are computed now, because those are quirks the effect code uses.
 
+**Amended in P12.** That reasoning is wrong, and P12 is where it was found out:
+`flow_mode` *is* a file fact, and it had to be recorded here rather than derived
+by the engine. It is not merely engine behaviour because it is the pattern-loop,
+jump and break *semantics* — `libxmp`'s `flow.c` reads exactly these bits, and
+the scanner calls those same handlers, so "where does an `E6x` loop return to"
+is a question the scanner asks before the engine ever runs. See D20.
+
 Also out of scope, as in P8: the Soundtracker subtype's effect conversions and
 Startrekker's AM-synth companion data.
 
@@ -617,6 +624,11 @@ pass, which names a tracker “ModPlug Tracker 1.16” and selects `FLOW_MODE_MP
 — are not read. They select engine behaviour, so they belong with the engine
 (P13/P16), as with S3M's `flow_mode`; and the mix volume they set is the base,
 unity, which is the model's default anyway.
+
+**Amended in P12.** The flow mode half of that is wrong (see D20): the chunks are
+still not read, but the mode they select is a file fact. A `ModPlug Tracker 1.16`
+XM is now the one file whose flow mode this parser cannot yet state — every other
+XM writer's is decided from the name in the header.
 
 ## D18 — a stereo sample is interleaved values, and every index into it is a frame (P11)
 
@@ -763,8 +775,10 @@ adjustments changes the result, so they are in `libxmp`'s order.
 ModPlug's header claims are corrected (`cmwt 0x0200` with `cwt 0x0217` is a 1.16
 file, and its instrument layout is the modern one), that correction is what
 `:tracker-version` and `:type` report, and the file's master volume is scaled down
-by its channel count when it is one of those. `flow-mode` is deliberately not
-decided: it is playback, and belongs with the engine (P13/P16), as with S3M's.
+by its channel count when it is one of those. `flow-mode` is decided here too —
+the version ladder, and ModPlug's own modes through the same fingerprints (D20).
+The earlier note in this entry said it was playback and belonged with the engine;
+that was wrong, and P12 corrected it.
 
 ### Samples and what is refused
 
@@ -786,3 +800,189 @@ playback data) and the MIDI macro table. The macros are a real if narrow gap —
 `Zxx` and `SFx` translate to `FX_MACRO`/`FX_MACRO_SET` codes whose effect the
 engine cannot yet apply — and they belong with the engine, so they are recorded
 in the HANDOFF rather than half-implemented here.
+
+## D20 — flow mode and event type are file facts, and the loader decides them (P12 step 0)
+
+P9, P10 and P11 each recorded the same judgement: that `flow_mode` "selects
+engine behaviour, so it belongs with the engine", to be derived in P13/P16 from
+the `:tracker-version` the parsers were careful to keep. D15, D17 and D19 all say
+it. Reading the reference to plan P12 showed it to be wrong twice over.
+
+**It is not only engine behaviour.** In `libxmp`, flow mode *is* the semantics of
+pattern loops, jumps and breaks: `flow.c`'s `libxmp_process_pattern_loop`,
+`_jump` and `_break` branch on exactly these bits — `FLOW_LOOP_GLOBAL_TARGET` and
+`_COUNT` make S3M's loops global where MOD's are per-channel, `_END_ADVANCES`
+decides where a finished loop leaves its target, `_UNSET_BREAK`/`_DELAY_BREAK`
+decide whether a break on the same row survives a loop jump, and
+`FLOW_JUMP_NO_ROW_SET` decides whether a jump resets the break row. P12's scanner
+*calls those handlers*, because a duration is the sum of where the loops went.
+
+**And it is not derivable from the version alone.** `s3m_load.c` picks two
+different modes from one version field — an S3M claiming 3.20 or later is 3.21's
+mode, and one claiming less than 3.03 is 3.01's — and the test that decides is a
+fingerprint spread across the whole header, not the version. Impulse Tracker's
+ladder turns on `cwt`, but only inside its `0x01`/`0x02` tracker-major branch:
+unmo3, Schism, OpenMPT and BeRoTracker files keep 2.10's loops whatever version
+they report. A reader of `:tracker-version` alone would get *some* of this right
+by luck and none of it by construction. These are loader decisions, and the
+loader is the parser.
+
+### The shape
+
+`module/flow-modes` is a keyword per bit, like `quirks`, with the presets our four
+formats select named as `libxmp` names them — `flow-generic`, `flow-st3-301`,
+`flow-st3-321`, `flow-it-100`, `flow-it-104`, `flow-it-200`, `flow-it-210`,
+`flow-mpt-116`, `flow-orpheus`. Upstream's other modes (Liquid, Octalyser, DTM,
+ST2) are for trackers this player does not read. `:flow-mode` is a *set* of those
+keywords, `flow-mode-mask` packs it into the header, and `module/unbit-mask` is
+the inverse a packed-region consumer needs — masks are what the scanner and the
+engine actually read.
+
+`module/event-types` is `[:mod :ft2 :st3 :it :med]`, and the module carries
+`:read-event-type`. The scanner asks it one question (`scan.c`'s S3M rule for
+`EEx`), but it is the same kind of fact and belongs in the same place; MOD's
+variants genuinely differ, with anything wider than four channels read
+FastTracker's way.
+
+`pack/header-version` is **5**; the header gained `:flow-mode` and
+`:read-event-type` beside `:quirks`. A test checks each preset's mask against the
+number `common.h`'s macro evaluates to, because a keyword in the wrong bit would
+give the scanner a plausible duration for the wrong loop rather than an error —
+and it caught one, an off-by-one in the unused-bit run that put every jump bit a
+position low.
+
+### Reversal, not deletion
+
+The four places that recorded the old judgement are amended in place rather than
+rewritten, and the DIARY keeps its original entries: a decision record that
+silently changes its mind is worth nothing. What the reversal cost is that the
+parsers now own a fact P9–P11 believed they did not.
+
+### The one loader fact still missing: MOD's timing detection
+
+`mod_load.c` sets `needs_timing_detection = 1` for a plain ProTracker `M.K.` or
+`M!K!`, then scans every pattern's effects to decide `QUIRK_NOBPM` and
+`compare_vblank` — the CIA-versus-VBlank timing heuristic, whose *effect* is that
+`libxmp_scan_sequences` scans twice for a module of eight minutes or longer and
+keeps the shorter time. This is deliberately still not implemented, because it is
+the one place where the effect is bounded and knowable:
+
+* `QUIRK_NOBPM` is read in exactly one place, the `FX_SPEED` handler, so its
+  heuristic branch — which fires only when a file's *only* high `Fxx` sit in its
+  last two orders — can change a scan only for such a file;
+* `compare_vblank` runs a second scan only for a module of 480000 ms or more.
+
+So neither can move a checkpoint for a module shorter than eight minutes that uses
+a tempo anywhere but its tail. Both are recorded in the HANDOFF, and both belong
+in `mod.cljc` when they are done, because that is where the loader decides them.
+
+## D21 — the flow semantics exist twice, and the second one is the kernel's (P12 step 1)
+
+`omkamra.xmp.flow` is a transcription of `libxmp/src/flow.c`: the pattern loop,
+jump and break state machine, with the four handlers the scanner calls and the
+two resets a pattern change and a row end perform.
+
+It is **not** shared with the player, and cannot be. The scanner is `.cljc` and
+runs on the page — that is the point of it, since a module's duration and seek
+checkpoints have to be known in the browser before anything plays. The engine is
+a compiled `omkamra.dsp` kernel in JS and Wasm, and the plan puts the *sequencer*
+in it. So P13 will transcribe the same 140 lines a second time, in the IR, and
+the two copies have to agree about where a file's loops go. If they do not, a
+seek lands somewhere the engine will never be, which is a class of bug that shows
+up as "the seek bar is a little off" and is very hard to trace back.
+
+Two things make that acceptable rather than sloppy:
+
+* both are transcriptions of the *same* code, and that code is small;
+* this copy is checked against the original. `flow.c` compiles and runs on its
+  own — its only dependencies are three fields of `context_data` and a
+  `flow_control` — so a driver can call the real handlers and print the real
+  state, and `flow_test.clj` embeds the result as a golden script. That is how
+  the first version of this port was caught clearing a pending jump on a loop
+  jump with nothing pending, which no reading of the code had caught. The recipe
+  and the seeds are in the DIARY.
+
+**P13 should make the second copy a decision rather than a default.** The kernel
+genuinely could avoid the duplication: the traversal is a deterministic function
+of the module, so the scanner could pack, per order and row, where execution goes
+next, and the kernel would follow that instead of re-deriving it. That is a real
+option and it trades a runtime branch for a packed table. What D21 records is
+that *not* choosing it means two transcriptions of `flow.c` that have to be kept
+in step — so whichever P13 does, it should be because it was decided.
+
+**Decided in P12: the second option.** See D22. `omkamra.xmp.scan` records the
+walk as a program of `[order row next]` steps and the kernel follows it, so there
+is one implementation of the flow semantics and it is `omkamra.xmp.flow`.
+
+## D22 — the flow semantics live once, and the scanner hands the player a program (P12)
+
+D21 recorded that the flow semantics would otherwise exist twice — once in
+`omkamra.xmp.flow` for the scanner, once in the kernel's IR for the player — and
+that P13 should choose between transcribing `flow.c` again and having the kernel
+follow a schedule the scanner packs. **The choice is the second one.** There is
+one implementation of the flow semantics, and the player does not get a copy.
+
+So `omkamra.xmp.scan` walks the module exactly as a player would, through
+`omkamra.xmp.flow`, and records what it did as a *program*: a list of
+`[order row next]` steps (`step-fields`), where `next` is the index of the step to
+play after this one. A kernel's whole sequencer is `step = program[step]` — four
+integers of work per row, and no branching on a module's contents, which is
+exactly the property a compiled kernel needs and the reason this design is worth
+its cost.
+
+Two things about the program are worth stating precisely, because they are what
+make it *equivalent* to a player rather than an approximation of one:
+
+* **A row visited twice is two steps.** Where a row goes next depends on how it
+  was reached — a pattern loop's second pass is not its first — so the walk
+  records visits, not positions.
+* **The walk is closed into a cycle where the module closes it.** The scan stops
+  where `libxmp` stops *scanning* (on a row already visited outside a loop, or on
+  an end marker), and the last step points at the step the module returns to. So
+  a player following the program loops forever, as `libxmp`'s player does,
+  without re-reading an effect to decide it.
+
+### The scan answers to the reference, and was checked against it
+
+Everything else here was verified against `libxmp` by reading it. The scan is the
+biggest piece of arithmetic in the project, so it was verified against `libxmp`
+by *running* it: `cmake` a build of the checkout, and a small C program loads each
+module, reports `seq_data[0].duration`, and then plays it recording every
+(position, row) it visits. On the 24 modules in the gitignored `test-modules/`,
+this scanner now agrees with `libxmp` on **every duration, exactly**, and produces
+**exactly the walk the player takes** — 4032 steps for one module, 17958 for
+another, identical in every position.
+
+That comparison found two real defects, and both were in code that already had
+passing tests:
+
+* **in the scanner**: all three tempo handlers folded the rows counted so far into
+  frames *after* converting them to time, so the rows since the last tempo change
+  were dropped — every module with a tempo change mid-file came out short (the
+  worst by two minutes);
+* **in the Impulse Tracker parser** (P11, and not the scanner's fault at all): its
+  pattern reader collected each channel's events into a list instead of a row, so
+  a channel with nothing to say on a row had its next event pulled up into it.
+  Every IT module's events were on the wrong rows. 142 tests did not notice,
+  because a fixture that puts an event on every row cannot tell the two apart.
+
+It also gave the scanner's tests a reference to bake in: the durations and step
+programs in `scan_test.clj` are `libxmp`'s, from fixtures written to files and
+handed to the same program.
+
+### What the program does not carry
+
+`:program` is control flow. A row's *length* is not in it, because a player
+processing a row's effects already computes that — speed, tempo and their slides
+are effects like any other, and the player has to apply them anyway.
+`scan/duration-frames` is the one piece of arithmetic the scan cannot do, because
+a module has no sample rate.
+
+And a guard: `scan.c` stops a walk that a broken module would otherwise send round
+for ever (a pattern looping within itself, a row visited 256 times). `libxmp`'s
+*player* does not stop — it keeps going, and the module plays wrong but it plays.
+Our program therefore ends where the scan gave up, and `:stopped` says which guard
+it was, so the UI can say "this module does not scan cleanly" rather than a
+listener hearing it stop. That is the one place the program is not the player, it
+is documented rather than hidden, and D21's worry was about exactly this kind of
+divergence.

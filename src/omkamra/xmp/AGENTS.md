@@ -37,7 +37,11 @@ namespaces when necessary.
   volume, pan, transpose and finetune even for a format with no instrument layer
   (see `D16`). A sample's indices are all in **frames**; a `:stereo` sample's
   `:data` is interleaved and twice as long, and `module/channels` is the only
-  place that flag is read (see `D18`).
+  place that flag is read (see `D18`). Two fields are the *loader's* answers
+  rather than the format's: `:flow-mode` (the set of pattern-loop, jump and break
+  bits an `E6x`/`Bxx`/`Dxx` follows) and `:read-event-type`, both decided from the
+  tracker version or fingerprint a parser has in hand because neither the engine
+  nor the scanner can derive them (see `D20`).
 - `omkamra.xmp.pack` — the flat `:i32`/`:i16` regions the playback kernel reads,
   with their field order, strides and the PCM pool's guard frames; also the
   accessors the pre-scanner and the tests read those regions back with.
@@ -62,6 +66,14 @@ namespaces when necessary.
 - `omkamra.xmp.formats.itsex` — Impulse Tracker's IT214/IT215 compressed-sample
   code, and the reason it has a golden test: it is the one piece of the parsers
   whose specification is only the trackers' own source (`D19`).
+- `omkamra.xmp.flow` — pattern flow: `pattern-loop`, `pattern-jump`,
+  `pattern-break`, `end-row` and the two resets, as pure functions over a state
+  map. This is where `libxmp`'s flow-mode bits become behaviour, and the reason
+  the bits are on the model at all (see `D20`/`D21`).
+- `omkamra.xmp.scan` — the pre-scanner: total duration, the module's loop point,
+  a per-order checkpoint table and the **program** a player follows
+  (`step-fields`), so the kernel needs no flow logic of its own (`D22`). Reads a
+  packed module.
 - `omkamra.xmp.tests` — the JVM test entrypoint (`run-jvm`);
   `omkamra.xmp.tests.fixtures` assembles synthetic files byte by byte for it.
 - `omkamra.xmp` — the browser page (ClojureScript), served at `/omkamra/xmp`.
@@ -90,8 +102,10 @@ for how to fetch some).
   (the MOD family: byte order, period→note, how an order table becomes the
   played sequence, sample truncation), `D15` (S3M: the file layout, the effect
   translation, dropped AdLib channels, and the model fields a parser may need to
-  *add* rather than drop), `D16`/`D17` (the model's single-valued shape, and XM)
-  and `D18`/`D19` (how a stereo sample is stored, and IT) before adding a parser.
+  *add* rather than drop), `D16`/`D17` (the model's single-valued shape, and XM),
+  `D18`/`D19` (how a stereo sample is stored, and IT) and `D20` (flow mode and
+  event type, which the *loader* decides — do not leave them for the engine)
+  before adding a parser.
 - A sample's bytes become pool values only in `omkamra.xmp.formats.pcm`, and a
   *stereo* sample is two whole channels the model keeps interleaved: `:length`
   and every loop are in frames while `:data` is twice that long (`D18`). A

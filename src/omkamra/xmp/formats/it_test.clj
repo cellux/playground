@@ -178,6 +178,36 @@
       (is (not (contains? (:quirks module) :reset-channel)))
       (is (not (contains? (:flags module) :instrument-mode))))))
 
+(deftest it-version-selects-a-flow-mode
+  ;; The version says which loop semantics the file was written for, which the
+  ;; scanner needs and the engine's flow handlers read. The pre-2.00 modes are
+  ;; only reachable for a *sample-only* file, because a file of the same version
+  ;; with an instrument layer uses a layout this parser refuses.
+  (let [flow (fn [cwt cmwt]
+               (:flow-mode (it/parse (fixtures/it-file
+                                      {:cwt cwt :cmwt cmwt :flags 0x0d
+                                       :orders [0] :patterns [[]]}))))
+        sample-flow (fn [cwt]
+                      (:flow-mode (it/parse (fixtures/it-file
+                                             {:cwt cwt :cmwt cwt :flags 0x09
+                                              :orders [0] :patterns [[]]
+                                              :samples [{:length 4 :data [0 0 0 0]}]}))))]
+    (is (= module/flow-it-210 (flow 0x0217 0x0214)) "2.14 and later")
+    (is (= module/flow-it-200 (sample-flow 0x0205))
+        "2.00–2.09 delays a break after a loop jump, but not a jump")
+    (is (= module/flow-it-104 (sample-flow 0x0110)) "1.04–1.15 loops per-channel")
+    (is (= module/flow-it-100 (sample-flow 0x0102)) "before 1.04 loops were global")
+    (is (= module/flow-it-210 (flow 0x5000 0x0214))
+        "a tracker major of 5 (OpenMPT) keeps 2.10's loops however old it says")
+    (is (not (contains? (flow 0x0217 0x0214) :loop-pattern-reset))
+        "Impulse Tracker never resets a loop target on a pattern change")
+    (is (= :it (:read-event-type (it/parse (fixtures/it-file {:orders [0]
+                                                              :patterns [[]]})))))
+    (testing "ModPlug's own files, which its pre-amp flag also identifies"
+      (is (= module/flow-mpt-116 (flow 0x0217 0x0200))
+          "a 2.00 header claiming cwt 2.17 is ModPlug 1.16")
+      (is (= module/flow-mpt-116 (flow 0x0888 0x0214)) "and OpenMPT 1.17 is"))))
+
 (deftest it-channels
   (testing "only the channels the patterns use are kept"
     (let [module (it/parse (fixtures/it-file {:cmwt 0x0214
@@ -508,6 +538,28 @@
 (defn- event-field
   [cell field]
   (nth (event-of cell) (module/field-index module/event-fields field)))
+
+(deftest a-channels-events-keep-the-rows-they-were-stored-on
+  ;; An IT pattern stores a row's events and then a zero byte to end the row, so
+  ;; a channel with nothing to say on a row must leave that row *empty*. Reading
+  ;; a channel's events as a list instead pulls its next event up into the row
+  ;; below, which compresses a sparse track onto the top rows — invisible in a
+  ;; dense fixture, and then a position jump is read off the wrong row and every
+  ;; duration and loop point after it is wrong.
+  (let [pattern (parsed-pattern [[{:channel 0 :note 49} {:channel 1 :ins 3}]
+                                 []
+                                 []
+                                 [{:channel 1 :note 61}]
+                                 []
+                                 [{:channel 0 :note 73}]])]
+    (is (= 6 (:rows pattern)))
+    (is (= [49 0 0 0 0 73]
+           (mapv (fn [row] (pattern-field pattern 0 row :note)) (range 6)))
+        "channel 0's first event is on row 0 and its second on row 5, not row 1")
+    (is (= [0 0 0 61 0 0]
+           (mapv (fn [row] (pattern-field pattern 1 row :note)) (range 6)))
+        "and channel 1's rows interleave differently again")
+    (is (= 3 (pattern-field pattern 1 0 :ins)))))
 
 (deftest it-notes
   (is (= 49 (pattern-field (pattern-of [{:channel 0 :note 49}]) 0 0 :note)))

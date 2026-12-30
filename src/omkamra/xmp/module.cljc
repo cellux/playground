@@ -97,6 +97,18 @@
             0
             keywords)))
 
+(defn unbit-mask
+  "The keyword set for `mask`, according to the ordered vector that names each
+  bit — the inverse of `bit-mask`, for a consumer reading a packed region rather
+  than producing one."
+  [ordered mask]
+  (reduce-kv (fn [keywords bit keyword]
+               (if (and keyword (pos? (bit-and (long mask) (bit-shift-left 1 bit))))
+                 (conj keywords keyword)
+                 keywords))
+             #{}
+             ordered))
+
 (defn quirk-mask
   "The 31-bit mask for a set of quirk keywords."
   [quirk-set]
@@ -114,6 +126,107 @@
 (def it-quirks
   #{:s3m-loop :fine-fx :vib-in-all :env-fade :it-vol-por :keyoff-fade
     :virtual :filter :reset-channel :ignore-stray-por :s3m-retrig :marker})
+
+(def flow-modes
+  "The flow-mode bits, in `libxmp`'s bit order (`FLOW_*` in
+  `libxmp/src/common.h`), as a keyword per bit: the pattern-loop, pattern-jump
+  and pattern-break behaviour a *loader* chooses from the tracker that wrote the
+  file.
+
+  These are file facts rather than playback policy, which is why a parser assigns
+  them the way the loader does. `:loop-pattern-reset` decides whether an `E6x`
+  loop target survives a pattern change, and the rest decide where a loop returns
+  to and whether a jump or a break still happens after one — which is exactly
+  what both the scanner's duration and the engine's flow handlers compute, so
+  getting them from the format name instead of the file would be a guess.
+
+  Bits 14–27 are unused (upstream's `FLOW_LOOP_TICK_0_JUMP` is commented out) and
+  bit 31 stays zero: the kernel stores the mask in a signed 32-bit `:int`."
+  [:loop-global-target  ; 0  one loop target for every channel
+   :loop-global-count   ; 1  one loop count for every channel
+   :loop-end-advances   ; 2  a finished loop advances its target past E6x
+   :loop-end-cancels    ; 3  a finished loop cancels the row's other jumps
+   :loop-pattern-reset  ; 4  a pattern change resets target and count
+   :loop-init-samerow   ; 5  E6x with no E60 sets the target to its own row
+   :loop-first-effect   ; 6  only the first E60/E6x in a row counts
+   :loop-one-at-a-time  ; 7  E6x starts only if no other channel is looping
+   :loop-ignore-target  ; 8  E60 is ignored while a count is running
+   :loop-delay-break    ; 9  a loop jump suppresses a later Dxx on the row
+   :loop-delay-jump     ; 10 …a later Bxx
+   :loop-unset-break    ; 11 a loop jump cancels an earlier Dxx on the row
+   :loop-unset-jump     ; 12 …an earlier Bxx
+   :loop-shared-break   ; 13 a loop jump overwrites an earlier Dxx's row
+   nil                  ; 14
+   nil nil nil nil nil nil nil nil nil nil nil nil nil ; 15–27
+   :jump-then-break     ; 28 a Bxx jumps, then a Dxx breaks
+   :jump-queued         ; 29 a jump queues until the pattern ends
+   :jump-no-row-set])   ; 30 a jump does not reset the break row to 0
+
+(defn flow-mode-mask
+  "The 31-bit mask for a set of flow-mode keywords."
+  [flow-set]
+  (bit-mask flow-modes flow-set))
+
+;; The presets our four formats actually select, named as `libxmp` names them.
+;; Upstream has more (Orpheus, Liquid, Octalyser, DTM, ST2, …) for trackers this
+;; player does not read. `flow-mode-presets-match-libxmp` in `module_test`
+;; checks each mask against the number the C macro evaluates to.
+
+(def flow-generic
+  "No flow quirks at all (`FLOW_MODE_GENERIC`): what an unidentified or
+  ProTracker-era module gets, so every loop is per-channel and no jump is
+  delayed."
+  #{})
+
+(def flow-st3-301
+  "Scream Tracker 3.00/3.01 (`FLOW_MODE_ST3_301`)."
+  #{:loop-global-target :loop-global-count :loop-pattern-reset
+    :loop-end-advances :loop-init-samerow :jump-no-row-set})
+
+(def flow-st3-321
+  "Scream Tracker 3.20 and later (`FLOW_MODE_ST3_321`), the S3M default."
+  #{:loop-global-target :loop-global-count :loop-pattern-reset
+    :loop-end-advances :loop-delay-break :loop-delay-jump
+    :loop-unset-break :loop-unset-jump :jump-no-row-set})
+
+(def flow-it-100
+  "Impulse Tracker before 1.04 (`FLOW_MODE_IT_100`): loops were global."
+  #{:loop-global-target :loop-global-count :loop-unset-break
+    :loop-unset-jump :jump-no-row-set})
+
+(def flow-it-104
+  "Impulse Tracker 1.04–1.15 (`FLOW_MODE_IT_104`)."
+  #{:loop-unset-break :loop-unset-jump :jump-no-row-set})
+
+(def flow-it-200
+  "Impulse Tracker 2.00–2.09 (`FLOW_MODE_IT_200`): a loop jump delays a
+  following break, but not a following pattern jump."
+  (conj flow-it-104 :loop-delay-break))
+
+(def flow-it-210
+  "Impulse Tracker 2.10 and later (`FLOW_MODE_IT_210`), the IT default: IT
+  2.10 reintroduced ST3's loop-target advancement."
+  (conj flow-it-200 :loop-end-advances))
+
+(def flow-mpt-116
+  "ModPlug Tracker 1.16 and early OpenMPT (`FLOW_MODE_MPT_116`), which several
+  S3M, XM and IT files announce by fingerprint rather than by version."
+  #{:loop-one-at-a-time :loop-delay-break :loop-delay-jump :loop-unset-break
+    :loop-unset-jump :jump-no-row-set})
+
+(def flow-orpheus
+  "Imago Orpheus (`FLOW_MODE_ORPHEUS`), which writes S3M files whose version
+  field says 2.xx. Its pattern jump does not reset a loop target, but every
+  other pattern change does."
+  #{:loop-pattern-reset :loop-shared-break :loop-unset-break :jump-then-break})
+
+(def event-types
+  "The event-reading behaviour a loader selects (`READ_EVENT_*`): how a note and
+  effect column are interpreted, and the question the engine asks when a format's
+  effect conventions differ. Kept in `libxmp`'s order because the packed header
+  stores the index, including `:med`, which is a tracker this player does not
+  read."
+  [:mod :ft2 :st3 :it :med])
 
 (def flags
   "Module-level playback flags, packed into the header's flag word. These are
@@ -326,6 +439,14 @@
                                     :vib-in-all :vib-inverse :pre-env :it-old-fx
                                     :s3m-retrig :ft2-env :ft2-bugs :marker :no-bpm
                                     :arpeggio-mem :reset-channel]]]
+   [:flow-mode {:optional true}
+    [:set [:enum :loop-global-target :loop-global-count :loop-end-advances
+           :loop-end-cancels :loop-pattern-reset :loop-init-samerow
+           :loop-first-effect :loop-one-at-a-time :loop-ignore-target
+           :loop-delay-break :loop-delay-jump :loop-unset-break
+           :loop-unset-jump :loop-shared-break :jump-then-break :jump-queued
+           :jump-no-row-set]]]
+   [:read-event-type {:optional true} [:enum :mod :ft2 :st3 :it :med]]
    [:instruments {:optional true} [:vector Instrument]]
    [:samples {:optional true} [:vector Sample]]
    [:patterns [:vector Pattern]]])
@@ -503,7 +624,8 @@
     (merge {:name "" :type "" :tracker-version 0 :master-volume 48
             :restart 0 :initial-speed 6 :initial-bpm 125
             :global-volume 64 :global-volume-base 64
-            :flags #{} :quirks #{} :instruments [] :samples []}
+            :flags #{} :quirks #{} :flow-mode flow-generic
+            :read-event-type :mod :instruments [] :samples []}
            fields
            {:orders (vec (:orders fields))
             :channels channels

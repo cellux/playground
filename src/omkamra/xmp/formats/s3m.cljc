@@ -271,11 +271,15 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- tracker
-  "The tracker that wrote `header`, and the quirks its writing implies.
+  "The tracker that wrote `header`, the quirks its writing implies, and the
+  flow mode its loops follow.
 
   This is `s3m_load.c`'s chain of version tests. It matters beyond the name a
   player shows: `Scream Tracker`'s own writer (and OpenMPT's, which copies it)
-  has the `QUIRK_ST3BUGS` behaviour the effect code has to reproduce."
+  has the `QUIRK_ST3BUGS` behaviour the effect code has to reproduce, and the
+  version says which *loop* semantics the file was written for — a Scream
+  Tracker 3.01 file returns an `E6x` loop somewhere else than a 3.21 one, and an
+  Imago Orpheus or Impulse Tracker file somewhere else again."
   [header]
   (let [{:keys [version flags ordnum special uc dp gv mv reserved2]} header
         version (long version)
@@ -283,43 +287,55 @@
         minor (bit-and 0xff version)
         digit (bit-shift-right (bit-and 0x0f00 version) 8)
         low (bit-or (long (first reserved2)) (bit-shift-left (long (second reserved2)) 8))
-        text (fn [name] [name #{}])
-        buggy (fn [name] [name #{:st3-bugs}])
+        text (fn [name] {:type name :quirks #{}})
+        buggy (fn [name] {:type name :quirks #{:st3-bugs}})
         st3 (fn [] (str "Scream Tracker " digit "." (common/zero-padded minor 2)))]
-    (case (long major)
-      1 (cond
-          (and (= 0x1320 version) (zero? (long special))
-               (zero? (bit-and 0x0f (long ordnum))) (zero? (long uc))
-               (zero? (bit-and (bit-not 0x50) (long flags))) (= 0xfc (long dp)))
-          (text (if (pos? (bit-and 0x80 (long mv)))
-                  "ModPlug Tracker / OpenMPT 1.17"
-                  "ModPlug Tracker 1.0 alpha"))
+    ;; `s3m_load.c` sets 3.21's flow mode before its switch, and only three
+    ;; branches change it.
+    (merge
+     {:flow-mode module/flow-st3-321}
+     (case (long major)
+       1 (cond
+           (and (= 0x1320 version) (zero? (long special))
+                (zero? (bit-and 0x0f (long ordnum))) (zero? (long uc))
+                (zero? (bit-and (bit-not 0x50) (long flags))) (= 0xfc (long dp)))
+           (assoc (text (if (pos? (bit-and 0x80 (long mv)))
+                          "ModPlug Tracker / OpenMPT 1.17"
+                          "ModPlug Tracker 1.0 alpha"))
+                  :flow-mode module/flow-mpt-116)
 
-          (and (= 0x1320 version) (zero? (long special)) (zero? (long uc))
-               (zero? (long flags)) (zero? (long dp)))
-          (text (if (and (= 64 (long gv)) (= 48 (long mv)))
-                  "PlayerPRO"
-                  "Velvet Studio"))
+           (and (= 0x1320 version) (zero? (long special)) (zero? (long uc))
+                (zero? (long flags)) (zero? (long dp)))
+           (text (if (and (= 64 (long gv)) (= 48 (long mv)))
+                   "PlayerPRO"
+                   "Velvet Studio"))
 
-          :else (buggy (st3)))
-      2 (if (= 0x2013 version)
-          (text "PlayerPRO")
-          (text (str "Imago Orpheus " digit "." (common/zero-padded minor 2))))
-      3 (text (cond
-                (= 0x3216 version) "Impulse Tracker 2.14v3"
-                (= 0x3217 version) "Impulse Tracker 2.14v5"
-                :else (str "Impulse Tracker " digit "." (common/zero-padded minor 2))))
-      4 (if (= 0x4100 version)
-          (text (str "BeRoTracker " digit "." (common/zero-padded minor 2)))
-          (text (common/schism-tracker-name version low)))
-      5 (buggy (cond
-                 (= 0x5447 version) "Graoumf Tracker"
-                 (pos? (long low)) (str "OpenMPT " digit "." (common/zero-padded minor 2)
-                                        "." (common/zero-padded (second reserved2) 2)
-                                        "." (common/zero-padded (first reserved2) 2))
-                 :else (str "OpenMPT " digit "." (common/zero-padded minor 2))))
-      6 (text (str "BeRoTracker " digit "." (common/zero-padded minor 2)))
-      (text (str "unknown (" (common/zero-padded version 4) ")")))))
+           :else (assoc (buggy (st3))
+                        :flow-mode (if (< version 0x1303)
+                                     module/flow-st3-301
+                                     module/flow-st3-321)))
+       2 (if (= 0x2013 version)
+           (text "PlayerPRO")
+           (assoc (text (str "Imago Orpheus " digit "."
+                             (common/zero-padded minor 2)))
+                  :flow-mode module/flow-orpheus))
+       3 (assoc (text (cond
+                        (= 0x3216 version) "Impulse Tracker 2.14v3"
+                        (= 0x3217 version) "Impulse Tracker 2.14v5"
+                        :else (str "Impulse Tracker " digit "."
+                                   (common/zero-padded minor 2))))
+                :flow-mode module/flow-it-210)
+       4 (if (= 0x4100 version)
+           (text (str "BeRoTracker " digit "." (common/zero-padded minor 2)))
+           (text (common/schism-tracker-name version low)))
+       5 (buggy (cond
+                  (= 0x5447 version) "Graoumf Tracker"
+                  (pos? (long low)) (str "OpenMPT " digit "." (common/zero-padded minor 2)
+                                         "." (common/zero-padded (second reserved2) 2)
+                                         "." (common/zero-padded (first reserved2) 2))
+                  :else (str "OpenMPT " digit "." (common/zero-padded minor 2))))
+       6 (text (str "BeRoTracker " digit "." (common/zero-padded minor 2)))
+       (text (str "unknown (" (common/zero-padded version 4) ")"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Patterns
@@ -532,7 +548,7 @@
                          (mapv (fn [index] (bytes/byte! buffer (+ pan-base index) context)) (range 32))
                          (vec (repeat 32 nil)))
           [master-volume stereo?] (mix-volume header)
-          [type-name quirks] (tracker header)
+          {:keys [type quirks flow-mode]} (tracker header)
           highest (reduce (fn [highest order]
                             (if (and (< (long order) 0xfe)
                                      (or (nil? highest) (> (long order) (long highest))))
@@ -551,7 +567,7 @@
         (module/module
          {:format :s3m
           :name (:name header)
-          :type (str type-name " S3M")
+          :type (str type " S3M")
           :tracker-version (long (:version header))
           :master-volume (long master-volume)
           :channels channels
@@ -573,6 +589,8 @@
                             (= 0x1300 (long (:version header))))
                       (conj quirks :vol-in-all)
                       quirks))
+          :flow-mode flow-mode
+          :read-event-type :st3
           :samples samples
           :instruments (mapv (fn [{:keys [name subinstruments]}]
                                (module/instrument

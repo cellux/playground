@@ -100,6 +100,22 @@
       (is (not (contains? (:quirks m) :ft2-bugs)))
       (is (contains? (:quirks m) :ft2-env)))))
 
+(deftest a-tracker-name-also-selects-a-flow-mode
+  ;; XM's own loops are FastTracker's — per-channel, with a jump that resets the
+  ;; break row — but two writers changed that, and both say so in a name the
+  ;; parser already reads. Once more this is a fact about the *file*: the
+  ;; scanner needs it to place an `E6x` loop and the engine to run one.
+  (is (= #{} (:flow-mode (parse {:orders [0] :tracker "FastTracker v2.00"}))))
+  (is (= module/flow-mpt-116
+         (:flow-mode (parse {:orders [0] :tracker "FastTracker v 2.00"})))
+      "old ModPlug Tracker, which FT2 does not claim the bugs of either")
+  ;; Skale Tracker lets a jump and a break on the same row land on the jump's
+  ;; row, which is the one flow bit FastTracker's own files do not have.
+  (doseq [name ["Skale Tracker" "Sk@le Tracker"]]
+    (is (= #{:jump-no-row-set} (:flow-mode (parse {:orders [0] :tracker name})))))
+  (is (= :ft2 (:read-event-type (parse {:orders [0]})))
+      "an XM is always read FastTracker's way"))
+
 (deftest an-empty-tracker-name-is-guessed-at
   (is (= "Digitrakker XM 1.04" (:type (parse {:orders [0] :tracker ""})))))
 

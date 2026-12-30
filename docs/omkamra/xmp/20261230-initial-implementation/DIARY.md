@@ -583,25 +583,300 @@ building one again: transcribe `itsex.c`'s `init_block`/`read_bits` and the two
 `omkamra.xmp.formats.itsex/decompress-*`. That is ~150 lines and half an hour;
 worth it again only if the port is ever changed.
 
+## 2026-12-31T02:10Z — P12 step 0: the loader's flow mode and event type
+
+Started P12 by reading `libxmp`'s `scan.c` against our model, and the answer to
+"are we ready" was *almost*: everything the scanner reads was there except two
+facts P9–P11 had each decided not to record. Their reasoning was that `flow_mode`
+"selects engine behaviour, so it belongs with the engine". **That was wrong**, and
+`flow.c` is the proof — in `libxmp` flow mode *is* the pattern-loop, jump and
+break semantics (`libxmp_process_pattern_loop/_jump/_break` branch on exactly
+these bits), and `scan.c` calls those handlers, because a duration is the sum of
+where the loops went. It is also not derivable from `:tracker-version`: an S3M
+claiming 3.20+ is 3.21's mode where one claiming under 3.03 is 3.01's, and the
+test that decides is a fingerprint across the whole header; IT's ladder applies
+only inside its `0x01`/`0x02` tracker-major branch. This is D20, and D15, D17 and
+D19 are amended in place rather than rewritten.
+
+So the model gained `:flow-mode` (a keyword set, `module/flow-modes`, with the
+nine presets our formats select) and `:read-event-type`; `module/unbit-mask` is
+the inverse of `bit-mask` for a consumer reading a *packed* region; the header
+gained both fields and `header-version` is 5. Each parser now assigns what its
+loader would: S3M from its version word (four of the five branches fire on real
+files), IT from `cwt` plus the ModPlug fingerprints it already computes, XM from
+the tracker name (old ModPlug's mode, Skale's one bit), MOD from its descriptor
+and the larger-than-four-channels rule.
+
+**The test that earned its keep.** The preset masks are checked against the
+numbers `common.h`'s macros evaluate to, computed with C's operators. It failed
+immediately: my unused-bit run was one `nil` short, so every jump bit sat a
+position low — `:jump-no-row-set` at 29 instead of 30. A keyword in the wrong bit
+gives the scanner a *plausible duration for the wrong loop*, which is exactly the
+failure a test has to catch, and reading the vector would never have caught it.
+
+On 24 real modules the selection comes out as the C would: the three Scream
+Tracker 3.00/3.01 S3Ms get 3.01's mode (which differs from 3.21 in the loop bits),
+two IT-made S3Ms get IT's, `bookworm.it` and `beyond the network.it` get ModPlug's,
+and `flt8-gidion.mod` — eight channels — gets FastTracker's event reading where
+`pt-*.mod` keeps MOD's.
+
+**Deliberately left undone: MOD's CIA/VBlank timing detection.** This is the one
+remaining loader fact, and its effect is bounded enough to state exactly: the
+`QUIRK_NOBPM` it can infer is read in one place (the `FX_SPEED` handler), and
+`compare_vblank` runs a second scan only for a module of eight minutes or more. So
+it cannot move a checkpoint for a shorter module that uses a tempo anywhere but
+its tail. It is in the HANDOFF rather than half-done.
+
+**Gate.** `131 tests, 826 assertions, 0 failures, 0 errors`. `.cljc` compiles into
+the `:omkamra.xmp` page build and each served `cljs-runtime/<ns>.js` carries the
+new code. `clj-kondo` 0/0, `cljfmt` clean.
+
+## 2026-12-31T04:40Z — P12 step 1: the flow handlers, and a reference to check them against
+
+`omkamra.xmp.flow` (`.cljc`): `libxmp`'s `flow.c` — `pattern-loop`,
+`pattern-jump`, `pattern-break`, and the two resets, plus `end-row`, which is the
+three field writes `scan.c` does at the end of a row. Every function takes the
+module's flow-mode and quirk sets and returns a new state, so the scanner can
+thread one through its traversal. `libxmp_process_line_jump` is deliberately not
+ported: only `FX_LINE_JUMP` reaches it, and that is Archimedes/Digital Symphony,
+which none of our four formats emits.
+
+**The verification is the interesting part.** `flow.c` turns out to compile on
+its own — its only dependencies are three fields of `context_data` (the channel
+count, the flow mode and the quirks) and a `flow_control` — so instead of
+hand-transcribing it the way `itsex.c` had to be, I could **call the original**.
+A 130-line driver feeds it a scripted sequence of operations and prints the state
+after each: all eleven fields and every channel's loop target and count.
+
+Then a script of 8,946 operations — every preset this player assigns crossed with
+seven quirk masks, random channels, rows and parameters — through both. **The
+first run diverged on 1,022 lines.** The cause was real: I had dropped the C's
+`if (looped && pbreak != 0)` gate, so a loop jump cancelled a pending jump or
+break even when *nothing was pending* — which needs a pending effect to be
+observable, so no amount of reading the code had caught it. With that fixed, the
+script agrees line for line, and so do three further runs of ~36,000 operations
+each (seeds 7, 31337, 999983 — about 70,000 state comparisons in total).
+
+What found it was that the reference is *executable*. The `itsex.c` harness found
+two bugs for the same reason. That is now three real defects in this project
+caught by running the reference rather than reading it, and it is why the recipe
+below is written down.
+
+**The committed test** is a 52-state golden script and ten tests that name what
+it only exercises. The golden script's expected output *is* `flow.c`'s output;
+the named tests exist because thirteen numbers a line is a poor way to learn what
+a loop jump does to a pending break. Writing them re-taught me two things the
+reference then settled: a finished loop does not clear its destination (the row's
+end does, which is why a break later in the same row still sees a loop jump as
+pending), and an Impulse Tracker loop with no target starts at row 0 rather than
+at row "unset", because IT has no `:loop-init-samerow`.
+
+**Gate.** `142 tests, 871 assertions, 0 failures, 0 errors`. `.cljc` compiles
+into the `:omkamra.xmp` page build and the served `cljs-runtime/omkamra.xmp.flow.js`
+carries it. `clj-kondo` 0/0, `cljfmt` clean.
+
+### Rebuilding the `flow.c` harness
+
+It is not in the repository (it links against the `libxmp` checkout, which is not
+either), so verifying a change to `omkamra.xmp.flow` means building it again:
+
+1. A C driver that `#include`s `"common.h"` and `"player.h"`, allocates a
+   `struct context_data` and a `struct pattern_loop[XMP_MAX_CHANNELS]` (assigning
+   `f.loop`), initializes the flow the way `libxmp_reset_flow` does, and reads
+   operations from stdin: `mode <channels> <flow_mode mask> <quirk mask>`,
+   `loop <channel> <row> <param>`, `jump <p>`, `break <p>`, `endrow`,
+   `patternreset`, `print`. `endrow` and `patternreset` are `scan.c`'s and
+   `player.c`'s own transitions, pasted in.
+2. `gcc -O1 -I src -I include flowref.c src/flow.c -o flowref` from the `libxmp`
+   checkout root (`-I` for both `src` and `include`; no configure step is
+   needed — the headers pull in no generated `config.h`).
+3. The Clojure side reads the same operations and prints the same format, using
+   `module/unbit-mask` to turn the two masks back into the keyword sets, and the
+   two outputs are diffed. `endrow` echoes the values `scan.c` reads out of the
+   flow before clearing them, so those are compared too.
+
+The operation scripts were generated with a seeded Python script over the nine
+presets × seven quirk masks, so a failure is reproducible from the seed alone.
+
+## 2026-12-31T07:30Z — P12 done: the scanner, and a reference for it
+
+`omkamra.xmp.scan` (`.cljc`) follows `libxmp`'s `scan.c` for sequence 0 and
+produces the plan's checkpoints — total duration, the point the module loops back
+to, one entry per order with its first-visit time and tempo — plus **a program**:
+`[order row next]` steps a player follows, with `next` the index of the step to
+play after this one. That is Robin's call from D21, and it is D22: the flow
+semantics live once, in `omkamra.xmp.flow`, and the kernel gets derived data
+rather than a second transcription of `flow.c`. A kernel's sequencer becomes
+`step = program[step]`.
+
+Two details make the program *equivalent* to a player rather than an
+approximation: a row visited twice is **two steps** (where a row goes next depends
+on how it was reached), and the walk is closed into a cycle where the module
+closes it, so following it loops for ever exactly as `libxmp`'s player does.
+
+### The scan was verified by running the reference, and it found two bugs
+
+The scan is the biggest piece of arithmetic in this project, so reading `scan.c`
+was not going to be enough. `libxmp` builds with `cmake` in a couple of minutes, and
+a 100-line C program then loads each module, prints
+`xmp_module_info.seq_data[0].duration`, and *plays* the module recording every
+`(position, row)` it reaches. The player's walk is what a player does with the
+control flow a scan resolves, so it is the right thing to compare a program
+against — and it needs no knowledge of `scan.c`'s internals.
+
+On the 24 modules in the gitignored `test-modules/`: **every duration identical,
+and every walk identical** — 4032 steps for one, 17958 for another, position for
+position. Two real defects came out of getting there, and both were in code with
+passing tests behind it:
+
+1. **In the scanner.** All three tempo handlers folded the rows counted so far
+   into frames *after* converting them to time, so the ticks since the last tempo
+   change were dropped. 15 of 24 durations were right and 6 were short, the worst
+   by two minutes. It is the same shape of bug as the one `flow.c` gave me: a
+   chain of expressions where one reads the value another is about to change.
+2. **In the Impulse Tracker parser, from P11.** Its pattern reader collected each
+   channel's events into a *list*, and the model then padded that list to the
+   pattern's rows — so a channel with nothing to say on a row had its next event
+   pulled up into it. Every IT module's events sat on the wrong rows. The event
+   count was always right, which is why 142 tests and a valid-module assertion
+   never noticed: a fixture with an event on every row cannot tell a list from a
+   row-indexed track. `a-channels-events-keep-the-rows-they-were-stored-on` is
+   the test that now would.
+
+Finding (2) came from a *third* tool: a C dump of `libxmp`'s own view of a
+module's events, which is the ground truth a parser's output can be diffed
+against. With it fixed, **all 24 modules' events match byte for byte** across all
+four formats — the strongest statement yet made about the parsers.
+
+### Two things I did not finish, and one I chose not to
+
+`test-modules/` is gitignored, so none of the above is a committed test. What is
+committed is `scan_test.clj`: eight small fixtures written to files, handed to
+that same C program, with **its** durations and **its** step walks baked in — plus
+tests that name what the golden values only exercise.
+
+The IT fixtures *cannot* be handed to libxmp: it identifies mine as Impulse
+Tracker and then refuses to load them, and padding does not help, where an S3M
+fixture loads once it is padded. So there is no reference duration for the IT
+tempo test; its arithmetic is written out in the test instead, and it is covered
+on real modules anyway. **Our S3M and IT fixtures are therefore not files libxmp
+would load, which is worth knowing about the synthetic suite as a whole** — it
+tests our reading of bytes it was built to produce, not files a tracker wrote.
+Finding out why would be a small, worthwhile piece of work.
+
+**Amended the same evening — the diagnosis above was wrong, and the work took
+twenty minutes.** See the entry below; every fixture the suite builds is one
+`libxmp` loads, and the IT fixture's duration *is* now the reference's.
+
+**Deliberately not done: MOD's CIA/VBlank timing detection** (D20). Still the one
+loader fact missing, still bounded: it can only move a checkpoint for a module
+over eight minutes, or one whose only tempo effects are in its last two orders.
+
+The reference kept only the shapes of its outputs, not the tools: `scanref.c`,
+`eventdump.c` and the harnesses are in `/tmp`, and the DIARY's recipes are how to
+rebuild them.
+
+**Gate.** `153 tests, 1072 assertions, 0 failures, 0 errors`. On the real modules:
+24/24 durations and 24/24 walks identical to `libxmp`, and 24/24 event streams
+byte for byte. `.cljc` compiles into the `:omkamra.xmp` page build. `clj-kondo`
+clean, `cljfmt` clean.
+
+## 2026-12-31T09:05Z — every fixture is a module libxmp loads
+
+I said the synthetic S3M and IT fixtures could not be handed to `libxmp` and
+guessed that something structural was wrong with them. That was wrong, and the
+twenty minutes it took to find out started with building libxmp with `-DDEBUG`,
+which turns its loaders' `D_` calls into a `file:line` trace. Three rules came
+out of it, none of which our own parser enforces:
+
+1. **An S3M pattern occupies sixty-four rows whatever its length field says.**
+   `s3m_load.c` reads `b = hio_read8(f)` in a loop bounded by `r < 64`, not by
+   `pat_len`, and `goto err3`s on `hio_error` — so a pattern that stops early
+   makes the loader read on into the *next* pattern, and off the end of the file,
+   where it refuses the module. `s3m-pattern` now pads a short row list to
+   sixty-four (and leaves a *longer* one alone, so a test can still watch our
+   parser stop at sixty-four).
+2. **An S3M order list must name a pattern.** `s3m_load.c` computes `mod->pat`
+   from the orders and refuses the module when it is zero. Our parser has the
+   same rule and the same message, so an all-marker S3M is not a fixture either
+   implementation should build, and `scan_test` builds its 0-duration case from
+   the model instead.
+3. **A Soundtracker module needs four words of sample data.** `st_load.c`:
+   `if (smp_size < 8) return -1`. Every Soundtracker fixture the suite builds
+   already brings a sample; the one I wrote for the matrix did not, and that is
+   what its refusal was about.
+
+Two smaller things came out of the traces: `s3m-file`'s default header
+(`uc 0`) was one `s3m_load.c` reads as ModPlug/PlayerPRO, so it now writes
+`uc 16` like Scream Tracker itself; and the IT fixture failure I saw earlier was
+not structural at all — it was the one-row pattern I had written before I knew
+that an IT pattern declares its own row count where an S3M's is always 64.
+
+**Verified, not assumed**: a matrix of sixteen fixtures — one per shape our
+builders produce, per format, with samples, instruments, pan tables and the
+effects a scan reads — and `xmp_test_module` plus `xmp_load_module` accept every
+one of them. The single exception is deliberate and correct: a Soundtracker
+fixture with no sample data is not a module, and both `libxmp` and a tracker
+would agree.
+
+**`fixtures_test.clj` is the part that lasts.** Each of the three rules is a test
+that reads the fixture bytes and asserts what the loader needs — citing the line
+that needs it, because none of them is obvious and breaking one is silent (our
+parser still reads the file; only the reference notices). The S3M one is checked
+for teeth: a deliberately short pattern leaves room for fourteen rows, and the
+test fails.
+
+With that, `tempo.it` *is* reference-backed after all: libxmp says 15955 ms for
+exactly the bytes `scan_test.clj` builds, and 15955 is what the scan says — a
+number I had previously had to derive by hand from the formula and mark as
+un-referenced. So of the eight fixtures in `scan_test.clj`, all eight now have
+`libxmp`'s own duration and seven have its own walk.
+
+**Gate.** `157 tests, 1084 assertions, 0 failures, 0 errors`. `clj-kondo` clean,
+`cljfmt` clean.
+
 ## HANDOFF
 
-P0–P11 are complete: all `omkamra.dsp` extensions, the module model and packager,
-and the MOD/FLT/ST, S3M, XM and IT parsers. Next is **P12 — the module scanner**:
+P0–P12 are complete. A module parses, packs, scans, and comes out as a flat region
+set plus a program a kernel can execute a step at a time. Next is **P13 — the core
+engine and the MOD vertical slice**, and the pieces it needs are all in place:
 
-1. Read `PHASES.md`'s P12 and the plan's scanner section
-   (`PLAN.md`'s "Module scanner" — the pre-scanner that computes a module's
-   duration, loop points, and per-order/per-pattern timing *before* playback, as
-   `libxmp/src/scan.c` does). It is what the transport's position readout and
-   seek will be built on.
-2. It is engine-side work: `omkamra.dsp` kernels are compiled and cannot branch on
-   a module's contents, so the scanner is where "what does this module do" is
-   answered once and packed. Expect it to read the packed regions
-   (`omkamra.xmp.pack`'s accessors exist for exactly this) and to be a `.cljc`
-   namespace plus a `.cljs` page-side entry.
-3. Everything it needs from the model exists except what only it discovers —
-   check `omkamra.xmp.module`'s public API before adding anything.
+1. **The sequencer is now a table lookup** (D22). `omkamra.xmp.scan`'s `:program`
+   is `[order row next]` per step; the kernel follows `next`, and never needs the
+   flow semantics at all. `pack`'s header has `:flow-mode` (D20) for *effects* that
+   read it (the pattern-loop cancellation rules), but not for where execution goes.
+2. **What the kernel still has to decide per row**: how long it lasts (speed, tempo
+   and their slides — effects it applies anyway) and what its events do.
+   `scan.cljc`'s `effects` map and the order of its handlers are a working
+   reference for the tempo arithmetic, verified against `libxmp` on 24 modules.
+3. **P13a's gate is the `:interpreter` oracle** on a synthetic MOD: finite,
+   non-silent RMS with correct order/row progression. The program makes "correct
+   order/row progression" checkable against the same fixtures `scan_test.clj`
+   already holds.
+4. The rest of P13–P19 (effects, worklet host, UI, benchmark, acceptance).
 
-Then P13–P19 (engine, worklet host, UI). Known gaps carried forward for the
-engine phases: S3M's and IT's `flow_mode`, IT's MIDI macro table (`Zxx`/`SFx`
-translate to `FX_MACRO`/`FX_MACRO_SET` codes the engine cannot yet apply), and
-the `read_event_type` each format implies (derivable from `:format`).
+Gaps carried forward, none of which block P13: IT's MIDI macro table (`Zxx`/`SFx`
+translate to `FX_MACRO`/`FX_MACRO_SET`, which the engine cannot yet apply); MOD's
+CIA/VBlank timing detection (D20); and ModPlug's XM extension chunks, whose flow
+mode is the one fact a parser cannot yet state.
+
+### The reference harnesses
+
+They are not in the repository — they link against the `libxmp` checkout — so
+re-running any of them means rebuilding them. All are in `/tmp` in this session
+and all are short:
+
+* `scanref.c` — `duration` prints `seq_data[0].duration` per module; `play` plays
+  it and prints every `(position, row)` with its time, which is the walk a player
+  takes and so the reference for a scan's program.
+* `eventdump.c` — every event of every pattern in `libxmp`'s own view, which is
+  what a parser's output can be diffed against (this is what found the IT row
+  bug).
+* `moddump.c`, `trackdump.c` — one pattern, or one track, in detail.
+* `scanref`'s build: `cmake -S libxmp -B /tmp/libxmp-build` then
+  `gcc -I libxmp/include scanref.c /tmp/libxmp-build/libxmp.a -lm`.
+* A **debug** build is what explained the load refusals: `-DDEBUG` makes libxmp's
+  loaders print their `D_` trace, with the file and line, to stdout.
+
+None of this needs to be rebuilt for P13. It is written down because the next
+question of the form "what does `libxmp` do here" is answered by running it.

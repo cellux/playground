@@ -18,8 +18,11 @@
 
 (def test-namespaces
   "The JVM test namespaces, in the order they are run."
-  '[omkamra.xmp.module-test
+  '[omkamra.xmp.fixtures-test
+    omkamra.xmp.module-test
     omkamra.xmp.pack-test
+    omkamra.xmp.flow-test
+    omkamra.xmp.scan-test
     omkamra.xmp.formats.mod-test
     omkamra.xmp.formats.s3m-test
     omkamra.xmp.formats.xm-test

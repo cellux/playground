@@ -17,7 +17,9 @@
             [omkamra.xmp.formats.mod :as mod]
             [omkamra.xmp.formats.s3m :as s3m]
             [omkamra.xmp.formats.xm :as xm]
-            [omkamra.xmp.module :as module]))
+            [omkamra.xmp.module :as module]
+            [omkamra.xmp.pack :as pack]
+            [omkamra.xmp.scan :as scan]))
 
 (def ^:private module-extensions
   "The extensions the player claims, so the check reads modules and not a scratch
@@ -96,3 +98,49 @@
                 (is (<= 1 (count (:orders module)))))
               (is (contains? documented-features error)
                   (str "a refusal this player does not document: " error)))))))))
+
+(deftest a-scanned-real-module-produces-a-program-a-player-can-follow
+  ;; The scan resolves a module's control flow into a program; whatever the
+  ;; module does with loops and jumps, the result has to be something a player
+  ;; can follow — every step in range, every step reachable from the first, and
+  ;; the last one closing the cycle where the module loops.
+  ;;
+  ;; This asserts the *shape* of that, not the durations: a duration can only be
+  ;; checked against `libxmp` itself, which a checkout does not have (the DIARY
+  ;; records how, and what it caught the one time it was run).
+  (let [files (real-module-files)]
+    (if (empty? files)
+      (is (empty? (real-module-files))
+          "no test-modules/ directory: real-module scan check skipped")
+      (doseq [file files]
+        (testing (.getName ^java.io.File file)
+          (let [[module _error] (parse-file file)]
+            (when module
+              (let [result (scan/scan (pack/pack module))
+                    program (:program result)
+                    count-steps (count program)]
+                (is (pos? (long (:duration-ms result)))
+                    "a module that plays has a duration")
+                (is (seq program) "and somewhere to start")
+                (is (every? (fn [[order row next]]
+                              (and (<= 0 (long order) 255)
+                                   (>= (long row) 0)
+                                   (>= (long next) -1)
+                                   (< (long next) count-steps)))
+                            program)
+                    "every step names a position and an in-range successor")
+                ;; Following the program has to visit every step exactly once,
+                ;; which it can only do if the scan recorded each visit it made.
+                (let [visited (loop [index 0 seen #{} path []]
+                                (if (or (neg? (long index)) (contains? seen index))
+                                  path
+                                  (recur (long (nth (nth program index) 2))
+                                         (conj seen index)
+                                         (conj path index))))]
+                  (is (= count-steps (count visited))
+                      "the program follows from step 0 through every step once"))
+                (when (= :loop (:stopped result))
+                  (let [target (nth (peek program) 2)]
+                    (is (= [(:order (:loop result)) (:row (:loop result))]
+                           [(nth (nth program target) 0) (nth (nth program target) 1)])
+                        "the cycle closes at the loop point")))))))))))

@@ -654,11 +654,13 @@
   "The tracker that wrote `header` and the quirks its writing implies.
 
   `xm_load.c` reads the tracker name, trims it, and then corrects a handful of
-  writers whose output needs the FT2-bug quirks turned off. The extension chunks
-  ModPlug appends to the end of a file (`xm_load.c`'s second pass, which names a
-  tracker “ModPlug Tracker 1.16” and selects its flow mode) are not read yet:
-  they select engine behaviour, so they belong with the engine (P13/P16), and
-  the mix volume they set is the base — unity — anyway."
+  writers whose output needs the FT2-bug quirks turned off, or a flow mode of
+  its own. The extension chunks ModPlug appends to the end of a file (the rest
+  of `xm_load.c`'s second pass) are not read yet: they carry the song comment,
+  the pattern and channel names, and the instrument extensions, none of which
+  playback reads, and the mix volume they set is the base — unity — anyway. The
+  one behaviour they carry that playback *does* read is ModPlug's flow mode, so
+  a `ModPlug Tracker 1.16` XM is the one file whose flow mode is still missing."
   [header]
   (let [name (:tracker header)
         starts? (fn [prefix] (and (>= (count name) (count prefix))
@@ -677,12 +679,22 @@
         bpm (if (and med2xm? (<= bpm 10))
               (quot (* 125 (- 0x35 (* 2 bpm))) 33)
               bpm)
-        bugs? (and ft2? (not unknown?) (not old-mpt?) (not med2xm?))]
+        bugs? (and ft2? (not unknown?) (not old-mpt?) (not med2xm?))
+        ;; Skale Tracker lets a jump and a break on the same row land on the
+        ;; jump's row (`xm_load.c`'s `FLOW_JUMP_NO_ROW_SET`), and old ModPlug
+        ;; Tracker gets its own flow mode — which replaces the base rather than
+        ;; adding to it, and is why the two are a `cond` and not a set of
+        ;; additions.
+        skale? (or (= name "Skale Tracker") (= name "Sk@le Tracker"))]
     {:type (str name " XM " (bit-shift-right (long (:version header)) 8)
                 "." (two-digit (bit-and 0xff (long (:version header)))))
      :bpm bpm
      :quirks (cond-> #{:ft2-env}
-               bugs? (conj :ft2-bugs))}))
+               bugs? (conj :ft2-bugs))
+     :flow-mode (cond old-mpt? module/flow-mpt-116
+                      skale? (conj module/flow-generic :jump-no-row-set)
+                      :else module/flow-generic)
+     :read-event-type :ft2}))
 
 ;; ---------------------------------------------------------------------------
 ;; Parsing
@@ -710,7 +722,7 @@
           {:keys [instruments samples]} (read-instruments buffer cursor
                                                           (:instruments header)
                                                           context)
-          {:keys [type bpm quirks]} (tracker header)
+          {:keys [type bpm quirks flow-mode read-event-type]} (tracker header)
           song-length (long (:songlen header))
           restart (long (:restart header))]
       (module/module
@@ -728,6 +740,8 @@
                  #{:linear-frequency}
                  #{})
         :quirks quirks
+        :flow-mode flow-mode
+        :read-event-type read-event-type
         :samples samples
         :instruments instruments
         :patterns patterns}))))

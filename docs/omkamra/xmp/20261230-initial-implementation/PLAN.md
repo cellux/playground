@@ -70,7 +70,8 @@ non-trivial, data-driven, real-time audio engine.
 - **No unsupported sub-variants** (rejected cleanly with clear error messages):
   XM v1.02/1.03 (samples stored after patterns), XM ADPCM4
   (`reserved == 0xad`), OXM (Vorbis), IT v1.xx old instruments
-  (`cmwt < 0x0200`), and IT stereo samples (`IT_SMP_STEREO`).
+  (`cmwt < 0x0200`). IT stereo samples (`IT_SMP_STEREO`) were a non-goal until
+  P11 found published modules that need them; the player now serves them (D18).
 - **No multi-sequence subsong switching**: playback and scanning cover sequence
   0 (stopping/looping at `0xFF` end markers).
 - **No module-specialized recompilation**: kernels are compiled once (or once
@@ -413,8 +414,11 @@ it.
     NNA/DCA/DCT virtual channels (up to 64 physical channels, 128 virtual
     mixer voices), 2-pole resonant filter, surround panning, global/channel/
     sample volume.
-  - **Cleanly reject** IT v1.xx old instruments (`cmwt < 0x0200`) and IT stereo
-    samples (`IT_SMP_STEREO`) with descriptive error messages.
+  - Stereo samples (`IT_SMP_STEREO`), which P11 found in half the published
+    modules fetched for the smoke check: two whole channels, kept interleaved
+    with every index in frames (D18).
+  - **Cleanly reject** IT v1.xx old instruments (`cmwt < 0x0200`) with
+    descriptive error messages.
 
 ### Core Effects & Mixer (Initial Milestone)
 
@@ -562,9 +566,9 @@ Plain ClojureScript DOM + CSS (zero WebGL, zero heavy UI framework) served at
   - Note triggers, tempo/speed change, forward/bidir loops, volume & pan
     envelopes, panning, keyoff/fadeout, pattern jump/break/loop, IT resonant
     filter, IT NNA virtual voice continuation, IT214/IT215 compressed sample
-    decode, `FLT8` interleaved pattern decode, and clean rejection of
-    unsupported sub-variants (XM ADPCM4, old IT instruments, IT stereo samples,
-    corrupt/truncated files, 0-duration all-marker module).
+    decode, a stereo sample in each of XM/S3M/IT, `FLT8` interleaved pattern
+    decode, and clean rejection of unsupported sub-variants (XM ADPCM4, old IT
+    instruments, corrupt/truncated files, 0-duration all-marker module).
 
 ### Automated Verification
 1. **`omkamra.dsp` regression, oracle & suite invariants**:

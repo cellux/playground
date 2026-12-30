@@ -51,7 +51,8 @@
 (def header-fields
   "The header region's field order. `:version` is the layout's own version, so a
   kernel can refuse a region it does not understand rather than misread it."
-  [:format :quirks :flags :initial-speed :initial-bpm :global-volume
+  [:format :quirks :flow-mode :read-event-type :flags :initial-speed
+   :initial-bpm :global-volume
    :global-volume-base :channels
    :order-length :end-order :restart :pattern-count :track-count
    :instrument-count :sample-count :pcm-frames :tracker-version :master-volume
@@ -62,8 +63,8 @@
   `:tracker-version` and `:master-volume`, 3 narrowed the sample region to what
   the engine reads from a sample (volume, pan, transpose and finetune moved to
   the subinstrument), 4 added `:global-volume-base` and the envelope's
-  `:sustain-end`."
-  4)
+  `:sustain-end`, 5 added `:flow-mode` and `:read-event-type`."
+  5)
 
 (def ^:private header-index
   (into {} (map-indexed (fn [index field] [field index])) header-fields))
@@ -233,6 +234,8 @@
   (let [set-field! (fn [field value] (aset region (header-index field) (int value)))]
     (set-field! :format (field-index format-ids (:format module)))
     (set-field! :quirks (module/quirk-mask (:quirks module)))
+    (set-field! :flow-mode (module/flow-mode-mask (:flow-mode module)))
+    (set-field! :read-event-type (field-index module/event-types (:read-event-type module)))
     (set-field! :flags (module/flag-mask (:flags module)))
     (set-field! :initial-speed (:initial-speed module))
     (set-field! :initial-bpm (:initial-bpm module))

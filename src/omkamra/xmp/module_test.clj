@@ -90,6 +90,56 @@
   (is (contains? module/it-quirks :filter))
   (is (not (contains? module/it-quirks :protracker))))
 
+(deftest flow-mode-preset-masks-are-the-upstream-numbers
+  ;; A flow mode is a loader's answer to "where does an `E6x` loop return to,
+  ;; and does a jump or break on the same row still happen" — so a keyword in
+  ;; the wrong bit would give the scanner a plausible duration for the wrong
+  ;; loop rather than an error. The numbers below are `common.h`'s
+  ;; `FLOW_MODE_*` macros evaluated the way C evaluates them, over the `1 << n`
+  ;; bit defines in the same header.
+  (is (= 0 (module/flow-mode-mask module/flow-generic)))
+  (is (= 1073741879 (module/flow-mode-mask module/flow-st3-301)))
+  (is (= 1073749527 (module/flow-mode-mask module/flow-st3-321)))
+  (is (= 1073747971 (module/flow-mode-mask module/flow-it-100)))
+  (is (= 1073747968 (module/flow-mode-mask module/flow-it-104)))
+  (is (= 1073748480 (module/flow-mode-mask module/flow-it-200)))
+  (is (= 1073748484 (module/flow-mode-mask module/flow-it-210)))
+  (is (= 1073749632 (module/flow-mode-mask module/flow-mpt-116)))
+  (is (= 268445712 (module/flow-mode-mask module/flow-orpheus)))
+  ;; The bits `scan.c` reads by name.
+  (is (= 16 (module/flow-mode-mask #{:loop-pattern-reset})))
+  (is (= 3 (module/flow-mode-mask #{:loop-global-target :loop-global-count})))
+  (is (= (bit-shift-left 1 30) (module/flow-mode-mask #{:jump-no-row-set}))
+      "bit 30 is the top flow bit; bit 31 stays clear")
+  (is (contains? module/flow-st3-321 :loop-pattern-reset)
+      "Scream Tracker resets a loop target on a pattern change…")
+  (is (not (contains? module/flow-it-210 :loop-pattern-reset))
+      "…and Impulse Tracker does not")
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown bit keyword"
+                        (module/flow-mode-mask #{:nope}))))
+
+(deftest a-mask-comes-back-as-the-keywords-that-made-it
+  ;; `unbit-mask` is what the scanner needs: it reads the *packed* module, whose
+  ;; quirks and flow mode are masks.
+  (doseq [flow [module/flow-generic module/flow-st3-301 module/flow-st3-321
+                module/flow-it-100 module/flow-it-104 module/flow-it-200
+                module/flow-it-210 module/flow-mpt-116 module/flow-orpheus]]
+    (is (= flow (module/unbit-mask module/flow-modes (module/flow-mode-mask flow)))))
+  (doseq [quirk [module/st3-quirks module/ft2-quirks module/it-quirks
+                 #{:marker :no-bpm :fine-fx :vol-in-all}]]
+    (is (= quirk (module/unbit-mask module/quirks (module/quirk-mask quirk)))))
+  (is (= #{:a} (module/unbit-mask [:a] (bit-or 1 0xf0)))
+      "bits past the vector's end contribute no keyword"))
+
+(deftest a-module-defaults-to-no-flow-quirks-and-mod-event-reading
+  (let [module (module/module {:format :mod :channels 4 :orders [0]
+                               :patterns [{:rows 1 :tracks [[]]}]})]
+    (is (= #{} (:flow-mode module)))
+    (is (= :mod (:read-event-type module))))
+  ;; The packed header stores the index into this vector, so its order is load
+  ;; bearing, and `:med` is a tracker this player does not read.
+  (is (= [:mod :ft2 :st3 :it :med] module/event-types)))
+
 (deftest the-model-schema-rejects-a-malformed-module
   (is (module/valid? (module/module {:format :mod :channels 1 :orders []
                                      :patterns [{:rows 1 :tracks [[]]}]})))
