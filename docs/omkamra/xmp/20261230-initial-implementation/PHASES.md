@@ -245,7 +245,7 @@ memory, volume column, default pan, C2SPD. Synthetic fixtures.
 
 ---
 
-## P10 — XM parser
+## P10 — XM parser (done)
 
 **Deliverables.** FT2 v1.04, multi-sample keymaps, volume/pan envelopes
 (sustain + loop), auto-vibrato, fadeout, linear & Amiga tables, delta-encoded

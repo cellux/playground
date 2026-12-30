@@ -48,12 +48,25 @@
               :offset (int index)
               :size (byte-count buffer)})))
 
+(defn- ran-past-the-end!
+  [context index]
+  (fail! context "a field ran past the end of the file"
+         {:xmp/error :truncated :offset (int index)}))
+
 (defn u16le
   "The 16-bit little-endian integer at `index`, or nil past the end."
   [buffer index]
   (when-let [low (byte-at buffer index)]
     (when-let [high (byte-at buffer (inc (int index)))]
       (+ low (bit-shift-left high 8)))))
+
+(defn u16le!
+  "The 16-bit little-endian integer at `index`, or a `:truncated` failure.
+
+  A parser reads a declared field, so past the end of the file is damage to
+  report, not a nil to thread through."
+  [buffer index context]
+  (or (u16le buffer index) (ran-past-the-end! context index)))
 
 (defn u16be
   "The 16-bit big-endian integer at `index`, or nil past the end."
@@ -73,6 +86,11 @@
              (bit-shift-left b1 8)
              (bit-shift-left b2 16)
              (bit-shift-left b3 24)))))))
+
+(defn u32le!
+  "The 32-bit little-endian integer at `index`, or a `:truncated` failure."
+  [buffer index context]
+  (or (u32le buffer index) (ran-past-the-end! context index)))
 
 (defn signed-byte
   "One byte read as a signed 8-bit sample (-128…127)."

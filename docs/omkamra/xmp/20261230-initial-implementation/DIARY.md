@@ -479,30 +479,75 @@ Real modules for the smoke check, in the gitignored `test-modules/`:
 ProTracker ×2, FastTracker/6CHN ×2, Startrekker FLT8, Soundtracker ×2, and S3M ×6
 (Purple Motion, Skaven ×2, Necros, Basehead, Sonic).
 
+## 2026-12-30T22:40Z — P10 done (XM parser)
+
+`omkamra.xmp.formats.xm` plus a model cleanup it forced (**D16**) and a shared
+delta decoder in `omkamra.xmp.formats.pcm`. Conventions are **D17**.
+
+**P10 paid for P7's over-design.** The model had grown a *sample* carrying volume,
+pan, finetune, relative note and a sustain range, and an *envelope* with two
+sustain points — none of which `libxmp`'s `struct xmp_sample` or `xmp_envelope`
+has. P8 and P9 filled them and copied the same values onto the subinstrument,
+because that is where the engine will read them. XM is where that hurts: an S3M's
+`c2spd` *is* its subinstrument's transpose+finetune, so an engine reading both the
+sample's `c2spd` and the sub's transpose would apply one tuning twice. The model
+now stores each fact once — samples hold frames, loops, a sustain range and a base
+rate; subinstruments hold volume, pan, transpose and finetune; envelopes hold one
+sustain point — and `pack/header-version` is 3.
+
+**Two `libxmp` behaviours that are easy to mistake for bugs, and are not.** An XM's
+header size field is measured *from itself*, so the data begins at `headersz + 60`;
+and `load_patterns` allocates one pattern more than the file has, which is audible
+— an order naming one past the last real pattern is *played as silence* rather than
+skipped, because the count is one higher. The parser appends that pattern, so its
+`:patterns` is longer than the file's on purpose.
+
+**The tests found three real mistakes.** The fixture wrote 48 envelope points where
+the file holds 24, shifting every sample header by 48 bytes; the delta decoder
+scaled the running sum instead of the output frame, so the samples came out
+un-integrated; and my first `:type` string dropped FT2's `%02d` zero-padding. All
+three were caught by synthetic assertions against hand-computed bytes.
+
+**Gate.** `(omkamra.xmp.tests/run-jvm)` → `94 tests, 516 assertions, 0 failures,
+0 errors`, over 16 real modules (7 MOD-family, 6 S3M, 3 XM). The `.cljc` compiles
+into the `:omkamra.xmp` page build with no errors and every served
+`cljs-runtime/<ns>.js` carries the current code — but see the trap below.
+`clj-kondo` and `cljfmt` clean over `src/omkamra/xmp`.
+
+**A trap that cost real time here.** After a script-written edit, several `.cljc`
+files were *not* recompiled: `shadow/compile` answered `0 compiled` and the served
+bundle was byte-for-byte the previous output. `touch`ing the file fixed it. A
+namespace that had fallen out of the build kept a stale `cljs-runtime` file that
+looked like evidence. Both are now in `TRAPS.md` under `T30`, and the procedure in
+`src/omkamra/xmp/AGENTS.md` requires a `touch` and a second look.
+
+Real modules added for the smoke check: three XM files — Necros' *distant
+lullaby* and Sonic's *astral motion* and *blue lotus*. `test-modules/` now holds
+sixteen: seven MOD-family, six S3M and three XM.
+
 ## HANDOFF
 
-P0–P9 are complete (all `omkamra.dsp` extensions, the module model and packager,
-and the MOD-family and S3M parsers). Next is **P10 — the XM parser**:
+P0–P10 are complete (all `omkamra.dsp` extensions, the module model and packager,
+and the MOD-family, S3M and XM parsers). Next is **P11 — the IT parser**:
 
-1. `omkamra.xmp.formats.xm` (`.cljc`), following `libxmp/src/loaders/xm_load.c`
-   and `load_helpers.c`. Header: `Extended Module: ` + name + 0x1a + tracker +
-   version; the v1.04 header is `size`-prefixed, so read `size` and skip to it.
+1. `omkamra.xmp.formats.it` (`.cljc`), following `libxmp/src/loaders/it_load.c`
+   and `itsex.c`. `IMPM` magic; header `cmwt` at 0x2a; the order list; instrument
+   and sample parapointers; patterns read through the `itsex.c` decompressor.
    Little-endian throughout.
-2. Instruments come first: a 33-byte name, a type byte, 263 sample-header bytes,
-   then **the sample headers**, then **patterns**, then sample data — a different
-   order from S3M. `flags` bit 0 is linear frequency (`m->period_type =
-   PERIOD_LINEAR`), bit 1 is the Amiga table. Envelopes carry sustain and loop
-   points, keymaps are **multi-sample**, and each instrument has auto-vibrato and
-   a fadeout.
-3. Sample data is **delta-encoded** (byte-to-byte differences) and may be 8- or
-   16-bit, signed either way; it must be integrated before it reaches the pool.
-   `xm_load.c` also sets `mvolbase = 48` conditionally — check that before
-   setting `:master-volume`.
-4. Reject cleanly and specifically: v1.02/1.03 (samples stored after patterns),
-   ADPCM4 (`reserved == 0xad`), and OXM (Vorbis).
+2. Three sample encodings to get right: uncompressed, **IT214** and **IT215**
+   (both are byte-wise delta schemes, not XM's word-wise one; `itsex.c` has the
+   tables). Samples may be 8- or 16-bit.
+3. The instrument layer: volume/pan/pitch/filter envelopes with **sustain loops**
+   (`XMP_ENVELOPE_SLOOP` — note the sample's own sustain range is `xtra.sus`/`sue`
+   and the envelope has one `:sustain`, per `D16`), NNA/DCT/DCA, and the
+   initial filter cutoff/resonance the subinstrument carries.
+4. Reject cleanly: `cmwt < 0x0200` (`:it-version-1xx`) and stereo samples
+   (`IT_SMP_STEREO`). Sample-only mode (no instrument layer) must become
+   `instruments-for-samples`.
 5. Fixtures in `omkamra.xmp.tests.fixtures`, a test namespace added to
-   `omkamra.xmp.tests/test-namespaces`, and real `.xm` files dropped into
-   `test-modules/` (the smoke check already dispatches by format extension).
+   `omkamra.xmp.tests/test-namespaces`, the parser wired into
+   `omkamra.xmp.formats.real-modules-test`, and real `.it` files in
+   `test-modules/`.
 
-Then P11–P19 (IT, scanner, engine, worklet host, UI). The rest of `PHASES.md`
-is unstarted.
+Then P12–P19 (scanner, engine, worklet host, UI). The rest of `PHASES.md` is
+unstarted.

@@ -57,9 +57,11 @@
    :version])
 
 (def header-version
-  "The layout version, bumped whenever the header region's shape changes: 2 added
-  `:tracker-version` and `:master-volume`."
-  2)
+  "The layout version, bumped whenever a region's shape changes: 2 added
+  `:tracker-version` and `:master-volume`, 3 narrowed the sample region to what
+  the engine reads from a sample (volume, pan, transpose and finetune moved to
+  the subinstrument)."
+  3)
 
 (def ^:private header-index
   (into {} (map-indexed (fn [index field] [field index])) header-fields))
@@ -103,18 +105,20 @@
 (def envelope-fields
   "One envelope header; `:points-offset` indexes `:envelope-points` (-1 for an
   empty envelope)."
-  [:flags :point-count :scale :sustain-start :sustain-end :loop-start :loop-end
-   :points-offset])
-
-(def sample-size 16)
+  [:flags :point-count :scale :sustain :loop-start :loop-end :points-offset])
 
 (def sample-fields
   "One sample header. `:pcm-offset` is a *frame* index into `:pcm`, pointing at
   the sample's first real frame, so the leading guard frames are at
-  `offset - guard-frames`."
+  `offset - guard-frames`.
+
+  Only what the engine reads from a *sample* is here: volume, pan, transpose and
+  finetune are the instrument's (`subinstrument-fields`), because that is where
+  `libxmp`'s mixer reads them."
   [:pcm-offset :length :loop-start :loop-end :sustain-start :sustain-end
-   :volume :finetune :relative-note :c2spd :pan :flags
-   :reserved-0 :reserved-1 :reserved-2 :reserved-3])
+   :c2spd :flags])
+
+(def sample-size (count sample-fields))
 
 (defn field-index
   "The index of `field` in a field vector, or nil."
@@ -283,10 +287,8 @@
     (aset region (+ base (field-index envelope-fields :point-count))
           (int (count (:points envelope))))
     (aset region (+ base (field-index envelope-fields :scale)) (int (:scale envelope)))
-    (aset region (+ base (field-index envelope-fields :sustain-start))
-          (int (:sustain-start envelope)))
-    (aset region (+ base (field-index envelope-fields :sustain-end))
-          (int (:sustain-end envelope)))
+    (aset region (+ base (field-index envelope-fields :sustain))
+          (int (:sustain envelope)))
     (aset region (+ base (field-index envelope-fields :loop-start))
           (int (:loop-start envelope)))
     (aset region (+ base (field-index envelope-fields :loop-end))
@@ -329,11 +331,11 @@
               (int (count keymap)))
         (aset instruments-region (+ base (field-index instrument-fields :envelope-offset))
               (int envelope-index))
-        ;; Keymap: `[instrument transpose]` per key.
+        ;; Keymap: `[subinstrument transpose]` per key.
         (loop [keys keymap
                cursor keymap-cursor]
-          (if-let [[sample transpose] (first keys)]
-            (do (aset keymaps-region cursor (int sample))
+          (if-let [[subinstrument transpose] (first keys)]
+            (do (aset keymaps-region cursor (int subinstrument))
                 (aset keymaps-region (inc cursor) (int transpose))
                 (recur (next keys) (+ cursor 2)))
             nil))
@@ -428,16 +430,8 @@
               (int (:sustain-start sample)))
         (aset samples-region (+ base (field-index sample-fields :sustain-end))
               (int (:sustain-end sample)))
-        (aset samples-region (+ base (field-index sample-fields :volume))
-              (int (:volume sample)))
-        (aset samples-region (+ base (field-index sample-fields :finetune))
-              (int (:finetune sample)))
-        (aset samples-region (+ base (field-index sample-fields :relative-note))
-              (int (:relative-note sample)))
         (aset samples-region (+ base (field-index sample-fields :c2spd))
               (int (:c2spd sample)))
-        (aset samples-region (+ base (field-index sample-fields :pan))
-              (int (:pan sample)))
         (aset samples-region (+ base (field-index sample-fields :flags))
               (int (module/bit-mask module/sample-flags (:flags sample))))
         (recur (inc index) (next samples)))
@@ -651,7 +645,7 @@
     [(region-value region base) (region-value region (inc base))]))
 
 (defn keymap-entry
-  "Keymap entry `key` (`[sample transpose]`) of instrument `index`."
+  "Keymap entry `key` (`[subinstrument transpose]`) of instrument `index`."
   [packed index key]
   (let [instrument (instrument packed index)
         region (get-in packed [:regions :keymaps])

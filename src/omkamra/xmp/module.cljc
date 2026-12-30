@@ -199,8 +199,7 @@
   [:map {:closed true}
    [:flags {:optional true} [:set [:enum :on :sustain :loop :filter :sustain-loop :carry]]]
    [:scale {:optional true} :int]
-   [:sustain-start {:optional true} :int]
-   [:sustain-end {:optional true} :int]
+   [:sustain {:optional true} :int]
    [:loop-start {:optional true} :int]
    [:loop-end {:optional true} :int]
    [:points {:optional true} [:vector [:tuple :int :int]]]])
@@ -229,6 +228,9 @@
    [:name {:optional true} :string]
    [:volume :int]
    [:fadeout {:optional true} :int]
+   ;; `[subinstrument transpose]` per key — a key names one of *this*
+   ;; instrument's subinstruments, not a sample in the module; `255` means the
+   ;; key plays nothing (`libxmp`'s `XMP_KEY_*` map walk).
    [:keymap {:optional true} [:vector [:tuple :int :int]]]
    [:subinstruments [:vector Subinstrument]]
    [:volume-envelope {:optional true} Envelope]
@@ -265,6 +267,12 @@
   [:fn {:error/message "a sequence of signed 16-bit PCM frames"} pcm?])
 
 (def ^:private Sample
+  "A sample holds only what the engine reads from a *sample*: its frames, its
+  loops and its base rate. Volume, pan, transpose and finetune are the
+  *instrument*'s (`Subinstrument`), even for a format with no instrument layer,
+  because that is where `libxmp`'s mixer reads them; a format whose sample header
+  carries them hands them to `instruments-for-samples`. Nothing is stored twice,
+  so a voice cannot apply a finetune twice."
   [:map {:closed true}
    [:name {:optional true} :string]
    [:length :int]
@@ -272,11 +280,7 @@
    [:loop-end {:optional true} :int]
    [:sustain-start {:optional true} :int]
    [:sustain-end {:optional true} :int]
-   [:volume {:optional true} :int]
-   [:finetune {:optional true} :int]
-   [:relative-note {:optional true} :int]
    [:c2spd {:optional true} :int]
-   [:pan {:optional true} :int]
    [:flags {:optional true} [:set [:enum :16-bit :loop :loop-bidir :loop-reverse
                                    :loop-full :sustain-loop :sustain-bidir :stereo]]]
    [:data Pcm]])
@@ -362,13 +366,12 @@
 (defn sample
   "A sample with the model's defaults filled in. `:data` is the unguarded PCM;
   `:length` is always its frame count, even when a source header disagrees with
-  the bytes actually read."
+  the bytes actually read. `:c2spd` is the sample's *base rate* (the speed of
+  C-4), 8363 when the format has no per-sample speed."
   [fields]
   (let [data (or (:data fields) [])]
     (merge {:name "" :loop-start 0 :loop-end 0
-            :sustain-start 0 :sustain-end 0
-            :volume 64 :finetune 0 :relative-note 0 :c2spd 8363 :pan -1
-            :flags #{}}
+            :sustain-start 0 :sustain-end 0 :c2spd 8363 :flags #{}}
            fields
            {:data data :length (frame-count data)})))
 
@@ -381,14 +384,19 @@
          fields))
 
 (defn envelope
+  "An envelope. `:sustain` is the one point a held note sustains at, and
+  `:loop-start`/`:loop-end` the loop around it, as `libxmp`'s `xmp_envelope`
+  keeps them (`sus`, `lps`, `lpe`)."
   [fields]
-  (merge {:flags #{} :scale 1 :sustain-start 0 :sustain-end 0
-          :loop-start 0 :loop-end 0 :points []}
+  (merge {:flags #{} :scale 1 :sustain 0 :loop-start 0 :loop-end 0 :points []}
          fields))
 
 (defn instrument
   "An instrument. A keymap defaults to a one-sample map over every key, which is
-  what a sample-playing format effectively has."
+  what a sample-playing format effectively has.
+
+  A keymap entry is `[subinstrument transpose]`: the subinstrument *within this
+  instrument* the key plays, or `255` for nothing, and a per-key transpose."
   [fields]
   (let [subs (mapv subinstrument (or (:subinstruments fields) [{}]))
         keymap (or (:keymap fields) (mapv (constantly [0 0]) (range 121)))
@@ -411,18 +419,21 @@
   key, all pointing at subinstrument 0 — which is exactly the all-zero
   `XMP_MAX_KEYS` table `libxmp` leaves behind.
 
-  A zero-length sample still gets an instrument; it just has no subinstrument,
-  which is how `libxmp` marks a sample that cannot sound (`xxi->nsm = 0`)."
-  [samples]
-  (mapv (fn [index sample]
+  `subinstruments` is one map per sample holding the parameters its *sample
+  header* carried (`:volume`, `:finetune`, `:transpose`), because a format with
+  no instrument layer keeps them there and the engine reads them from the
+  instrument. A zero-length sample still gets an instrument; it just has no
+  subinstrument, which is how `libxmp` marks a sample that cannot sound
+  (`xxi->nsm = 0`)."
+  [samples subinstruments]
+  (mapv (fn [index sample subinstrument]
           (instrument
            {:subinstruments (if (pos? (long (:length sample)))
-                              [{:sample index
-                                :volume (long (:volume sample))
-                                :finetune (long (:finetune sample))}]
+                              [(assoc subinstrument :sample index)]
                               [])}))
         (range)
-        samples))
+        samples
+        subinstruments))
 
 (defn- rows-of
   "Pad or truncate `track` to exactly `rows` events."

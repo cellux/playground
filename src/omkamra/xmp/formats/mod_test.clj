@@ -86,10 +86,11 @@
     (is (= 0 (:loop-start first-sample)))
     (is (= 4 (:loop-end first-sample)))
     (is (= #{:loop} (:flags first-sample)))
-    (is (= 64 (:volume first-sample)))
     (is (= 2 (:length second-sample)))
     (is (= #{} (:flags second-sample)))
-    (is (= 32 (:volume second-sample)))))
+    (testing "the header's volume is the instrument's, which is where the engine reads it"
+      (is (= [64 32] (mapv (comp :volume first :subinstruments)
+                           (take 2 (:instruments module))))))))
 
 (deftest a-wide-magic-sets-the-channel-count
   (doseq [[magic channels] [["8CHN" 8] ["6CHN" 6] ["12CH" 12] ["M!K!" 4]]]

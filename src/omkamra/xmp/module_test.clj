@@ -55,7 +55,10 @@
     (is (= 3 (:length vector-sample)))
     (is (= 4 (:length array-sample)))
     (is (= 8363 (:c2spd vector-sample)))
-    (is (= -1 (:pan vector-sample)))))
+    ;; A sample holds what the engine reads from a *sample*; volume, pan and
+    ;; finetune are the instrument's, wherever the file happened to keep them.
+    (is (nil? (:volume vector-sample)))
+    (is (nil? (:finetune vector-sample)))))
 
 (deftest order-markers-bound-the-played-sequence
   (let [module (module/module {:format :s3m :channels 1

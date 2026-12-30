@@ -220,27 +220,33 @@
   (bytes/signed-byte (bit-shift-left (bit-and 0x0f nibble) 4)))
 
 (defn- read-samples
-  "Read every declared sample's PCM from `offset` on, in order.
+  "Read every declared sample's PCM from `offset` on, in order, as
+  `[samples subinstruments]`.
 
   `prepare` gets `(index header)` and returns `{:length :skip :loop-start
   :loop-end :volume :finetune :flags}`; the format decides what its header means
   (Soundtracker, for instance, skips the part before the loop). A zero-length
-  sample still gets a header, so its name and volume survive even with no PCM."
+  sample still gets a header, so its name and volume survive even with no PCM —
+  but the volume is the *instrument*'s, because that is where the engine reads
+  it, and a MOD's sample header is the only instrument layer it has."
   [buffer offset headers prepare]
   (loop [index 0
          offset (long offset)
-         result []]
+         samples []
+         subinstruments []]
     (if (< index (count headers))
       (let [header (nth headers index)
             {:keys [length skip loop-start loop-end volume finetune flags]}
             (prepare index header)
             length (max 0 (long (or length 0)))
-            skip (max 0 (long (or skip 0)))]
+            skip (max 0 (long (or skip 0)))
+            subinstrument {:volume (long (or volume 0))
+                           :transpose 0
+                           :finetune (long (or finetune 0))}]
         (if (zero? length)
           (recur (inc index) offset
-                 (conj result (module/sample {:name (:name header)
-                                              :volume (long (or volume 0))
-                                              :finetune (long (or finetune 0))})))
+                 (conj samples (module/sample {:name (:name header)}))
+                 (conj subinstruments subinstrument))
           (let [sample (pcm/signed-8 buffer (+ offset skip) length)
                 actual (long (module/frame-count sample))
                 ;; A truncated sample's loop has to shrink with it, and a loop
@@ -252,15 +258,14 @@
                         #{})]
             (recur (inc index)
                    (+ offset skip length)
-                   (conj result
+                   (conj samples
                          (module/sample {:name (:name header)
                                          :data sample
                                          :loop-start loop-start
                                          :loop-end loop-end
-                                         :volume (long (or volume 0))
-                                         :finetune (long (or finetune 0))
-                                         :flags flags}))))))
-      [result offset])))
+                                         :flags flags}))
+                   (conj subinstruments subinstrument)))))
+      [samples subinstruments])))
 
 ;; ---------------------------------------------------------------------------
 ;; ProTracker / Noisetracker / Startrekker
@@ -352,23 +357,23 @@
         ;; patterns, exactly as `libxmp` rewrites it (`flt_load.c`).
         orders (let [orders (if flt8? (mapv #(bit-shift-right % 1) raw-orders) raw-orders)]
                  (subvec orders 0 (min 128 (long song-length))))
-        [samples _] (read-samples
-                     buffer sample-offset headers
-                     (fn [_ header]
-                       (let [length (* 2 (long (:words header)))
-                             loop-start (* 2 (long (:loop-start header)))
-                             loop-size (* 2 (long (:loop-size header)))
-                             loop-end (min length (+ loop-start loop-size))
+        [samples subinstruments] (read-samples
+                                  buffer sample-offset headers
+                                  (fn [_ header]
+                                    (let [length (* 2 (long (:words header)))
+                                          loop-start (* 2 (long (:loop-start header)))
+                                          loop-size (* 2 (long (:loop-size header)))
+                                          loop-end (min length (+ loop-start loop-size))
                              ;; libxmp only calls a sample looped when the loop
                              ;; is longer than one word and lies within the sample.
-                             looped? (and (> (long (:loop-size header)) 1)
-                                          (>= loop-end 4))]
-                         {:length length
-                          :loop-start loop-start
-                          :loop-end (if looped? loop-end 0)
-                          :volume (long (:volume header))
-                          :finetune (finetune-value (:finetune header))
-                          :flags (if looped? #{:loop} #{})})))]
+                                          looped? (and (> (long (:loop-size header)) 1)
+                                                       (>= loop-end 4))]
+                                      {:length length
+                                       :loop-start loop-start
+                                       :loop-end (if looped? loop-end 0)
+                                       :volume (long (:volume header))
+                                       :finetune (finetune-value (:finetune header))
+                                       :flags (if looped? #{:loop} #{})})))]
     (module/module
      {:format (:format descriptor)
       :name title
@@ -386,7 +391,7 @@
       :flags (or (:flags descriptor) #{})
       :quirks (:quirks descriptor)
       :samples samples
-      :instruments (module/instruments-for-samples samples)
+      :instruments (module/instruments-for-samples samples subinstruments)
       :patterns patterns})))
 
 (defn parse-mod
@@ -539,19 +544,19 @@
         ;; Soundtracker sample data skips the bytes before the loop and stores
         ;; only the looped part, so a sample starts at its loop.
         sample-base (+ st-header-size (* patterns block-bytes))
-        [samples _] (read-samples
-                     buffer sample-base headers
-                     (fn [_ header]
-                       (let [words (long (:words header))
-                             loop-start (long (:loop-start header))
-                             loop-size (long (:loop-size header))]
-                         {:length (max 0 (- (* 2 words) loop-start))
-                          :skip loop-start
-                          :loop-start 0
-                          :loop-end (* 2 loop-size)
-                          :volume (long (:volume header))
-                          :finetune (finetune-value (:finetune header))
-                          :flags (if (> loop-size 1) #{:loop} #{})})))]
+        [samples subinstruments] (read-samples
+                                  buffer sample-base headers
+                                  (fn [_ header]
+                                    (let [words (long (:words header))
+                                          loop-start (long (:loop-start header))
+                                          loop-size (long (:loop-size header))]
+                                      {:length (max 0 (- (* 2 words) loop-start))
+                                       :skip loop-start
+                                       :loop-start 0
+                                       :loop-end (* 2 loop-size)
+                                       :volume (long (:volume header))
+                                       :finetune (finetune-value (:finetune header))
+                                       :flags (if (> loop-size 1) #{:loop} #{})})))]
     (module/module
      {:format :st
       :name (bytes/string-at buffer 0 20)
@@ -565,7 +570,7 @@
       :flags #{:amiga-mod-range}
       :quirks #{:no-bpm}
       :samples samples
-      :instruments (module/instruments-for-samples samples)
+      :instruments (module/instruments-for-samples samples subinstruments)
       :patterns patterns-models})))
 
 ;; ---------------------------------------------------------------------------

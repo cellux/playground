@@ -493,6 +493,24 @@ grep -c "import_module" /tmp/served.js      # the new helper, with its emitted n
 If a symbol you deleted is absent and one you added is present, the served bundle is
 current, whatever the `ana` file says.
 
+**The other half of it:** the served bundle can also be *genuinely* stale after an
+edit written by a script rather than an editor. Observed on `:omkamra.xmp`: several
+`.cljc` files were rewritten by a script, the page was requested, and the served
+`omkamra.xmp.formats.pcm.js` was byte-for-byte the pre-edit output — a `delta-8`
+function that was in the source was in neither the served bundle nor the on-disk
+one under `.dev/cljs/<build>/cljs-runtime/`. `shadow/compile` answered `0 compiled`,
+and the namespace's `ana` cache carried the *old* mtime. `touch`ing the file made
+the next build recompile it.
+
+So a stale bundle is not always a stale *reading* of a current bundle. When a symbol
+you added is missing, don't conclude the build is current — `touch` the file, build
+again, and compare the output's mtime, then fetch and look a second time.
+
+A related trap: a namespace that *was* in the build can fall out of it when the
+page stops requiring it, and its old `cljs-runtime/<ns>.js` stays on disk looking
+like evidence. `:omkamra.xmp` served a stale `omkamra.xmp.formats.mod.js` for
+several phases because nothing required `omkamra.xmp.formats.mod` any more.
+
 ## T31 — `OfflineAudioContext.suspend` is the only way to reach a worklet mid-render, and it counts seconds
 
 **Symptom:** a check that wants the scope to *answer* something at an exact frame

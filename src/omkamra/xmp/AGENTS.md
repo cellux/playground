@@ -32,7 +32,10 @@ namespaces when necessary.
 
 - `omkamra.xmp.module` — the normalized, parser-independent module model: header
   scalars, order table, patterns of channel tracks of events, instruments,
-  samples, quirks and flags.
+  samples, quirks and flags. It stores each fact the engine reads **once**: a
+  sample holds its frames, loops and base rate, and the *instrument* holds
+  volume, pan, transpose and finetune even for a format with no instrument layer
+  (see `D16`).
 - `omkamra.xmp.pack` — the flat `:i32`/`:i16` regions the playback kernel reads,
   with their field order, strides and the PCM pool's guard frames; also the
   accessors the pre-scanner and the tests read those regions back with.
@@ -45,6 +48,9 @@ namespaces when necessary.
   variant.
 - `omkamra.xmp.formats.s3m` — Scream Tracker 3: `parse`, `probe`, and the packed
   pattern and effect translation.
+- `omkamra.xmp.formats.xm` — FastTracker II: `parse`, `probe`, the packed events,
+  the instrument layer (keymaps, envelopes, auto-vibrato) and the delta-encoded
+  samples.
 - `omkamra.xmp.tests` — the JVM test entrypoint (`run-jvm`);
   `omkamra.xmp.tests.fixtures` assembles synthetic files byte by byte for it.
 - `omkamra.xmp` — the browser page (ClojureScript), served at `/omkamra/xmp`.
@@ -61,14 +67,17 @@ for how to fetch some).
 - `.cljc` namespaces are also compiled into the browser page build (`:omkamra.xmp`
   in `shadow-cljs.edn`); a ClojureScript-side change is only verified once the
   page build compiles it (`R8`). Since nothing requires the parsers yet, that
-  means temporarily requiring the namespace from `omkamra.xmp`, **requesting**
-  `/omkamra/xmp` (the on-demand server compiles on request, so `shadow/compile`
-  reports `0 compiled` either way — see `T30`), then fetching the served
-  `cljs-runtime/<ns>.js` and looking for a symbol the change added, then
-  reverting. Fetching before the page request can hand you the previous bundle.
+  means temporarily requiring **every** namespace you touched from `omkamra.xmp`,
+  `touch`ing the touched files, requesting `/omkamra/xmp`, and then fetching each
+  served `cljs-runtime/<ns>.js` and looking for a symbol the change added, then
+  reverting. Do not skip the `touch` and do not trust `shadow/compile`'s
+  `0 compiled`: a script-written edit can leave the build serving the previous
+  output (see `T30`), and a namespace nothing requires any more keeps a stale
+  `cljs-runtime` file that looks like evidence.
 - Parser conventions are recorded in
   `docs/omkamra/xmp/20261230-initial-implementation/DECISIONS.md`: read `D14`
   (the MOD family: byte order, period→note, how an order table becomes the
-  played sequence, sample truncation) and `D15` (S3M: the file layout, the
-  effect translation, dropped AdLib channels, and the model fields a parser may
-  need to *add* rather than drop) before adding a parser.
+  played sequence, sample truncation), `D15` (S3M: the file layout, the effect
+  translation, dropped AdLib channels, and the model fields a parser may need to
+  *add* rather than drop) and `D16`/`D17` (the model's single-valued shape, and
+  XM) before adding a parser.

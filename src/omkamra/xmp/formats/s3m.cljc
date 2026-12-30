@@ -69,19 +69,6 @@
 ;; Reading
 ;; ---------------------------------------------------------------------------
 
-(defn- truncated! [context offset]
-  (bytes/fail! context "a field ran past the end of the file"
-               {:xmp/error :truncated :offset (int offset)}))
-
-(defn- u8 [buffer index context]
-  (or (bytes/byte-at buffer index) (truncated! context index)))
-
-(defn- u16 [buffer index context]
-  (or (bytes/u16le buffer index) (truncated! context index)))
-
-(defn- u32 [buffer index context]
-  (or (bytes/u32le buffer index) (truncated! context index)))
-
 (defn- read-header
   [buffer context]
   (let [bytes-count (bytes/byte-count buffer)]
@@ -89,22 +76,22 @@
       (bytes/fail! context "the file is too short for an S3M header"
                    {:xmp/error :unsupported-format :size bytes-count}))
     (let [header {:name (bytes/string-at buffer 0 28)
-                  :kind (u8 buffer 29 context)
-                  :ordnum (u16 buffer 32 context)
-                  :insnum (u16 buffer 34 context)
-                  :patnum (u16 buffer 36 context)
-                  :flags (u16 buffer 38 context)
-                  :version (u16 buffer 40 context)
-                  :ffi (u16 buffer 42 context)
-                  :gv (u8 buffer 48 context)
-                  :is (u8 buffer 49 context)
-                  :it (u8 buffer 50 context)
-                  :mv (u8 buffer 51 context)
-                  :uc (u8 buffer 52 context)
-                  :dp (u8 buffer 53 context)
-                  :special (u16 buffer 62 context)
-                  :reserved2 [(u8 buffer 54 context) (u8 buffer 55 context)]
-                  :chset (mapv (fn [index] (u8 buffer (+ 64 index) context)) (range 32))}]
+                  :kind (bytes/byte! buffer 29 context)
+                  :ordnum (bytes/u16le! buffer 32 context)
+                  :insnum (bytes/u16le! buffer 34 context)
+                  :patnum (bytes/u16le! buffer 36 context)
+                  :flags (bytes/u16le! buffer 38 context)
+                  :version (bytes/u16le! buffer 40 context)
+                  :ffi (bytes/u16le! buffer 42 context)
+                  :gv (bytes/byte! buffer 48 context)
+                  :is (bytes/byte! buffer 49 context)
+                  :it (bytes/byte! buffer 50 context)
+                  :mv (bytes/byte! buffer 51 context)
+                  :uc (bytes/byte! buffer 52 context)
+                  :dp (bytes/byte! buffer 53 context)
+                  :special (bytes/u16le! buffer 62 context)
+                  :reserved2 [(bytes/byte! buffer 54 context) (bytes/byte! buffer 55 context)]
+                  :chset (mapv (fn [index] (bytes/byte! buffer (+ 64 index) context)) (range 32))}]
       (when-not (contains? #{1 2} (long (:ffi header)))
         (bytes/fail! context "the header declares no known file format"
                      {:xmp/error :unsupported-format :ffi (:ffi header)}))
@@ -117,7 +104,7 @@
 
 (defn- read-u16-table
   [buffer base count context]
-  (mapv (fn [index] (u16 buffer (+ base (* 2 index)) context)) (range count)))
+  (mapv (fn [index] (bytes/u16le! buffer (+ base (* 2 index)) context)) (range count)))
 
 ;; ---------------------------------------------------------------------------
 ;; Effects
@@ -409,11 +396,11 @@
   (let [note-at (inc (int offset))
         volume-at (+ note-at (if ni? 2 0))
         effect-at (+ volume-at (if vol? 1 0))
-        raw-note (when ni? (u8 buffer note-at context))
-        ins (if ni? (u8 buffer (inc note-at) context) 0)
-        vol (if vol? (bit-and (inc (u8 buffer volume-at context)) 0xff) 0)
-        raw-fxt (if fx? (u8 buffer effect-at context) 0)
-        raw-fxp (if fx? (u8 buffer (inc effect-at) context) 0)
+        raw-note (when ni? (bytes/byte! buffer note-at context))
+        ins (if ni? (bytes/byte! buffer (inc note-at) context) 0)
+        vol (if vol? (bit-and (inc (bytes/byte! buffer volume-at context)) 0xff) 0)
+        raw-fxt (if fx? (bytes/byte! buffer effect-at context) 0)
+        raw-fxp (if fx? (bytes/byte! buffer (inc effect-at) context) 0)
         [fxt fxp] (if fx? (translate-effect raw-fxt raw-fxp) [0 0])]
     {:note (cond (not ni?) 0
                  (= note-empty (long raw-note)) 0
@@ -437,7 +424,7 @@
   (if (zero? (long pointer))
     nil
     (let [base (* paragraph-size (long pointer))
-          length (- (long (u16 buffer base context)) 2)
+          length (- (long (bytes/u16le! buffer base context)) 2)
           cells (transient (vec (repeat (* rows-per-pattern channels) module/no-event)))
           finish (fn []
                    (let [grid (persistent! cells)]
@@ -452,7 +439,7 @@
         (cond
           (or (<= left 0) (>= row rows-per-pattern)) (finish)
           :else
-          (let [flag (u8 buffer offset context)]
+          (let [flag (bytes/byte! buffer offset context)]
             (if (zero? (long flag))
               (recur (inc offset) (dec left) (inc row) cells)
               (let [ni? (pos? (bit-and note-follows (long flag)))
@@ -503,7 +490,7 @@
   [buffer pointer index ffi context]
   (let [base (* paragraph-size (long pointer))
         name (bytes/string-at buffer (+ base 48) 28)
-        kind (u8 buffer base context)
+        kind (bytes/byte! buffer base context)
         magic (bytes/string-at buffer (+ base 76) 4)]
     (when (> (+ base instrument-header-size) (bytes/byte-count buffer))
       (bytes/fail! context "an instrument header ran past the end of the file"
@@ -517,25 +504,26 @@
         (when-not (= "SCRI" magic)
           (bytes/fail! context "an AdLib instrument header has no SCRI signature"
                        {:xmp/error :corrupt-header :offset base :instrument index}))
-        (let [c2spd (u16 buffer (+ base 32) context)
+        (let [c2spd (bytes/u16le! buffer (+ base 32) context)
               [xpo fin] (c2spd->note c2spd)]
+          ;; An FM patch has no PCM, but it still has an instrument:
+          ;; `libxmp` sets `nsm = 1` for one explicitly, where a sample with no
+          ;; frames gets `nsm = 0`.
           {:name name
-           :sample (module/sample {:name name :volume (long (u8 buffer (+ base 28) context))
-                                   :finetune (long fin) :relative-note (long (inc xpo))
-                                   :c2spd (long c2spd)})
-           :subinstrument {:sample index
-                           :volume (long (u8 buffer (+ base 28) context))
-                           ;; `libxmp` plays an FM patch an octave up.
-                           :transpose (long (inc xpo))
-                           :finetune (long fin)}}))
+           :sample (module/sample {:name name})
+           :subinstruments [{:sample index
+                             :volume (long (bytes/byte! buffer (+ base 28) context))
+                             ;; `libxmp` plays an FM patch an octave up.
+                             :transpose (long (inc xpo))
+                             :finetune (long fin)}]}))
 
       :else
       (do
         (when (and (= 1 (long kind)) (not= "SCRS" magic))
           (bytes/fail! context "an instrument header has no SCRS signature"
                        {:xmp/error :corrupt-header :offset base :instrument index}))
-        (let [pack (u8 buffer (+ base 30) context)
-              sample-flags (u8 buffer (+ base 31) context)]
+        (let [pack (bytes/byte! buffer (+ base 30) context)
+              sample-flags (bytes/byte! buffer (+ base 31) context)]
           (when (= pack-adpcm (long pack))
             (bytes/fail! context "the sample is ADPCM-compressed, which this player does not decode"
                          {:xmp/error :unsupported-feature :feature :adpcm-sample
@@ -544,9 +532,9 @@
             (bytes/fail! context "the sample is stereo, which this player does not serve"
                          {:xmp/error :unsupported-feature :feature :stereo-sample
                           :sample index}))
-          (let [memseg (+ (long (u16 buffer (+ base 14) context))
-                          (bit-shift-left (long (u8 buffer (+ base 13) context)) 16))
-                length (u32 buffer (+ base 16) context)
+          (let [memseg (+ (long (bytes/u16le! buffer (+ base 14) context))
+                          (bit-shift-left (long (bytes/byte! buffer (+ base 13) context)) 16))
+                length (bytes/u32le! buffer (+ base 16) context)
                 sixteen? (pos? (bit-and sample-16-bit-bit (long sample-flags)))
                 data-offset (* paragraph-size memseg)
                 data (if (= 1 (long ffi))
@@ -557,12 +545,12 @@
                          (pcm/unsigned-16-bit buffer data-offset length)
                          (pcm/unsigned-8 buffer data-offset length)))
                 actual (long (module/frame-count data))
-                loop-start (min (max 0 (long (u32 buffer (+ base 20) context))) actual)
-                loop-end (min (long (u32 buffer (+ base 24) context)) actual)
+                loop-start (min (max 0 (long (bytes/u32le! buffer (+ base 20) context))) actual)
+                loop-end (min (long (bytes/u32le! buffer (+ base 24) context)) actual)
                 looped? (and (pos? (bit-and sample-loop-bit (long sample-flags)))
                              (< loop-start actual) (< loop-start loop-end))
-                c2spd (u16 buffer (+ base 32) context)
-                volume (long (u8 buffer (+ base 28) context))
+                c2spd (bytes/u16le! buffer (+ base 32) context)
+                volume (long (bytes/byte! buffer (+ base 28) context))
                 [xpo fin] (c2spd->note c2spd)]
             {:name name
              :sample (module/sample
@@ -570,16 +558,15 @@
                        :data data
                        :loop-start (if looped? loop-start 0)
                        :loop-end (if looped? loop-end 0)
-                       :volume volume
-                       :finetune (long fin)
-                       :relative-note (long xpo)
-                       :c2spd (long c2spd)
                        :flags (cond-> #{}
                                 looped? (conj :loop)
                                 sixteen? (conj :16-bit))})
-             :subinstrument (when (pos? actual)
-                              {:sample index :volume volume
-                               :transpose (long xpo) :finetune (long fin)})}))))))
+             ;; A sample with no frames cannot sound, so it gets no
+             ;; subinstrument.
+             :subinstruments (if (pos? actual)
+                               [{:sample index :volume volume
+                                 :transpose (long xpo) :finetune (long fin)}]
+                               [])}))))))
 
 (defn- read-instruments
   [buffer pointers count ffi context]
@@ -606,14 +593,14 @@
       (bytes/fail! context "the file is not a Scream Tracker 3 module"
                    {:xmp/error :unsupported-format :size (bytes/byte-count buffer)}))
     (let [{:keys [ordnum insnum patnum dp chset] :as header} (read-header buffer context)
-          orders (mapv (fn [index] (u8 buffer (+ header-size index) context)) (range ordnum))
+          orders (mapv (fn [index] (bytes/byte! buffer (+ header-size index) context)) (range ordnum))
           pointer-base (+ header-size (long ordnum))
           instrument-pointers (read-u16-table buffer pointer-base insnum context)
           pattern-base (+ pointer-base (* 2 (long insnum)))
           pattern-pointers (read-u16-table buffer pattern-base patnum context)
           pan-base (+ pattern-base (* 2 (long patnum)))
           default-pans (if (= 0xfc (long dp))
-                         (mapv (fn [index] (u8 buffer (+ pan-base index) context)) (range 32))
+                         (mapv (fn [index] (bytes/byte! buffer (+ pan-base index) context)) (range 32))
                          (vec (repeat 32 nil)))
           [master-volume stereo?] (mix-volume header)
           [type-name quirks] (tracker header)
@@ -658,9 +645,8 @@
                       (conj quirks :vol-in-all)
                       quirks))
           :samples samples
-          :instruments (mapv (fn [{:keys [name subinstrument]}]
+          :instruments (mapv (fn [{:keys [name subinstruments]}]
                                (module/instrument
-                                {:name name
-                                 :subinstruments (if subinstrument [subinstrument] [])}))
+                                {:name name :subinstruments subinstruments}))
                              instruments)
           :patterns (read-patterns buffer pattern-pointers pattern-count channels index context)})))))

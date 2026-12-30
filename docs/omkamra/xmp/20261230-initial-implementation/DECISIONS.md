@@ -486,3 +486,126 @@ quirk it implies are computed now, because those are quirks the effect code uses
 
 Also out of scope, as in P8: the Soundtracker subtype's effect conversions and
 Startrekker's AM-synth companion data.
+
+## D16 — the model stores each fact the engine reads exactly once (P10)
+
+P7's model and pack layout had grown fields with no counterpart in `libxmp`'s
+`xmp_module` — a *sample* carrying volume, pan, finetune, relative note and a
+sustain range, and an *envelope* carrying two sustain points. P8 and P9 filled
+them, because a MOD's or S3M's sample header is the only place those formats keep
+such things, and then copied the same values onto the subinstrument, because that
+is where the engine will read them.
+
+That is a model with two answers to one question, and the second format that
+keeps tuning on a real instrument (XM) makes the cost concrete: `sub->xpo`/`fin`
+*is* the c2spd of an S3M sample, so an engine that read both the sample's
+`c2spd` and the subinstrument's transpose would apply the same tuning twice.
+
+So the model is now arranged the way `libxmp` arranges it, and the pack follows:
+
+* a **sample** holds what the engine reads from a *sample* — its frames, its
+  `:loop-start`/`:loop-end`, its `:sustain-start`/`:sustain-end` (libxmp's
+  `xtra.sus`/`sue`), its `:c2spd` base rate (`xtra.c5spd`), its `:flags` and its
+  `:data`. It has **no** `:volume`, `:pan`, `:finetune` or `:relative-note`.
+* a **subinstrument** holds volume, pan, transpose (`xpo`) and finetune (`fin`),
+  which is exactly `struct xmp_subinstrument`.
+* an **envelope** holds one `:sustain` point, plus `:loop-start`/`:loop-end` and
+  `:scale` — exactly `struct xmp_envelope`'s `sus`, `lps`, `lpe`, `scl`.
+
+`module/instruments-for-samples` now takes the sample vector *and* one
+subinstrument map per sample, because a format with no instrument layer has to
+hand its sample header's parameters to the instrument explicitly. `pack`'s sample
+region shrank from 16 fields to 8 and its envelope region from 8 to 7;
+`pack/header-version` is **3**.
+
+## D17 — the XM parser's decisions (P10)
+
+`omkamra.xmp.formats.xm` follows `libxmp`'s `xm_load.c`. What follows is where it
+had to decide something.
+
+### The header is measured from its own size field
+
+An XM's header size field counts from the field itself, so the file's data begins
+at `headersz + 60` — not at a fixed offset, and not at `80 + headersz`. The order
+list is the `headersz - 20` bytes straight after the 80-byte fixed header, and the
+model's order table is the first `songlen` of them, zero-padded when the header
+promises more than it holds.
+
+The ID text is `"Extended Module: "` *with* its trailing space, and it is
+compared as text plus that byte rather than through `bytes/string-at`, which
+trims — an XM's name fields want trimming and its ID does not.
+
+Version 1.02/1.03 is refused (`:xm-version-102`): it stores the instruments before
+the patterns and every sample's data after them, and this player reads one
+layout. Reading the other would produce silence or noise, not an error.
+
+### `libxmp` appends an empty pattern, and that is audible
+
+`load_patterns` allocates one pattern more than the file has. It is never reached
+through an in-range order, but it changes the *count*: an order naming one past
+the last real pattern is skipped as out of range when the count equals the file's,
+and **played as silence** when the count is one higher. The parser appends it, so
+the model's `:patterns` is one longer than the file's, which is `libxmp`'s
+behaviour and not a miscount.
+
+### Effects are FT2's before they are the engine's
+
+The translation is a table of dropped effect numbers plus three corrections, all
+in `xm_load.c`: `E5x` finetune is stored biased by 8 (and `E4x`/`E7x` are off by
+one), ModPlug's `X90`/`X91`/`X9E`/`X9F` become surround and reverse, and an effect
+number FT2 does not have is zeroed — **the parameter is left standing**, which is
+what `xm_load.c` does and means such an event becomes effect 0 (arpeggio) with its
+original parameter.
+
+### The volume column is a volume or a *second* effect
+
+An XM event has room for two effects. A volume column byte of `0x10`–`0x50` is a
+plain volume (stored one higher than it means) and goes to `:vol`; anything else in
+the high nibble `0x6`–`0xf` is the event's `:f2t`/`:f2p`. The two never both
+happen.
+
+### Samples: delta-encoded, and the length is in bytes
+
+A sample's header `length` is in *bytes*; a 16-bit sample's frame count is half of
+it, and the next sample's data begins a whole declared length along either way
+(which is how `libxmp` steps over a 16-bit sample of odd byte length). The data is
+**delta-encoded** — each frame is the difference from the one before it, summed in
+the *source* width (`uint8`/`uint16` wrap) and then read as signed — so
+`omkamra.xmp.formats.pcm` gained `delta-8` and `delta-16-bit`, which integrate while
+they decode. A loop is clamped to the frames that fit and dropped when it no longer
+encloses anything.
+
+Refused rather than mis-read, each with its own `:feature`: ADPCM4 samples
+(`reserved == 0xad`), stereo samples, and an Ogg-Vorbis sample (an OXM), which is
+recognised by an `OggS` magic four bytes into the sample's data.
+
+### The instrument layer
+
+An instrument with no samples is a header and nothing else. One whose header is
+shorter than a full instrument — the sample-only form a depacker writes — keeps
+its samples but has no keymap, envelopes or vibrato, which is exactly the zeroes
+`libxmp` substitutes. A file that ends before it has declared all its instruments
+keeps the ones it has and leaves the rest empty, which is what `libxmp` does when a
+converter always claims 31 instruments.
+
+The keymap is `libxmp`'s: 121 entries, keys 12 to 107 filled from the instrument's
+96-entry sample map, everything else naming subinstrument 0, and an entry whose
+sample is not one the instrument has written as **`0xff`** — which the engine must
+read as "nothing plays for this key", not as sample 255.
+
+An envelope whose point count is zero, or more than `libxmp` will read, is off —
+points and all, because the ON flag is the only thing that says the points mean
+anything. FT2's fadeout is stored halved and doubled back, and its vibrato depth
+is scaled by four.
+
+`sub->pan`, `sub->vol`, `sub->xpo` and `sub->fin` all come from the sample header,
+which is why D16 moved them onto the subinstrument. The sample's `:c2spd` is left
+at the base rate, as `libxmp` leaves `xtra.c5spd` at `c4rate`.
+
+### Deliberately deferred
+
+The extension chunks ModPlug appends to the end of a file — `xm_load.c`'s second
+pass, which names a tracker “ModPlug Tracker 1.16” and selects `FLOW_MODE_MPT_116`
+— are not read. They select engine behaviour, so they belong with the engine
+(P13/P16), as with S3M's `flow_mode`; and the mix volume they set is the base,
+unity, which is the model's default anyway.

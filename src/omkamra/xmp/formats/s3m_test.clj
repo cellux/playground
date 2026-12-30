@@ -68,6 +68,11 @@
   [instruments]
   (:samples (parse {:orders [0] :patterns [[]] :instruments instruments})))
 
+(defn- sub-of
+  "The one subinstrument of the first instrument."
+  [module]
+  (first (:subinstruments (first (:instruments module)))))
+
 ;; ---------------------------------------------------------------------------
 ;; The header
 ;; ---------------------------------------------------------------------------
@@ -312,7 +317,10 @@
     (is (= 8 (:length sample)))
     (is (= 2 (:loop-start sample)))
     (is (= 6 (:loop-end sample)))
-    (is (= 32 (:volume sample)))
+    (is (= 32 (:volume (sub-of (parse {:orders [0] :patterns [[]]
+                                       :instruments [{:length 8 :volume 32 :flags 1
+                                                      :loop-start 2 :loop-end 6
+                                                      :data [128 200 100 0 255 64 190 128]}]})))))
     (is (contains? (:flags sample) :loop))
     (is (= [0 18432 -7168 -32768 32512 -16384 15872 0] (vec (:data sample))))))
 
@@ -347,10 +355,9 @@
 
 (deftest sample-tuning-becomes-a-transpose-and-a-finetune
   (let [sub (fn [c2spd]
-              (let [m (parse {:orders [0] :patterns [[]]
+              (sub-of (parse {:orders [0] :patterns [[]]
                               :instruments [{:length 4 :c2spd c2spd
-                                             :data [128 128 128 128]}]})]
-                (first (:subinstruments (first (:instruments m))))))]
+                                             :data [128 128 128 128]}]})))]
     (is (= [12 0] [(:transpose (sub 16726)) (:finetune (sub 16726))]))
     (testing "a sample already at C-4 needs no adjustment"
       (is (= [0 0] [(:transpose (sub 8363)) (:finetune (sub 8363))])))

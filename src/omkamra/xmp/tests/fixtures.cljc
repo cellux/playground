@@ -399,3 +399,157 @@
        (reduce (fn [out [paragraph data]]
                  (put out (* 16 (long paragraph)) data))
                out (map vector sample-paragraphs data-blocks))))))
+
+;; ---------------------------------------------------------------------------
+;; XM
+;; ---------------------------------------------------------------------------
+
+(defn- zero-padded
+  "`values` as bytes, zero-padded to exactly `length`."
+  [values length]
+  (let [kept (vec (take (long length) (map #(bit-and 0xff (long %)) values)))]
+    (into kept (repeat (- (long length) (count kept)) 0))))
+
+(defn- xm-event-bytes
+  "One packed XM event: a flag byte whose bits say which of `:note` `:ins`
+  `:vol` `:fxt` `:fxp` follow, then those fields.
+
+  `:note` is FT2's own numbering (1 is C-0), not the model's."
+  [{:keys [note ins vol fxt fxp]}]
+  (let [note? (some? note) ins? (some? ins) vol? (some? vol)
+        fxt? (some? fxt) fxp? (some? fxp)
+        flag (bit-or 0x80
+                     (if note? 0x01 0) (if ins? 0x02 0) (if vol? 0x04 0)
+                     (if fxt? 0x08 0) (if fxp? 0x10 0))]
+    (into [flag]
+          (concat (when note? [(bit-and 0xff (long note))])
+                  (when ins? [(bit-and 0xff (long ins))])
+                  (when vol? [(bit-and 0xff (long vol))])
+                  (when fxt? [(bit-and 0xff (long fxt))])
+                  (when fxp? [(bit-and 0xff (long fxp))])))))
+
+(defn xm-raw-pattern
+  "A pattern whose header is written to describe `data`, whatever bytes it holds.
+
+  A test that needs a pattern no well-formed builder would emit — a truncated
+  event, an unpacked one — builds it from this."
+  [rows data]
+  (into (vec (concat (little-quad 9) [0] (little-pair rows) (little-pair (count data))))
+        data))
+
+(defn xm-events
+  "The packed event stream of a pattern.
+
+  `rows` is a vector of rows, each a vector of cells carrying a `:channel`; a
+  channel a row does not mention is written as the one-byte empty event every
+  tracker writes."
+  [channels rows]
+  (vec (mapcat (fn [row]
+                 (mapcat (fn [channel]
+                           (if-let [cell (first (filter #(= channel (:channel %)) row))]
+                             (xm-event-bytes cell)
+                             [0x80]))
+                         (range channels)))
+               rows)))
+
+(defn xm-pattern
+  "One XM pattern's header and packed events."
+  [channels rows]
+  (xm-raw-pattern (count rows) (xm-events channels rows)))
+
+(defn- xm-sample-header
+  "One 40-byte XM sample header. `:type` bit 0 is a forward loop, bit 1 a
+  ping-pong loop and bit 4 a 16-bit sample; `:length` is in *bytes*."
+  [{:keys [name length loop-start loop-length volume finetune type pan relnote reserved]
+    :or {name "" length 0 loop-start 0 loop-length 0 volume 64 finetune 0 type 0
+         pan 128 relnote 0 reserved 0}}]
+  (into []
+        (concat (little-quad length)
+                (little-quad loop-start)
+                (little-quad loop-length)
+                [(bit-and 0xff (long volume))
+                 (bit-and 0xff (long finetune))
+                 (bit-and 0xff (long type))
+                 (bit-and 0xff (long pan))
+                 (bit-and 0xff (long relnote))
+                 (bit-and 0xff (long reserved))]
+                (padded name 22))))
+
+(defn- xm-instrument
+  "One XM instrument: its header, the sample headers, and the sample data.
+
+  `:samples` is a vector of `{:data […]} ` maps; a sample's `:data` is written
+  verbatim, so a test supplies the delta-encoded bytes the file holds and asserts
+  the frames they integrate to."
+  [{:keys [name samples size sample-map volume-envelope pan-envelope
+           vibrato-waveform vibrato-sweep vibrato-depth vibrato-rate fadeout]
+    :or {name "" samples [] sample-map (vec (repeat 96 0)) fadeout 0}}]
+  (let [sample-headers (mapv xm-sample-header samples)
+        extended (when (>= (long (or size 241)) 241)
+                   (let [v (or volume-envelope {}) p (or pan-envelope {})
+                         v-points (vec (take 24 (concat (:points v) (repeat 24 0))))
+                         p-points (vec (take 24 (concat (:points p) (repeat 24 0))))]
+                     (concat sample-map
+                             (mapcat little-pair v-points)
+                             (mapcat little-pair p-points)
+                             [(or (:count v) 0) (or (:count p) 0)
+                              (or (:sustain v) 0) (or (:loop-start v) 0) (or (:loop-end v) 0)
+                              (or (:sustain p) 0) (or (:loop-start p) 0) (or (:loop-end p) 0)
+                              (or (:type v) 0) (or (:type p) 0)
+                              (or vibrato-waveform 0) (or vibrato-sweep 0)
+                              (or vibrato-depth 0) (or vibrato-rate 0)]
+                             (little-pair (or fadeout 0)))))]
+    (into []
+          (concat (little-quad (or size 241))
+                  (padded name 22)
+                  [0]
+                  (little-pair (count samples))
+                  (little-quad 40)
+                  (or extended [])
+                  (mapcat identity sample-headers)
+                  (mapcat (comp #(mapv (fn [byte] (bit-and 0xff (long byte))) %) :data)
+                          samples)))))
+
+(defn xm-file
+  "Assemble a synthetic XM byte buffer.
+
+  * `:name`, `:tracker` (20 bytes), `:orders` (padded to `:headersz - 20`),
+    `:channels`, `:restart`, `:version`, `:flags`, `:speed`, `:bpm`
+  * `:patterns` — a vector of rows-of-cells, or `nil` for a pattern that stores
+    nothing (an empty 9-byte header)
+  * `:instruments` — a vector of maps for `xm-instrument`
+  * `:headersz` — the header size field; the data begins at `headersz + 60`"
+  [{:keys [name tracker orders channels restart version flags speed bpm headersz patterns instruments]
+    :or {name "" tracker "FastTracker v2.00" orders [] channels 4 restart 0
+         version 0x0104 flags 0 speed 6 bpm 125 headersz 276
+         patterns [] instruments []}}]
+  (let [header (into []
+                     (concat (padded "Extended Module:" 16)
+                             [(int \space)]
+                             (padded name 20)
+                             [0x1a]
+                             (padded tracker 20)
+                             (little-pair version)
+                             (little-quad headersz)
+                             (little-pair (count orders))
+                             (little-pair restart)
+                             (little-pair channels)
+                             (little-pair (count patterns))
+                             (little-pair (count instruments))
+                             (little-pair flags)
+                             (little-pair speed)
+                             (little-pair bpm)))
+        order-bytes (zero-padded orders (- (long headersz) 20))
+        patterns-bytes (vec (mapcat (fn [pattern]
+                                      (cond
+                                        (nil? pattern)
+                                        (concat (little-quad 9) [0] (little-pair 0) (little-pair 0))
+                                        (and (map? pattern) (contains? pattern :bytes))
+                                        (vec (:bytes pattern))
+                                        (and (map? pattern) (contains? pattern :events))
+                                        (xm-raw-pattern (:rows pattern 0)
+                                                        (xm-events channels (:events pattern)))
+                                        :else (xm-pattern channels pattern)))
+                                    patterns))
+        instruments-bytes (vec (mapcat xm-instrument instruments))]
+    (->bytes (into [] (concat header order-bytes patterns-bytes instruments-bytes)))))

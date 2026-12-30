@@ -36,7 +36,7 @@
                                     {:sample 1 :volume 32 :nna :continue
                                      :dct :note :dca :fade}]
                    :volume-envelope {:flags #{:on :sustain} :scale 2
-                                     :sustain-start 1 :sustain-end 2
+                                     :sustain 1
                                      :points [[0 64] [10 32] [20 0]]}}]}))
 
 (deftest the-header-round-trips
@@ -120,8 +120,8 @@
     (is (= 2 (:length second-sample)))
     (is (= 0 (:loop-start second-sample)))
     (is (= 2 (:loop-end second-sample)))
-    (is (= 32 (:volume second-sample)))
     (is (= 8363 (:c2spd second-sample)) "the default tuning")
+    (is (nil? (:volume second-sample)) "a sample carries no volume; the sub does")
     (is (= (module/bit-mask module/sample-flags #{:loop :16-bit})
            (:flags second-sample)))))
 
@@ -144,8 +144,7 @@
       (is (= (module/bit-mask module/envelope-flags #{:on :sustain}) (:flags envelope)))
       (is (= 3 (:point-count envelope)))
       (is (= 2 (:scale envelope)))
-      (is (= 1 (:sustain-start envelope)))
-      (is (= 2 (:sustain-end envelope)))
+      (is (= 1 (:sustain envelope)))
       (is (= [0 64] (pack/envelope-point packed 0 0 0)))
       (is (= [20 0] (pack/envelope-point packed 0 0 2))))
     (is (= -1 (:points-offset (pack/envelope packed 0 1)))

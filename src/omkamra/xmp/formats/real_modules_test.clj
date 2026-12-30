@@ -15,6 +15,7 @@
             [clojure.test :refer [deftest is testing]]
             [omkamra.xmp.formats.mod :as mod]
             [omkamra.xmp.formats.s3m :as s3m]
+            [omkamra.xmp.formats.xm :as xm]
             [omkamra.xmp.module :as module]))
 
 (def ^:private module-extensions
@@ -53,6 +54,7 @@
   "Parse `buffer` with whichever parser recognizes it."
   [buffer]
   (cond
+    (xm/probe buffer) (xm/parse buffer)
     (s3m/probe buffer) (s3m/parse buffer)
     (mod/probe buffer) (mod/parse buffer)
     :else (throw (ex-info "no parser recognizes this file"
@@ -69,5 +71,5 @@
           (let [module (parse-any (read-bytes file))]
             (is (module/valid? module))
             (is (pos? (count (:patterns module))))
-            (is (every? (fn [pattern] (= 64 (:rows pattern))) (:patterns module)))
+            (is (every? (fn [pattern] (<= 1 (:rows pattern) 256)) (:patterns module)))
             (is (<= 1 (count (:orders module))))))))))
