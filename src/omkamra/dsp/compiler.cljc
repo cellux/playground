@@ -291,6 +291,9 @@
                                         :entry entry
                                         :precision precision
                                         :data? (boolean (seq (get-in definition [:process :data])))
+                                        :execution (get-in definition
+                                                           [:process :execution]
+                                                           :frame)
                                         :wasm-math (:wasm-math options)
                                         :float->int (:float->int options)})]
      (when (seq problems)

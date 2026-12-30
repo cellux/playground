@@ -205,20 +205,58 @@ any host reads back through the ABI. Design is `D8`.
 
 `clj-kondo` and `cljfmt` are clean over the touched paths.
 
+## 2026-12-30T15:56Z — P4 done (Ext 4: block-mode execution and the `frame` binding)
+
+A process can now opt into a body that runs **once** per `process()` call and owns
+the block. Design is `D9`.
+
+- **Declaration** (`descriptor.cljc`) — `:process {:execution :block}`, default
+  `:frame`; normalized into the process map and carried on the IR as `:execution`.
+- **Lowering** (`ir/lowering.cljc`) — a block body gets a mutable int `frame` local
+  (declared first, initial 0) and the same `frames`/`sample-rate` bindings as
+  before. `frame-index` returns the index as written in block mode — absolute, not
+  `frame + offset` — while region indices, the implicit sample/lane reads, and the
+  implicit output store use the `frame` local. `process-bindings` takes the
+  current-frame node so the sample and lane/shared reads point at it.
+- **Targets** — JS (`targets/js.cljc`) and Wasm (`targets/wasm.cljc`) emit no frame
+  loop and no frame counter in block mode; the interpreter
+  (`targets/interpreter.cljc`) executes the body once with `:frame` 0. The JVM
+  backend's once-per-frame method is deferred, so `:jvm` is gated.
+- **Capability** (`targets/capability.cljc`) — a new `:execution` capability:
+  `#{:frame :block}` on interpreter/JS/Wasm, `#{:frame}` on JVM; a block-mode
+  definition on `:jvm` is refused as `:unsupported-capability` before lowering.
+- **Tests** — `tests/block.clj` (5 tests: the ramp, the `frame` local, the
+  `sample-rate` binding, frame mode unchanged, and the JVM refusal); a
+  `refuse-capability-block-on-jvm` vector; and two browser rows (JavaScript and
+  Wasm) that run the ramp and compare it with the interpreter.
+
+**Known limitation.** A block body that calls a *frame-needing* callee is untested
+and not yet correct on the interpreter: a callee's `{:op :frame}` reads the shared
+`:frame` context, which block mode leaves at 0. JS/Wasm are unaffected (a callee
+receives the frame as a parameter, resolved to the entry's `frame` local).
+
+**P4 gate.** `(omkamra.dsp.tests.suite/run-all!)` is green:
+- JVM: `443 tests, 3720 assertions, 0 failures, 6 budgets met (~98s)`;
+- page: `87/87 checks`; `js 60/60`, `wasm 60/60`, shared `1/1`, 3 budgets each;
+- parity `353 cases, 0 gaps`; coverage `0 unowned`; all three targets green.
+
+`clj-kondo` and `cljfmt` are clean over the touched paths.
+
 ## HANDOFF
 
-P0–P3 are complete. Next is **P4** (`omkamra.dsp` Ext 4: block-mode execution and
-an explicit `frame` binding):
+P0–P4 are complete. Next is **P5** (`omkamra.dsp` Ext 3: shared process state and
+external data buffers from callees):
 
-1. `:process {:execution :block}`, defaulting to the current `:frame` shape.
-2. `context-bindings` (`ir/lowering.cljc`) exposes `frame`/`frames`/`sample-rate`
-   in block mode; `buffer-load`/`buffer-store` accept absolute frame indexing; the
-   literal `for (frame = 0; …)` wrapper is dropped for a block body.
-3. `targets/js.cljc`/`targets/wasm.cljc` emit the once-per-block body; the
-   interpreter mirrors it; `:jvm` gated if deferred.
-4. Gate: a block-mode process writes an absolute-frame ramp and reads it back
-   identically on interpreter, JS, and Wasm; frame-mode definitions unchanged.
+1. Let callees in a compilation unit read/write declared process-level state and
+   external data buffers without private per-call-site copies — e.g. explicit
+   buffer/state reference parameters, or process-scoped helpers compiled with
+   access to the entry's arena and data descriptors.
+2. Update linker/IR/inlining validation: recursion stays rejected; a callee with
+   `:calls?` still emits a real call rather than exploding the statement count.
+3. Gate `:jvm` if deferred.
+4. Gate: a multi-callee engine compiles within `inlining-statement-limit` and
+   matches the fully-inlined interpreter oracle on interpreter/JS/Wasm.
 
-Then P5 (Ext 3, shared state from callees), P6 (Ext 6, `data-base` +
-`memory.grow`, superseding `D6`'s static `:capacity`), then P7–P19 (module model,
-parsers, scanner, engine, worklet host, UI). The rest of `PHASES.md` is unstarted.
+Then P6 (Ext 6, `data-base` + `memory.grow`, superseding `D6`'s static
+`:capacity`), then P7–P19 (module model, parsers, scanner, engine, worklet host,
+UI). The rest of `PHASES.md` is unstarted.

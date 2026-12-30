@@ -938,30 +938,32 @@
               ;; control entries seeded here stay put. A `with-buffers` region is
               ;; call-partition state (F2, D57), so it needs no entry here.
               control-locals (seeded-locals (:controls ir) controls)]
-          (dotimes [frame frames]
-            (execute-statement
-             (:frame-body ir)
-             control-locals
-             (cond-> {:input input
-                      :output output
-                      :channels (:channels ir)
-                      ;; Each buffer's own channel count: the input and output
-                      ;; widths are independent now (N6/R7e), so a load's channel
-                      ;; bound is the buffer's, not the process's.
-                      :buffer-channels (into {}
-                                             (map (juxt :id :channels))
-                                             (:buffers ir))
-                      :channel 0
-                      :frame frame
-                      :frames frames
-                      :sample-rate sample-rate
-                      :state state
-                      :data data
-                      :definitions (:definitions ir)}
-               ;; Buffers resolve by id, so the lane and shared regions need
-               ;; only to be present under their own names.
-               lanes (assoc :lanes lanes)
-               shared (assoc :shared shared))))
+          (let [context (cond-> {:input input
+                                 :output output
+                                 :channels (:channels ir)
+                                 ;; Each buffer's own channel count: the input and
+                                 ;; output widths are independent now (N6/R7e), so
+                                 ;; a load's channel bound is the buffer's.
+                                 :buffer-channels (into {}
+                                                        (map (juxt :id :channels))
+                                                        (:buffers ir))
+                                 :channel 0
+                                 :frames frames
+                                 :sample-rate sample-rate
+                                 :state state
+                                 :data data
+                                 :definitions (:definitions ir)}
+                          ;; Buffers resolve by id, so the lane and shared regions
+                          ;; need only be present under their own names.
+                          lanes (assoc :lanes lanes)
+                          shared (assoc :shared shared))]
+            (if (= :block (:execution ir))
+              ;; A block body runs once and carries its own `frame` local (Ext 4).
+              (execute-statement (:frame-body ir) control-locals
+                                 (assoc context :frame 0))
+              (dotimes [frame frames]
+                (execute-statement (:frame-body ir) control-locals
+                                   (assoc context :frame frame)))))
           nil)))))
 
 (defn process

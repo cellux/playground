@@ -213,12 +213,24 @@
                  (mapv #(assoc % :dsp/definition id) (:diagnostics module)))
                (sort-by (comp str key) definitions))))
 
-(defn- frame-index
-  "Lower a source buffer offset to an absolute per-frame index.
+(defn- frame-index-node
+  "The current-frame reference as an IR node.
 
-  Literal offsets retain the compact `:frame-offset` representation. Dynamic
-  offsets are explicit typed expressions so the interpreter can check them at
-  the access site and target backends can either lower or reject them honestly."
+  Frame mode uses the target's implicit `:frame` op; a block-mode body (Ext 4)
+  owns a mutable `frame` local, so the same reference is an ordinary local read."
+  [env]
+  (if (:block? env)
+    {:op :local :name 'frame :type :int}
+    {:op :frame :type :int}))
+
+(defn- frame-index
+  "Lower a source buffer offset to an index into a frame-indexed buffer.
+
+  In frame mode the index is relative to the target's current frame: a literal
+  offset retains the compact `:frame-offset` representation, and a dynamic one is
+  an explicit typed `:frame-plus` expression so the interpreter can check it at
+  the access site. In block mode the body indexes absolutely — there is no
+  implicit current frame — so the lowered index is used as written (Ext 4)."
   [form offset env]
   (let [offset (lower-value offset env)]
     (expect-type! :int (:value offset) form)
@@ -227,9 +239,11 @@
         (fail "DSP buffer offsets must not be negative"
               {:form form :offset (:value value)}))
       {:statements (:statements offset)
-       :value (if (= :const (:op value))
-                {:op :frame-offset :offset (:value value) :type :int}
-                {:op :frame-plus :offset value :type :int})})))
+       :value (cond
+                (:block? env) value
+                (= :const (:op value)) {:op :frame-offset :offset (:value value)
+                                        :type :int}
+                :else {:op :frame-plus :offset value :type :int})})))
 
 (defn- channel-and-offset
   [form args]
@@ -856,11 +870,11 @@
   addressing with a channel stride and the current frame — the same shape the lane
   and shared regions use, but per call site. `channel` and `offset` are IR int
   nodes or raw constants; a constant channel (the usual case) is one."
-  [channel offset stride]
+  [channel offset stride frame]
   (let [int-value (fn [x] (if (map? x) x (const-int x)))]
     (int-binary :+ (int-binary :+ (int-binary :* (int-value channel) (const-int stride))
                                (int-value offset))
-                {:op :frame :type :int})))
+                frame)))
 
 (defn- region-slot
   "The region backing a buffer id at this point in lowering, or nil.
@@ -895,7 +909,8 @@
           :state-id (:state-id region)
           :index (:index region)
           :element-index (region-element-index (:value channel) (:value offset)
-                                               (:stride region))
+                                               (:stride region)
+                                               (frame-index-node env))
           :size (:size region)
           :type :float
           :effects #{:read-state}}))
@@ -937,7 +952,8 @@
                    :index (:index region)
                    :element-index (region-element-index (:value channel)
                                                         (:value offset)
-                                                        (:stride region))
+                                                        (:stride region)
+                                                        (frame-index-node env))
                    :size (:size region)
                    :type :float
                    :value (:value value)
@@ -2902,7 +2918,8 @@
   region into it; `:rate :block` never has a region. A voice lane belongs to a
   *control*, so a fused entry's expanded slots name one base lane and read it
   from their own slice (F4), which is what the binding's `:lane` and `:slot` say."
-  [definition state-bindings frame-capacity input-channels control-bindings]
+  [definition state-bindings frame-capacity input-channels control-bindings
+   frame-node]
   (let [process (:process definition)
         input? (process-input? definition)
         sample-name (when input?
@@ -3042,7 +3059,9 @@
         ;; implicit channel is always 0. A multi-channel process indexes the
         ;; output buffer explicitly.
         channel 0
-        index {:op :frame :type :int}
+        ;; The current-frame reference: the target's implicit `:frame` in frame
+        ;; mode, the block body's own `frame` local in block mode (Ext 4).
+        index frame-node
         sample-expression {:op :buffer-load
                            :buffer-id :input
                            :channel channel
@@ -3253,6 +3272,13 @@
                      (update :control-bindings
                              descriptor/normalize-control-bindings)))
          process (:process definition)
+         ;; Ext 4: a block-mode body runs once per `process()` call and owns an
+         ;; explicit, mutable `frame`; every other definition is frame mode.
+         execution (or (:execution process) :frame)
+         block? (= :block execution)
+         frame-node (if block?
+                      {:op :local :name 'frame :type :int}
+                      {:op :frame :type :int})
          data (vec (:data process))
          _ (normalized-definition! definition)
          ;; Count each audio width from the body when the caller did not declare
@@ -3302,7 +3328,10 @@
                                   descriptor/default-frame-capacity))
          {:keys [bindings controls lanes shared frames sample-rate lane-slots]}
          (process-bindings definition (:bindings expanded) frame-capacity
-                           input-channels (:control-bindings options))
+                           input-channels (:control-bindings options) frame-node)
+         ;; A block-mode body names `frame`, a mutable int it advances itself.
+         bindings (cond-> bindings
+                    block? (assoc 'frame {:name 'frame :type :int :kind :local}))
          ;; Callees are lowered first, in dependency order, so every call site can
          ;; allocate its state partition (D19). A lane is read only in the entry,
          ;; where the binding is made (N7), so a callee needs no lane context --
@@ -3324,7 +3353,8 @@
          env (assoc (environment bindings (signatures definitions) (or options {})
                                  (into {} (map (juxt :id identity) buffers))
                                  modules)
-                    :data (into {} (map (juxt :name identity)) data))
+                    :data (into {} (map (juxt :name identity)) data)
+                    :block? block?)
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
          _ (reset! (:scratch env) {:next total-state :entries []})
@@ -3342,7 +3372,7 @@
                                 {:op :buffer-store
                                  :buffer-id :output
                                  :channel channel
-                                 :index {:op :frame :type :int}
+                                 :index frame-node
                                  :value value
                                  :effects #{:write-memory}})
                               (:record-leaves (:value output))
@@ -3360,7 +3390,7 @@
                         {:op :buffer-store
                          :buffer-id :output
                          :channel 0
-                         :index {:op :frame :type :int}
+                         :index frame-node
                          :value {:op :local :name (:name output-local) :type :float}
                          :effects #{:write-memory}})
          state-results
@@ -3382,6 +3412,9 @@
          frame-statements
          (vec
           (concat
+           ;; A block body owns its current frame (Ext 4): a mutable int the
+           ;; target does not advance, declared first so the rest is in scope.
+           (when block? [{:op :declare :name 'frame :type :int :init (const-int 0)}])
            (:statements output)
            (when output-declaration [output-declaration])
            (mapcat :statements (remove nil? state-results))
@@ -3420,6 +3453,7 @@
          ir {:op :process
              :name (:name definition)
              :id entry-id
+             :execution execution
              ;; `:channels` is the *output* width (N6/R7e); the input width is
              ;; its own because a mono->stereo voice is the point.
              :channels channels

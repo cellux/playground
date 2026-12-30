@@ -26,6 +26,7 @@
             [omkamra.dsp.harness.suites.js :as suites.js]
             [omkamra.dsp.harness.suites.wasm :as suites.wasm]
             [omkamra.dsp.tests.automation]
+            [omkamra.dsp.tests.block]
             [omkamra.dsp.tests.combinators]
             [omkamra.dsp.tests.compare]
             [omkamra.dsp.tests.composition]

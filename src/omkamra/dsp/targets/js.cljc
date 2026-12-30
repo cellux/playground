@@ -250,6 +250,9 @@
                 :sample-rate (:sample-rate ir)
                 :lanes (:lanes ir)
                 :shared (:shared ir)
+                ;; Ext 4: a block body runs once and owns its `frame`, so the
+                ;; target emits no frame loop and no frame counter.
+                :block? (= :block (:execution ir))
                 :frame-body (lower-statement (:frame-body ir))
                 ;; Definitions this target was asked to call, in emission order;
                 ;; the rest were copied into their call sites (D47).
@@ -820,19 +823,23 @@
                           (callee-form (get names id) definition))
                         (:definitions js-ir)))
         frame (with-meta frame-counter {:mutable true})
-        ;; One evaluation per frame (D40): no channel loop.
+        ;; One evaluation per frame (D40): no channel loop. A block body (Ext 4)
+        ;; runs once; its own `frame` is an IR local, so no counter or loop is
+        ;; emitted and the body sees `frames` as an ordinary context value.
         body (binding [*callee* {:names names :layout layout
                                  :float-base nil :int-base nil}]
                (normalize-booleans
                 (:controls js-ir)
-                (list 'let [frame 0]
-                      (list 'while (list '< frame-counter 'frames)
-                            (cons 'do
-                                  (concat
-                                   (statement-forms [(:frame-body js-ir)])
-                                   [(list 'set! frame-counter
-                                          (list i32-helper
-                                                (list '+ frame-counter 1)))]))))))]
+                (if (:block? js-ir)
+                  (cons 'do (statement-forms [(:frame-body js-ir)]))
+                  (list 'let [frame 0]
+                        (list 'while (list '< frame-counter 'frames)
+                              (cons 'do
+                                    (concat
+                                     (statement-forms [(:frame-body js-ir)])
+                                     [(list 'set! frame-counter
+                                            (list i32-helper
+                                                  (list '+ frame-counter 1)))])))))))]
     (list 'defn (with-meta 'createKernel {:export true}) []
           (list 'let [state-arena (float-arena-form layout)
                       state-int-arena (int-arena-form layout)

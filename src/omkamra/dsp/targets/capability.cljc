@@ -36,19 +36,25 @@
   {:interpreter {:entries #{:function :process}
                  :calls? false
                  :float->int #{:saturating}
-                 :data true}
+                 :data true
+                 :execution #{:frame :block}}
    :jvm {:entries #{:function :process}
          :calls? true
          :float->int #{:saturating :native}
-         :data false}
+         :data false
+         ;; Block mode (Ext 4) is delivered on the interpreter, JS, and Wasm;
+         ;; the JVM backend's once-per-frame method is deferred.
+         :execution #{:frame}}
    :js {:entries #{:function :process}
         :calls? true
         :float->int #{:saturating :native}
-        :data true}
+        :data true
+        :execution #{:frame :block}}
    :wasm {:entries #{:process}
           :calls? true
           :float->int #{:saturating :native}
           :data true
+          :execution #{:frame :block}
           :wasm-math {:f32 #{:polynomial :table}
                       :f64 #{:polynomial}}}})
 
@@ -91,7 +97,11 @@
     (str "it serves :float->int " (served-names supported) ", not " requested)
 
     :data
-    "it does not yet serve external typed data buffers"))
+    "it does not yet serve external typed data buffers"
+
+    :execution
+    (str "it serves :execution " (served-names supported) ", not "
+         requested)))
 
 (defn problems
   "Unsupported requests for `target`, as data.
@@ -102,9 +112,10 @@
   ;; The target's declarations and the caller's requests need distinct names.
   ;; Binding both to `checks` would compare the table against itself and make
   ;; the check quietly unreachable.
-  (let [{:keys [entries wasm-math float->int data]} (targets target)
+  (let [{:keys [entries wasm-math float->int data execution]} (targets target)
         requested-wasm-math (:wasm-math options)
         requested-float->int (:float->int options)
+        requested-execution (:execution options)
         wasm-math-at (get wasm-math precision)]
     (cond-> []
       (and entry (seq entries) (not (contains? entries entry)))
@@ -130,7 +141,15 @@
       ;; that can serve them; requesting one on a target that cannot is refused
       ;; here rather than deep inside a backend.
       (and data? (not data))
-      (conj {:capability :data :requested true :supported false}))))
+      (conj {:capability :data :requested true :supported false})
+
+      ;; A block-mode process (Ext 4) needs a target that runs the body once;
+      ;; the JVM backend's once-per-frame method is deferred, so it is refused
+      ;; here rather than emitting a frame loop it does not want.
+      (and requested-execution
+           (not (contains? (or execution #{}) requested-execution)))
+      (conj {:capability :execution :requested requested-execution
+             :supported (or execution #{})}))))
 
 (defn describe
   "One sentence naming every unsupported request and what the target serves."

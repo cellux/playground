@@ -718,6 +718,19 @@
               :options {:target :interpreter :float->int :native}}
       :kind :unsupported-capability
       :context {:target :interpreter}}
+     {:id :refuse-capability-block-on-jvm
+      ;; Block mode (Ext 4) runs on the interpreter, JS, and Wasm; the JVM
+      ;; backend's once-per-frame method is deferred, so it refuses the request.
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'block-process
+                           :params []
+                           :process {:input false :execution :block :controls []}
+                           :return-type :void
+                           :body ['(buffer-store :output 0 0 1.0)]}
+              :options {:target :jvm :entry :process}}
+      :kind :unsupported-capability
+      :context {:target :jvm :entry :process}}
      {:id :refuse-option-unknown-value
       :stage :compile
       :input {:definition gain

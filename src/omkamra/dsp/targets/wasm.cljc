@@ -1550,9 +1550,12 @@
     :else 0))
 
 (defn- emit-process
-  [{:keys [channels controls locals frame-body buffers lanes shared]}]
+  [{:keys [channels controls locals frame-body buffers lanes shared execution]}]
   (binding [*temps* (atom [])]
-    (let [;; A generator (`:input false`, D23) has no input buffer, so it takes no
+    (let [;; Ext 4: a block body runs once and owns its `frame` local, so no frame
+        ;; counter and no frame loop are emitted.
+          block? (= :block execution)
+        ;; A generator (`:input false`, D23) has no input buffer, so it takes no
         ;; input pointer and the export arity matches the derived indices.
           input? (boolean (some #(= :input (:direction %)) buffers))
           params (concat
@@ -1577,14 +1580,18 @@
                   (when (seq shared)
                     [(wat-form "param" (wat-symbol "$shared")
                                (wat-symbol "i32"))]))
-        ;; Emit the loop first: a builtin that duplicates an operand asks for a
+        ;; Emit the body first: a builtin that duplicates an operand asks for a
         ;; scratch local while the body is being emitted (Bug 14).
-          frame-loop (emit-frame-loop frame-body)
+          frame-body-forms (if block?
+                             (flatten-forms (emit-statement frame-body))
+                             (emit-frame-loop frame-body))
           local-forms (concat
                        (when (> channels 1)
                          [(wat-form "local" (wat-symbol "$channel")
                                     (wat-symbol "i32"))])
-                       [(wat-form "local" (wat-symbol "$frame") (wat-symbol "i32"))]
+                       (when-not block?
+                         [(wat-form "local" (wat-symbol "$frame")
+                                    (wat-symbol "i32"))])
                        (map #(wat-form "local" (loop-counter-name %)
                                        (wat-symbol "i32"))
                             (range 1 (inc (bounded-loop-count frame-body))))
@@ -1592,9 +1599,11 @@
                                        (wat-symbol (wasm-type (:type %))))
                             locals)
                        (temp-local-forms))
-          loop-body
-          [(wat-form "local.set" (wat-symbol "$frame") (wat-form "i32.const" 0))
-           frame-loop]]
+          loop-body (if block?
+                      frame-body-forms
+                      [(wat-form "local.set" (wat-symbol "$frame")
+                                 (wat-form "i32.const" 0))
+                       frame-body-forms])]
       (apply list
              (concat [(wat-symbol "func") (wat-symbol "$process")
                       (wat-form "export" "process")]

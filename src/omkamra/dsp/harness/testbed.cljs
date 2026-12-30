@@ -2058,6 +2058,53 @@
                (-> (telemetry-target-test target :f64)
                    (.then (clojure.core/fn [f64] [f32 f64])))))))
 
+;; ---------------------------------------------------------------------------
+;; Block-mode execution on the JavaScript and Wasm targets (Ext 4, P4)
+;; ---------------------------------------------------------------------------
+
+(dsp/defn block-ramp-fixture
+  "Ext 4: a block body runs once, writes each absolute frame of a ramp, and
+  advances its own `frame` itself."
+  {:process {:input false :execution :block :controls []}}
+  []
+  (while (< frame frames)
+    (do (buffer-store :output 0 frame (int->float frame))
+        (set! frame (+ frame 1)))))
+
+(defn- block-target-test
+  "Run the block fixture on one browser target and compare the ramp with the
+  interpreter. The target emits no frame loop, so a body that only runs once
+  would leave everything past frame 0 at zero."
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        row-name (str label " block mode")
+        frames 8
+        options {:entry :process :precision :f32}
+        interpreter-art (dsp/compile block-ramp-fixture
+                                     (assoc options :target :interpreter))
+        iout (js/Float32Array. frames)
+        _ (dsp/process! interpreter-art {:output iout :frames frames
+                                         :sample-rate 48000.0})
+        expected (real->vector iout)
+        artifact (dsp/compile block-ramp-fixture (assoc options :target target))]
+    (-> (loaded-module artifact target)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 out (js/Float32Array. frames)]
+             (dsp/process! runner {:output out :frames frames :sample-rate 48000.0})
+             (let [actual (real->vector out)]
+               (require! (= actual expected)
+                         (str "the " label " block-mode check drifted: "
+                              (pr-str actual) " vs " (pr-str expected)))
+               (require! (= (vec (range frames)) (mapv long actual))
+                         (str "the " label " block ramp is not 0..n: "
+                              (pr-str actual)))
+               {:name row-name
+                :passed? true
+                :detail (str "ran one block body once and wrote absolute frames on "
+                             label)})))))))
+
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
   pool: the same shared lane, the same note, the same block.
@@ -6318,6 +6365,10 @@
                      (fn [] (telemetry-tests :js)))
                    (when (selected? selection "Wasm telemetry slots")
                      (fn [] (telemetry-tests :wasm)))
+                   (when (selected? selection "JavaScript block mode")
+                     (fn [] (-> (block-target-test :js) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm block mode")
+                     (fn [] (-> (block-target-test :wasm) (.then (fn [r] [r])))))
                    (when (selected? selection "instance independence")
                      (fn [] (instance-independence-tests)))
                    (when (selected? selection "sample-accurate scheduling")

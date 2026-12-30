@@ -149,3 +149,26 @@ offset is the only correct source.
 Unlike a builtin special, a declared telemetry slot is added to the state whether
 or not the body writes it — the declaration is the contract, and a host reads a
 still-initial value rather than finding the slot absent.
+
+## D9 — Ext 4 block mode runs the body once and gives it its own `frame`
+
+`:process {:execution :block}` (default `:frame`) makes the body run **once** per
+`process()` call. `frames` and `sample-rate` stay ordinary context bindings, and
+the body gains an explicit, mutable int `frame` local initialised to 0. The target
+emits no frame loop and no frame counter; the body advances `frame` (or its own
+counter) itself. A `:frame` definition is unchanged — the target still wraps the
+body in the frame loop and the body's buffer indices are relative to that loop's
+frame.
+
+Buffer indices written in a block body are **absolute**: there is no implicit
+current frame to add, so `:frame-offset`/`:frame-plus` are not produced from source
+indices. The ops that *are* inherently "at the current frame" — the implicit input
+sample read, a frame-rate lane/shared read, and the implicit scalar/tuple output
+store — resolve to the body's `frame` local instead of an implicit frame op. A body
+that wants a per-frame pass therefore advances `frame` and uses it as the absolute
+index (`(buffer-store :output 0 frame v)`), or keeps its own counter.
+
+Block mode is served on `:interpreter`, `:js`, and `:wasm`. The JVM backend's
+once-per-frame method is deferred: `:jvm` declares `:execution #{:frame}` in
+`capability.cljc`, so a block-mode definition requested for `:jvm` is refused as
+`:unsupported-capability` before lowering rather than emitting a frame loop.

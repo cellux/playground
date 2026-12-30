@@ -193,12 +193,18 @@
    [:name Name]
    [:type {:optional true} [:enum :int :float]]])
 
+;; How a process body runs (Ext 4): once per frame (the default), or once per
+;; `process()` call with an explicit `frame`.
+(def ^:private ExecutionSource
+  [:enum :frame :block])
+
 (def ^:private ProcessSource
   [:map {:closed true}
    [:input {:optional true} [:or false? ProcessPortSource]]
    [:output {:optional true} ProcessPortSource]
    [:controls {:optional true} [:vector ControlSource]]
    [:telemetry {:optional true} [:vector TelemetrySource]]
+   [:execution {:optional true} ExecutionSource]
    ;; `:channels N` is symmetric shorthand for `N` in and `N` out; the two
    ;; asymmetric counts override it per direction (N6/R7e).
    [:channels {:optional true} int?]
@@ -978,6 +984,7 @@
        :output output
        :frames frames
        :sample-rate sample-rate
+       :execution (or (:execution process) :frame)
        :telemetry telemetry
        :controls controls
        ;; `:channels` keeps its historical meaning -- the *output* width -- so a
