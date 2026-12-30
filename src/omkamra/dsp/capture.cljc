@@ -158,7 +158,13 @@
         ;; `dsp/fn`) or an `:inline true` spec key (D47).
         inline? (boolean (or (:inline spec)
                              (:inline (meta name))
-                             (:inline (meta form))))]
+                             (:inline (meta form))))
+        ;; A callee compiled against the entry's arena rather than a private
+        ;; partition (Ext 3): it reads/writes the process's declared state by
+        ;; name, so the call site passes base zero.
+        process-scoped? (boolean (or (:process-scoped spec)
+                                     (:process-scoped (meta name))
+                                     (:process-scoped (meta form))))]
     (when (contains? spec :params)
       (fail (str label " takes its parameters as a vector after the options map")
             source form [:params] {:name name}))
@@ -199,6 +205,7 @@
                :resolution (resolution references aliases refers)}
         (some? doc) (assoc :doc doc)
         inline? (assoc :inline true)
+        process-scoped? (assoc :process-scoped true)
         (contains? spec :process)
         (assoc :process (:process spec))
         (contains? spec :options)

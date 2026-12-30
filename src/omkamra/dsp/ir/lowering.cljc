@@ -1748,7 +1748,14 @@
           ;; base is resolved relative to the enclosing module, and the rebased
           ;; slots extend the enclosing arena.
           callee (get (:modules env) function-id)
-          partition-size (or (:state-size callee) 0)
+          ;; A process-scoped callee (Ext 3) addresses the entry's own state, so
+          ;; it takes no partition and its base is zero. Only the entry may call
+          ;; it: anywhere else a zero base would name the caller's own slots.
+          process-scoped? (boolean (:process-scoped callee))
+          _ (when (and process-scoped? (not (:entry? env)))
+              (fail "a process-scoped definition can only be called from the process entry"
+                    {:form form :function-id function-id}))
+          partition-size (if process-scoped? 0 (or (:state-size callee) 0))
             ;; Every call site owns a partition, even when its callee has no state:
             ;; the partition *is* the site's identity — the slot a fused host
             ;; resets and reads a special from (D70). A stateless site's range is
@@ -1760,7 +1767,7 @@
           _ (swap! (:call-partitions env) conj
                    {:function-id function-id
                     :base partition-base :size partition-size})
-          _ (when (pos? partition-size)
+          _ (when (and (pos? partition-size) (not process-scoped?))
               (swap! (:state-more env) into
                      (rebase-slots partition-base (:state callee)))
               (swap! (:records-more env) into
@@ -1802,19 +1809,22 @@
                 :record-leaves (when (and (empty? out-slots)
                                           (= :record (:return-type signature)))
                                  (:return-fields signature))
-                :state-base partition-base
+                :state-base (if process-scoped? 0 partition-base)
                     ;; The callee's inlining request travels with the call site
                     ;; (D47), so a target that can call still copies what it was
-                    ;; asked to copy.
-                :inline (boolean (:inline signature))
+                    ;; asked to copy. A process-scoped callee is never inlined:
+                    ;; its absolute indices must not be rebased by D19.
+                :inline (boolean (and (:inline signature) (not process-scoped?)))
                     ;; A call site whose callee has no state is stateless:
                     ;; `partition-base` is always an integer (0 for the first
                     ;; site), so testing it for truthiness tagged every stateless
                     ;; call as stateful (CURRENT_STATUS bug 5). The size is what
-                    ;; says whether there is state to touch.
-                :effects (if (pos? partition-size)
-                           #{:call :read-state :write-state}
-                           #{:call})}]
+                    ;; says whether there is state to touch. A process-scoped
+                    ;; callee touches the entry's state regardless.
+                :effects (cond
+                           process-scoped? (into #{:call} (:effects callee))
+                           (pos? partition-size) #{:call :read-state :write-state}
+                           :else #{:call})}]
       (if (seq out-slots)
             ;; The value is the out-slots of the call site's partition, read back
             ;; after the call.
@@ -2467,10 +2477,17 @@
   binding makes the read (N7); a callee receives the control as an ordinary
   argument, so no lane context travels."
   ([definition] (lower* definition {}))
-  ([definition {:keys [functions definition-id options modules out-slots?]}]
+  ([definition {:keys [functions definition-id options modules out-slots? data
+                       shared-state]}]
    (normalized-definition! definition)
    (let [return-type (:return-type definition)
          record-return (:return-record definition)
+         ;; A process-scoped callee (Ext 3) addresses the entry process's own
+         ;; state, so it has no state of its own and is called with base zero.
+         process-scoped? (boolean (:process-scoped definition))
+         _ (when (and process-scoped? (not (:slots shared-state)))
+             (fail "a process-scoped definition needs a process entry to share state with"
+                   {:name (:name definition)}))
          stateful? (boolean (seq (:state definition)))
          ;; A record/tuple return in a process artifact writes its lanes into
          ;; caller-owned out-slots appended to this definition's own state, so a
@@ -2527,6 +2544,14 @@
          expanded (expand-state (into (effective-state definition)
                                       (concat region-states out-states)))
          states (:slots expanded)
+         _ (when process-scoped?
+             (when (seq states)
+               (fail (str "a process-scoped definition cannot declare its own"
+                          " state or specials")
+                     {:name (:name definition) :state (mapv :name states)}))
+             (when record-return
+               (fail "a process-scoped definition must return a scalar, not a record"
+                     {:name (:name definition)})))
          out-slot-ir (when out-slot?
                        (let [slot-by-name (into {} (map (juxt :name identity)) states)]
                          (mapv (fn [leaf state]
@@ -2548,7 +2573,17 @@
                                  (or functions {}) (or options {})
                                  region-buffers
                                  (or modules {}))
-                    :return-record record-return)
+                    :return-record record-return
+                    ;; External data buffers are process-global (Ext 1/Ext 3): a
+                    ;; callee in the unit reads the entry's declared regions
+                    ;; without a private copy, because the host uploads one
+                    ;; region in the ABI's data layout.
+                    :data (into {} (map (juxt :name identity)) (or data []))
+                    :process-scoped? process-scoped?)
+         ;; A process-scoped callee sees the entry's state names (Ext 3); its own
+         ;; parameters and bindings win a name clash.
+         env (cond-> env
+               process-scoped? (update :bindings merge (:bindings shared-state)))
          ;; Call-site partitions are allocated after this module's own state.
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
@@ -2663,6 +2698,10 @@
                                                   :type (:type local)}
                                           :effects #{:write-state}})
                                        (remove nil? state-results))))
+         _ (when process-scoped?
+             (when (seq (:entries @(:scratch env)))
+               (fail "a process-scoped definition cannot use scratch arrays"
+                     {:name (:name definition)})))
          body (block
                (vec
                 (concat
@@ -2686,13 +2725,23 @@
              :inline (boolean (:inline definition))
              :locals @(:locals env)
              ;; The arena is this module's own slots followed by one partition
-             ;; per call site, all relative to this module's base.
-             :state (into (mapv #(select-keys % [:name :type :size :init
-                                                 :index :constant :special
-                                                 :special-bit :telemetry])
-                                states)
-                          @(:state-more env))
-             :state-size @(:call-offset env)
+             ;; per call site, all relative to this module's base — except for a
+             ;; process-scoped callee (Ext 3), whose layout *is* the entry's own
+             ;; state and whose call site passes base zero.
+             :state (if process-scoped?
+                      (mapv #(select-keys % [:name :type :size :init :index
+                                             :constant :special :special-bit
+                                             :telemetry])
+                            (:slots shared-state))
+                      (into (mapv #(select-keys % [:name :type :size :init
+                                                   :index :constant :special
+                                                   :special-bit :telemetry])
+                                  states)
+                            @(:state-more env)))
+             :state-size (if process-scoped?
+                           (state-total (:slots shared-state))
+                           @(:call-offset env))
+             :process-scoped process-scoped?
              :call-partitions (vec @(:call-partitions env))
              :special-mask (special-mask definition)
              :special-count (count (special-bits definition))
@@ -2719,8 +2768,12 @@
 
 (defn- lower-definitions
   "Lower definitions in `order`, exposing each lowered callee to the ones that
-  follow so call sites can allocate their state partitions."
-  [definitions order options _lanes-context out-slots?]
+  follow so call sites can allocate their state partitions.
+
+  `data` is the entry process's external data descriptors, when there is an
+  entry: they are shared by the whole unit, so a callee can read the host-uploaded
+  regions the entry declares (Ext 3)."
+  [definitions order options _lanes-context out-slots? data shared-state]
   (reduce (fn [lowered id]
             (assoc lowered id
                    (lower (get definitions id)
@@ -2728,7 +2781,9 @@
                            :definition-id id
                            :options options
                            :modules lowered
-                           :out-slots? out-slots?})))
+                           :out-slots? out-slots?
+                           :data data
+                           :shared-state shared-state})))
           (array-map)
           order))
 
@@ -2741,7 +2796,8 @@
    (names/with-fresh-names
      (fn []
        (let [definitions (:definitions unit)
-             lowered (lower-definitions definitions (dependency-order unit) options nil false)
+             lowered (lower-definitions definitions (dependency-order unit)
+                                        options nil false nil nil)
              entry (:entry unit)
              entry-ir (get lowered entry)]
          ;; A function entry's diagnostics are its own body's plus every retained
@@ -3332,12 +3388,17 @@
          ;; A block-mode body names `frame`, a mutable int it advances itself.
          bindings (cond-> bindings
                     block? (assoc 'frame {:name 'frame :type :int :kind :local}))
+         ;; The entry's own state, shared with any `^:process-scoped` callee in
+         ;; the unit (Ext 3): its slots are laid out exactly as the entry's, and
+         ;; the call site passes base zero.
+         shared-state {:slots states :bindings (:bindings expanded)}
          ;; Callees are lowered first, in dependency order, so every call site can
          ;; allocate its state partition (D19). A lane is read only in the entry,
          ;; where the binding is made (N7), so a callee needs no lane context --
          ;; and no `:control-bindings`, which name *this* entry's controls.
          modules (lower-definitions definitions (remove #(= entry-id %) order)
-                                    (dissoc options :control-bindings) nil true)
+                                    (dissoc options :control-bindings) nil true data
+                                    shared-state)
          buffers (process-buffers definition input-channels output-channels
                                   {:lanes (seq lanes) :shared (seq shared)})
          ;; A buffer is subscripted by channel only when it is per-channel.
@@ -3354,7 +3415,9 @@
                                  (into {} (map (juxt :id identity) buffers))
                                  modules)
                     :data (into {} (map (juxt :name identity)) data)
-                    :block? block?)
+                    :block? block?
+                    ;; Only the entry may call a process-scoped callee (Ext 3).
+                    :entry? true)
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
          _ (reset! (:scratch env) {:next total-state :entries []})

@@ -52,6 +52,7 @@
             [omkamra.dsp.tests.reference]
             [omkamra.dsp.tests.refusals]
             [omkamra.dsp.tests.sequencer]
+            [omkamra.dsp.tests.sharing]
             [omkamra.dsp.tests.source-reader]
             [omkamra.dsp.tests.suites]
             [omkamra.dsp.tests.synth]

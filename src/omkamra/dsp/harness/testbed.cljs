@@ -2105,6 +2105,110 @@
                 :detail (str "ran one block body once and wrote absolute frames on "
                              label)})))))))
 
+;; ---------------------------------------------------------------------------
+;; Shared external data from callees (Ext 3, P5a)
+;; ---------------------------------------------------------------------------
+
+(dsp/defn shared-data-callee
+  "A callee reading the entry's shared data region by name (Ext 3)."
+  [x]
+  (+ x (int->float (data-load :tbl 0))))
+
+(dsp/defn sharing-fixture
+  {:process {:input false
+             :controls []
+             :data [{:name :tbl :type :u8 :capacity 4}]}}
+  []
+  (shared-data-callee 1.0))
+
+(defn- sharing-target-test
+  "Run the sharing fixture on one browser target, upload its region, and compare
+  with the interpreter. The region is uploaded once and the *callee* reads it, so
+  the call path — not an inlined copy — is what is exercised."
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        row-name (str label " shared data callee")
+        tbl (js/Uint8Array. #js [10 20 30 40])
+        interpreter-art (dsp/compile sharing-fixture
+                                     {:target :interpreter :entry :process
+                                      :precision :f32})
+        _ (dsp/set-data! interpreter-art :tbl tbl)
+        iout (js/Float32Array. 1)
+        _ (dsp/process! interpreter-art {:output iout :frames 1
+                                         :sample-rate 48000.0})
+        expected (real->vector iout)
+        artifact (dsp/compile sharing-fixture
+                              {:target target :entry :process :precision :f32})]
+    (-> (loaded-module artifact target)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 out (js/Float32Array. 1)]
+             (dsp/set-data! runner :tbl tbl)
+             (dsp/process! runner {:output out :frames 1 :sample-rate 48000.0})
+             (let [actual (real->vector out)]
+               (require! (= actual expected)
+                         (str "the " label " shared-data check drifted: "
+                              (pr-str actual) " vs " (pr-str expected)))
+               (require! (= [11.0] actual)
+                         (str "the " label " callee did not read the entry's data: "
+                              (pr-str actual)))
+               {:name row-name
+                :passed? true
+                :detail (str "a callee read the entry's host-uploaded region"
+                             " through a call on " label)})))))))
+
+;; ---------------------------------------------------------------------------
+;; Shared process-level state from callees (Ext 3, P5b)
+;; ---------------------------------------------------------------------------
+
+(dsp/defn ^:process-scoped bump-shared-counter
+  "A process-scoped callee reading and writing the entry's `counter` state."
+  []
+  (do (set! counter (+ counter 1))
+      (int->float counter)))
+
+(dsp/defn shared-state-fixture
+  {:state [{:name counter :type :int :init 0}]
+   :process {:input false :controls []}}
+  []
+  (bump-shared-counter))
+
+(defn- shared-state-target-test
+  "Run the process-scoped fixture on one browser target and compare the running
+  counter with the interpreter. A frame-mode body calls the callee once per
+  frame, so the counter is the frame number only if the callee really addresses
+  the entry's own slot."
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        row-name (str label " process-scoped state")
+        frames 4
+        options {:entry :process :precision :f32}
+        interpreter-art (dsp/compile shared-state-fixture
+                                     (assoc options :target :interpreter))
+        iout (js/Float32Array. frames)
+        _ (dsp/process! interpreter-art {:output iout :frames frames
+                                         :sample-rate 48000.0})
+        expected (real->vector iout)
+        artifact (dsp/compile shared-state-fixture (assoc options :target target))]
+    (-> (loaded-module artifact target)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 out (js/Float32Array. frames)]
+             (dsp/process! runner {:output out :frames frames :sample-rate 48000.0})
+             (let [actual (real->vector out)]
+               (require! (= actual expected)
+                         (str "the " label " process-scoped state check drifted: "
+                              (pr-str actual) " vs " (pr-str expected)))
+               (require! (= [1.0 2.0 3.0 4.0] actual)
+                         (str "the " label " callee did not share the entry's"
+                              " counter: " (pr-str actual)))
+               {:name row-name
+                :passed? true
+                :detail (str "a process-scoped callee read and advanced the"
+                             " entry's state on " label)})))))))
+
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
   pool: the same shared lane, the same note, the same block.
@@ -6369,6 +6473,14 @@
                      (fn [] (-> (block-target-test :js) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm block mode")
                      (fn [] (-> (block-target-test :wasm) (.then (fn [r] [r])))))
+                   (when (selected? selection "JavaScript shared data callee")
+                     (fn [] (-> (sharing-target-test :js) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm shared data callee")
+                     (fn [] (-> (sharing-target-test :wasm) (.then (fn [r] [r])))))
+                   (when (selected? selection "JavaScript process-scoped state")
+                     (fn [] (-> (shared-state-target-test :js) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm process-scoped state")
+                     (fn [] (-> (shared-state-target-test :wasm) (.then (fn [r] [r])))))
                    (when (selected? selection "instance independence")
                      (fn [] (instance-independence-tests)))
                    (when (selected? selection "sample-accurate scheduling")

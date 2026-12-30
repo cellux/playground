@@ -172,3 +172,52 @@ Block mode is served on `:interpreter`, `:js`, and `:wasm`. The JVM backend's
 once-per-frame method is deferred: `:jvm` declares `:execution #{:frame}` in
 `capability.cljc`, so a block-mode definition requested for `:jvm` is refused as
 `:unsupported-capability` before lowering rather than emitting a frame loop.
+
+## D10 — Ext 3a shares external data buffers with callees; state sharing is deferred
+
+External data buffers (Ext 1) are **process-global**: the host uploads one region
+and the ABI's data layout addresses it absolutely, exactly like the entry does.
+There is therefore no per-call-site state involved, and a `dsp/defn` callee in the
+unit may read/write the entry's declared regions by name with no ABI change.
+`lower-definitions` threads the entry's `:data` descriptors into each callee's
+`lower*` options, and `lower*` seeds its binding environment's `:data`.
+
+A callee that uses a shared region stays an ordinary **call** on a `calls?` target
+(it is not added to the inlined set), which is the point for a large engine: its
+helpers need not be expanded into the entry up to `inlining-statement-limit`.
+
+The other half of Ext 3 — a callee reading/writing process-level **state** — is
+not yet implemented (`P5b`). It needs a reference mechanism (an explicit state
+array parameter, or a process-scoped helper) because the per-call-site partition
+convention (D19) gives a callee its own private state and rebases its indices; a
+shared state reference must instead resolve to the entry's absolute indices and be
+called with base 0, without being inlined and rebased. That is a larger ABI/IR
+change and is planned separately.
+
+## D11 — Ext 3b: a `^:process-scoped` callee addresses the entry's own state
+
+Under D19 a callee gets a private per-call-site state partition and its state
+indices are rebased into it. A callee marked `^:process-scoped` (or
+`:process-scoped true`) inverts that: **its layout *is* the entry process's own
+state**, so its state references resolve to the entry's absolute indices and its
+call site passes base zero.
+
+Mechanically, the entry passes its own state *slots* and *bindings* into callee
+lowering (the same threading D10 uses for data). A process-scoped callee's IR
+`:state` is a copy of the entry's state slots, which means every target lays it
+out exactly as the entry does; the call site allocates no partition and sets
+`:state-base` 0, so the target's `base + index` is the entry's slot. No target
+needed a change — each already receives the base and the slots.
+
+Constraints keep the convention unambiguous:
+
+- a process-scoped callee has **no state, specials, or scratch of its own** (its
+  indices would collide with the entry's at base zero), and returns a scalar (a
+  record return would need out-slots in a partition it does not have);
+- it may be called **only from the entry**, since at any other base zero names
+  the *caller's* own slots;
+- it is **never inlined**, because D19's inlining rebases state indices and would
+  shift the absolute references.
+
+It is served on the interpreter, JS, Wasm, and JVM (unlike Ext 1 data, which the
+JVM declines).

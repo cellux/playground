@@ -148,9 +148,29 @@ identically on all three non-JVM targets; frame-mode definitions unchanged;
 
 ## P5 — `omkamra.dsp` Ext 3: shared process state and external buffers from callees
 
-**Goal.** Callees in a compilation unit can read/write declared process-level
-state and external data buffers without private copies, so a large engine stays
-modular without exploding `inlining-statement-limit`.
+Split: **P5a** (shared external data buffers — done) and **P5b** (shared
+process-level state — planned). External data regions are process-global, so a
+callee reads them with no ABI change and stays a call; process-level state needs a
+reference mechanism and is a larger step.
+
+### P5a — shared external data buffers from callees (done)
+
+**Goal.** Any `dsp/defn` callee in a unit reads/writes the entry process's declared
+external data regions (`Ext 1`) without a private copy, and stays a real call on a
+`calls?` target.
+
+**Deliverables.** Thread the entry's `:data` descriptors into callee lowering
+(`ir/lowering.cljc` `lower-definitions`/`lower*`); a callee's `data-load` /
+`data-store` / `data-length` resolve against the shared descriptors; a multi-callee
+fixture matches the interpreter on interpreter/JS/Wasm and keeps its callees.
+
+**Gate.** A callee reads and writes the entry's host-uploaded regions through a
+call on interpreter, JS, and Wasm; `run-all!` green.
+
+### P5b — shared process-level state from callees (done)
+
+**Goal.** Callees can read/write declared process-level **state** without private
+per-call-site copies (the other half of Ext 3).
 
 **Deliverables.**
 - Explicit buffer/state reference parameters, or process-scoped helper access to

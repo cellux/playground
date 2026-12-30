@@ -388,7 +388,11 @@
   [lowered]
   (into #{}
         (keep (fn [[id definition]]
-                (when (and (:inline definition) (empty? (:out-slots definition)))
+                ;; A process-scoped callee (Ext 3) addresses the entry's state at
+                ;; absolute indices; inlining it would rebase them by D19.
+                (when (and (:inline definition)
+                           (not (:process-scoped definition))
+                           (empty? (:out-slots definition)))
                   id)))
         (:definitions lowered)))
 

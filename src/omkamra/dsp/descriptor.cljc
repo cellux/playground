@@ -294,6 +294,9 @@
    ;; The callee asks to be copied into its call sites rather than called
    ;; (D47). It is a property of the function, not of a call site.
    [:inline {:optional true} boolean?]
+   ;; The callee accesses the entry process's own state by name rather than a
+   ;; private partition (Ext 3); it is called with base zero.
+   [:process-scoped {:optional true} boolean?]
    ;; Definitions carried by a call-emitting transformer (D37), keyed by
    ;; fully-qualified id. They are validated on arrival by the linker, so a
    ;; shallow shape is enough here. `normalize` drops the key; `link` reads it
@@ -1158,6 +1161,7 @@
                                                            source)
                          :options (validate-options (or (:options definition) {})
                                                     source [:options])}
-                         (:inline definition) (assoc :inline true))]
+                         (:inline definition) (assoc :inline true)
+                         (:process-scoped definition) (assoc :process-scoped true))]
         (validate-expression-types! (first body) params states return-type source)
         normalized))))

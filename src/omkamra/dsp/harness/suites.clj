@@ -71,6 +71,7 @@
     omkamra.dsp.tests.process
     omkamra.dsp.tests.memory
     omkamra.dsp.tests.telemetry
+    omkamra.dsp.tests.sharing
     omkamra.dsp.tests.composition
     omkamra.dsp.tests.combinators
     omkamra.dsp.tests.library
