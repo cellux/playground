@@ -325,6 +325,12 @@
 ;; contract, so `dsp/process!` and `omkamra.dsp.offline/bounce-process!` drive a
 ;; browser target with no `OfflineAudioContext` in sight.
 
+(defn- align-up
+  "Round `offset` up to the next multiple of `alignment`."
+  [offset alignment]
+  (let [alignment (long alignment)]
+    (* alignment (quot (+ (long offset) (dec alignment)) alignment))))
+
 (defn- real-view
   "A typed-array view of a module's linear memory at `byte-offset`."
   [memory f64? byte-offset length]
@@ -483,60 +489,112 @@
                              (aset arguments (nth control-indices position)
                                    (nth controls position))))]
       (if wasm?
-        (let [factory
+        (let [page-size (long (or (:page-size memory-layout) 65536))
+              data-base (long (or (:data-base memory-layout) 0))
+              data-count (long (or (:data-count memory-layout) 0))
+              data-entries (:data-layout memory-layout)
+              ;; Declaration order, so a host that packs several buffers above the
+              ;; directory lays them out the same way on every upload.
+              data-order (when (pos? data-count)
+                           (->> data-entries
+                                (sort-by (comp :index val))
+                                (mapv (fn [[id entry]] [id entry]))))
+              data-buffer-start (long (or (:data-buffer-start memory-layout) 0))
+              factory
               (fn []
                 (let [instance (js/WebAssembly.Instance. loaded)
                       exports (.-exports instance)
                       memory (gobj/get exports "memory")
                       reset (gobj/get exports "reset")
                       init (gobj/get exports "init")
-                      input-view (when has-input?
-                                   (channel-views memory f64? input-channels input-offset
-                                                  channel-stride frame-capacity))
-                      output-view (channel-views memory f64? output-channels output-offset
-                                                 channel-stride frame-capacity)
-                      lanes-view (when (pos? lane-count)
-                                   (real-view memory f64? lanes-offset
-                                              (* lane-stride lane-count)))
-                      shared-view (when (pos? shared-count)
-                                    (real-view memory f64? shared-offset
-                                               (* shared-stride shared-count)))]
+                      ;; Every view is over `memory.buffer`, and a growing module
+                      ;; replaces that buffer — detaching every view made from the
+                      ;; old one. So the views are made through one refresh, and
+                      ;; the refresh runs again after each growth (Ext 6).
+                      views (volatile! nil)
+                      refresh-views!
+                      (fn []
+                        (vreset! views
+                                 {:input-view (when has-input?
+                                                (channel-views memory f64? input-channels
+                                                               input-offset channel-stride
+                                                               frame-capacity))
+                                  :output-view (channel-views memory f64? output-channels
+                                                              output-offset channel-stride
+                                                              frame-capacity)
+                                  :lanes-view (when (pos? lane-count)
+                                                (real-view memory f64? lanes-offset
+                                                           (* lane-stride lane-count)))
+                                  :shared-view (when (pos? shared-count)
+                                                 (real-view memory f64? shared-offset
+                                                            (* shared-stride shared-count)))
+                                  ;; The directory is host-written linear memory: two
+                                  ;; i32 per region, a byte offset then an element
+                                  ;; length.
+                                  :directory (when (pos? data-count)
+                                               (js/Int32Array. (.-buffer memory)
+                                                               data-base (* 2 data-count)))}))
+                      uploaded (volatile! {})]
+                  (refresh-views!)
                   ;; A fresh Wasm instance starts zeroed, so the module's own
                   ;; `reset` seeds the IR's initial state before the first block.
                   (when reset (reset))
                   {:instance instance
                    :reset-export reset
                    :init-export init
-                   :input-view input-view
-                   :output-view output-view
-                   :lanes-view lanes-view
-                   :shared-view shared-view
-                   ;; Upload an external typed data region (Ext 1): copy its bytes
-                   ;; into linear memory and write its element count into the
-                   ;; length table. The static region is in the ABI's layout, so
-                   ;; no `memory.grow` is needed until Ext 6.
+                   ;; Upload an external typed data buffer (Ext 1). The host picks
+                   ;; each buffer's offset, packing them above the directory,
+                   ;; grows memory to fit (Ext 6), and writes the directory's
+                   ;; offset and element length. Every uploaded buffer is copied
+                   ;; again, because a later upload can move an earlier one.
                    :set-data
                    (fn [data-id array]
-                     (let [entry (get (:data-layout memory-layout) (keyword data-id))]
+                     (let [id (keyword data-id)
+                           entry (get data-entries id)]
                        (when-not entry
                          (throw (ex-info "unknown Wasm data buffer"
                                          {:data-id data-id
-                                          :data (vec (keys (:data-layout memory-layout)))})))
-                       (let [target (js/Uint8Array. (.-buffer memory)
-                                                    (long (:offset entry))
-                                                    (long (:bytes entry)))
-                             source (js/Uint8Array. (.-buffer array)
-                                                    (.-byteOffset array)
-                                                    (.-byteLength array))
-                             count (min (.-length source) (.-length target))]
-                         (.set target (.subarray source 0 count))
-                         (let [lengths (js/Int32Array. (.-buffer memory)
-                                                       (long (:length-offset entry)) 4)]
-                           (aset lengths 0 (.-length array))))))
+                                          :data (vec (keys data-entries))})))
+                       (let [candidate (assoc @uploaded id array)
+                             layout (reduce
+                                     (fn [{:keys [next offsets]} [id entry]]
+                                       (if-let [buffer (get candidate id)]
+                                         (let [element-bytes (long (:element-bytes entry))
+                                               start (align-up next element-bytes)]
+                                           {:next (+ start (* (long (.-length buffer))
+                                                              element-bytes))
+                                            :offsets (assoc offsets id start)})
+                                         {:next next :offsets offsets}))
+                                     {:next data-buffer-start :offsets {}}
+                                     data-order)
+                             needed (long (:next layout))]
+                         (wasm-kernels/grow-memory! memory needed page-size id)
+                         (refresh-views!)
+                         (vreset! uploaded candidate)
+                         (let [directory (:directory @views)]
+                           (doseq [[id entry] data-order
+                                   :let [buffer (get candidate id)]
+                                   :when buffer]
+                             (let [element-bytes (long (:element-bytes entry))
+                                   start (long (get (:offsets layout) id))
+                                   target (js/Uint8Array. (.-buffer memory) start
+                                                          (* (long (.-length buffer))
+                                                             element-bytes))
+                                   source (js/Uint8Array. (.-buffer buffer)
+                                                          (.-byteOffset buffer)
+                                                          (.-byteLength buffer))
+                                   count (min (.-length source) (.-length target))]
+                               (.set target (.subarray source 0 count))
+                               (when directory
+                                 (let [position (long (:index entry))]
+                                   (aset directory (* 2 position) start)
+                                   (aset directory (+ (* 2 position) 1)
+                                         (.-length buffer))))))))))
                    :invoke-context
                    (fn [context]
                      (let [{:keys [frames sample-rate controls output lanes shared]}
-                           (validate! context)]
+                           (validate! context)
+                           {:keys [input-view output-view lanes-view shared-view]} @views]
                        (when (pos? frames)
                          (when has-input?
                            (copy-channels! input-view (:input context) input-channels frames))

@@ -12,8 +12,9 @@
 (def ^:dynamic *precision* nil)
 (def ^:dynamic *state-layout* nil)
 (def ^:dynamic *data-layout*
-  "The module's external typed data regions (Ext 1): id to
-  `{:offset :element-bytes :capacity :type :length-offset}`."
+  "The module's external typed data directory (Ext 1, Ext 6): id to
+  `{:index :directory-offset :element-bytes :type}`. The directory holds each
+  buffer's host-chosen byte offset and element length."
   nil)
 (def ^:dynamic *wasm-math* :polynomial)
 (def ^:dynamic *float->int*
@@ -165,27 +166,25 @@
     :f64 8))
 
 (defn- data-memory-layout
-  "Lay out the external typed data regions (Ext 1, D6), each at its own element
-  alignment, each with an i32 length slot in the table at `lengths-offset`.
+  "Lay out the external typed data directory (Ext 1, Ext 6).
 
-  A static region until Ext 6 makes it growable: `:capacity` is the element
-  count the descriptor declares, and the region is exactly that many elements."
-  [data start lengths-offset]
-  (reduce (fn [{:keys [next entries]} entry]
-            (let [element-bytes (data-element-bytes (:type entry))
-                  offset (align next element-bytes)
-                  capacity (long (:capacity entry))
-                  index (count entries)]
-              {:next (+ offset (* capacity element-bytes))
-               :entries (assoc entries (:name entry)
-                               {:offset offset
-                                :element-bytes element-bytes
-                                :bytes (* capacity element-bytes)
-                                :capacity capacity
-                                :type (:type entry)
-                                :length-offset (+ lengths-offset (* 4 index))})}))
-          {:next start :entries {}}
-          data))
+  Each declared region owns one eight-byte entry in the directory at `base`: a
+  32-bit byte offset and a 32-bit element length, both written by the host when
+  it uploads a buffer. Neither can be baked into the module, because a host
+  chooses a buffer's size at load time (Ext 6) -- so the directory is static and
+  only the buffers above it are dynamic, in memory the host grows to fit."
+  [data base]
+  {:count (count data)
+   :bytes (* 8 (count data))
+   :entries (into {}
+                  (map-indexed
+                   (fn [index entry]
+                     [(:name entry)
+                      {:index index
+                       :directory-offset (+ base (* 8 index))
+                       :element-bytes (data-element-bytes (:type entry))
+                       :type (:type entry)}]))
+                  data)})
 
 (defn- definition-layout
   "The layout of one definition's own state, addressed from its partition base.
@@ -322,17 +321,21 @@
         table-offset (align (:next scratch-layout) table-stride-bytes)
         table-bytes (if table? (* (inc table-entry-count) table-stride-bytes) 0)
         static-bytes (+ table-offset table-bytes)
-        ;; External typed data regions (Ext 1, D6). The i32 length table comes
-        ;; first -- one slot per region, written by the host on upload so that a
-        ;; `data-length` read matches the interpreter's array length -- then each
-        ;; region at its own element alignment. Static until Ext 6 grows it.
+        ;; External typed data buffers (Ext 1, Ext 6). The static part is a
+        ;; directory at `:data-base` -- one eight-byte entry per declared region,
+        ;; a byte offset and an element length, both written by the host on
+        ;; upload. The buffers themselves live above the directory at host-chosen
+        ;; offsets, in memory the host grows with `memory.grow`, so their size is
+        ;; not reserved here (Ext 6). The directory is deliberately outside the
+        ;; state region, so `init`/`reset` never clear an uploaded buffer.
         data-count (count (:data ir))
         data-start (align static-bytes 8)
-        lengths-offset data-start
-        lengths-bytes (* 4 data-count)
-        data-entries-start (align (+ lengths-offset lengths-bytes) 8)
-        data-layout (data-memory-layout (:data ir) data-entries-start lengths-offset)
-        data-end (:next data-layout)
+        data-layout (data-memory-layout (:data ir) data-start)
+        data-end (+ data-start (:bytes data-layout))
+        data-buffer-start data-end
+        ;; A process with no external data keeps its old byte count exactly: the
+        ;; directory (and so the alignment above the static regions) only exists
+        ;; when something declares a region (Ext 6).
         required-bytes (if (pos? data-count) data-end static-bytes)
         ;; Every region states what it is and what a host may do with it. The
         ;; alignment is a promise the layout has to keep, which is why the assembled
@@ -357,6 +360,12 @@
          :state-layout (merge (:entries state-layout) (:entries scratch-layout))
          :data-layout (:entries data-layout)
          :data-base (when (pos? data-count) data-start)
+         :data-count data-count
+         ;; The directory entry stride, and the first byte a host may place a
+         ;; buffer at: a host packs buffers above the directory, each aligned to
+         ;; its element width, so the module reads an offset it was handed.
+         :data-directory-stride 8
+         :data-buffer-start (when (pos? data-count) data-buffer-start)
          :regions
          {:input (region :input {:offset 0
                                  :channels input-channels
@@ -385,10 +394,12 @@
                                  :read-only true
                                  :bytes table-bytes
                                  :entry-count table-entry-count})
-          ;; The data region is byte-packed and host-written, so its alignment
-          ;; promise is one byte rather than the block's float width.
+          ;; The static part of the data area is the directory, byte-packed and
+          ;; host-written, so its alignment promise is one byte rather than the
+          ;; block's float width. The buffers above it are not a region: they are
+          ;; placed at host-chosen offsets in memory the host grows (Ext 6).
           :data (assoc (region :data {:offset data-start
-                                      :bytes (- data-end data-start)
+                                      :bytes (:bytes data-layout)
                                       :count data-count})
                        :alignment 1)
           :controls {:storage :parameters
@@ -440,10 +451,15 @@
                        :data (vec (keys *data-layout*))}))))
 
 (defn- emit-data-address
+  "The byte address of one data element: the buffer's host-written offset from
+  the directory, plus the element index (Ext 6). The offset is one `i32.load`,
+  so a buffer of any size the host uploaded addresses correctly without the
+  module knowing it in advance."
   [operation]
   (let [entry (data-entry operation)]
     (wat-form "i32.add"
-              (wat-form "i32.const" (:offset entry))
+              (wat-form "i32.load"
+                        (wat-form "i32.const" (:directory-offset entry)))
               (wat-form "i32.mul" (emit-expression (:index operation))
                         (wat-form "i32.const" (:element-bytes entry))))))
 
@@ -484,7 +500,7 @@
   [expression]
   (wat-form "i32.load"
             (wat-form "i32.const"
-                      (:length-offset (data-entry expression)))))
+                      (+ 4 (:directory-offset (data-entry expression))))))
 
 (defn- wasm-type
   [type]

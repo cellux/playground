@@ -102,6 +102,44 @@
      {}
      (:special-slots abi))))
 
+(defn grow-memory!
+  "Grow `memory` so it can hold at least `needed-bytes`, in whole `page-size`
+  pages, and return the number of pages added (0 when it already fits).
+
+  A growing module replaces its buffer, so every view over the old one is
+  detached: callers re-view after this returns. Growth is the one Wasm failure
+  Ext 6 has to surface, and it surfaces as an error rather than a later store
+  walking past the end of memory -- a rejected module can be reported, a
+  corrupted heap cannot. `data-id` names the buffer that asked for the room, so
+  the error says what could not be loaded."
+  [memory needed-bytes page-size data-id]
+  (let [available (long (.-byteLength (.-buffer memory)))
+        needed (long needed-bytes)]
+    (if (<= needed available)
+      0
+      (let [pages (long (numbers/ceil-div (- needed available) (long page-size)))
+            context {:kind :data-out-of-memory
+                     :data-id data-id
+                     :required-bytes needed
+                     :available-bytes available
+                     :page-size (long page-size)
+                     :pages pages}
+            result (try
+                     (.grow memory pages)
+                     (catch :default error
+                       (throw (ex-info (str "a Wasm data buffer did not fit in linear"
+                                            " memory"
+                                            (when data-id (str " (" (name data-id) ")")))
+                                       context
+                                       error))))]
+        ;; A host reports success as the previous page count; `-1` is the
+        ;; instruction's OOM sentinel, kept here for a host that mirrors it.
+        (when (and (some? result) (neg? (double result)))
+          (throw (ex-info (str "a Wasm data buffer did not fit in linear memory"
+                               (when data-id (str " (" (name data-id) ")")))
+                          context)))
+        pages))))
+
 (declare copy-region!)
 
 (defn wasm-kernel

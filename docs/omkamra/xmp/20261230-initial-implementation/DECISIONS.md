@@ -78,7 +78,7 @@ and `reset!` never touches it. A target that cannot serve data refuses
 same operation as `kernel.setBuffer(id, typedArray)`, which is the name the plan
 uses; the Wasm runner copies the bytes into linear memory and writes the length.
 
-## D6 — data buffers declare a static `:capacity` until Ext 6
+## D6 — data buffers declare a static `:capacity` until Ext 6 *(superseded by D12)*
 
 Ext 1's regions are **statically sized**: `:process {:data …}` entries declare
 `:capacity` (element count), and the Wasm backend reserves a region of exactly
@@ -97,10 +97,11 @@ Two consequences worth stating:
   aligned `:data-base` exposed in the ABI's `:memory`, and is **never touched by
   `init`/`reset`'s `memory.fill`** — uploaded data survives a reset (`D1`).
 
-Ext 6 (P6) replaces the static bound with `memory.grow`: `:capacity` may then
-become optional, the host grows linear memory for a larger upload, and every
-typed-array view is refreshed when `memory.buffer` changes. Until then a
-`memory.grow` is not attempted and the region is sized once at compile time.
+**Superseded by D12 (Ext 6).** Ext 6 replaced the static bound with
+`memory.grow`: `:capacity` is gone from `:data` entries, the host chooses each
+buffer's size and offset at upload time, and every typed-array view is refreshed
+when `memory.buffer` changes. The part of D6 that still holds is that the data
+area sits **above** the static regions and is never touched by `init`/`reset`.
 
 ## D7 — Ext 2 splits the JS arena by physical class; Wasm aligns per slot
 
@@ -221,3 +222,43 @@ Constraints keep the convention unambiguous:
 
 It is served on the interpreter, JS, Wasm, and JVM (unlike Ext 1 data, which the
 JVM declines).
+
+## D12 — Ext 6: the Wasm data area is a static directory over host-grown buffers
+
+A Wasm module cannot know how big a buffer a host will upload, and the module
+addresses external data by byte offset. Ext 6 resolves that by splitting the data
+area in two:
+
+- a **static directory** at `:data-base` (8-aligned, above every other region),
+  one eight-byte entry per declared region — a 32-bit byte offset then a 32-bit
+  element length, both written by the host on upload. It is the only part of the
+  data area the module's own layout reserves, so `:required-bytes` (and
+  `initial-pages`) stop there;
+- the **buffers themselves**, above the directory at host-chosen offsets, in
+  memory the host grows with `memory.grow`.
+
+`data-load`/`data-store` therefore load a buffer's base from the directory (one
+`i32.load`) before adding the element index, and `data-length` reads the length
+at `directory-offset + 4`. `:process {:data …}` entries no longer declare
+`:capacity`: the element count is the host's to choose.
+
+The host side (`hosts/browser.cljs`'s Wasm runner) keeps every uploaded array,
+packs them above `:data-buffer-start` in declaration order (each aligned to its
+element width), grows memory to fit, then re-copies *all* of them and rewrites
+the directory — because a later, larger upload can move an earlier buffer.
+Growth goes through `omkamra.dsp.kernels.wasm/grow-memory!`, which converts a
+host refusal into a structured `{:kind :data-out-of-memory …}` error instead of
+letting a later store walk past the end of memory.
+
+Two invariants make the whole thing safe:
+
+- **A growing module replaces `memory.buffer`**, detaching every view over the
+  old one. The runner builds all its views through one `refresh-views!` and calls
+  it again after each growth, so a stale view is never used. (The worklet
+  adapter already re-viewed on `memory.buffer` change per block.)
+- **The directory is outside the state region**, so `init`/`reset`'s
+  `memory.fill` never clears it — an uploaded buffer survives a reset, which the
+  gate checks directly.
+
+The interpreter and JS targets are unchanged: they hold the host's array, so
+their data length is already the uploaded length (Ext 1).

@@ -304,21 +304,67 @@ sits just under the line. The budget is now `260.0`, with a comment saying why.
 
 `clj-kondo` and `cljfmt` are clean over the touched paths.
 
+## 2026-12-30T17:30Z — P6 done (Ext 6: dynamic Wasm linear memory)
+
+Ext 6 is complete, the last `omkamra.dsp` extension the player needs. Design is
+`D12`.
+
+A Wasm module cannot know a host buffer's size, and it addresses external data by
+byte offset, so the data area split in two:
+
+- **`data-memory-layout`** now emits a static **directory** at `:data-base` — one
+eight-byte entry per declared region (byte offset, then element length), the
+only part the module's layout reserves. Buffers live above it, at host-chosen
+offsets, in grown memory. `:data-layout` entries became
+`{:index :directory-offset :element-bytes :type}`; `emit-data-address` loads the
+base from the directory and `emit-data-length` reads `directory-offset + 4`.
+- **`:process {:data …}` entries no longer declare `:capacity`** — the element
+count is the host's to choose. The descriptor schema and all eight fixtures were
+updated; `:required-bytes` is unchanged when a process declares no data.
+- **`kernels/wasm.cljs/grow-memory!`** grows a memory to fit and converts a host
+refusal (a `RangeError`, or a `-1`) into a structured
+`{:kind :data-out-of-memory :data-id … :required-bytes … :pages …}` error.
+- **`hosts/browser.cljs`** keeps every uploaded array, packs them above
+`data-buffer-start` in declaration order, grows, re-copies all of them (a later
+upload can move an earlier one), rewrites the directory, and rebuilds every
+view through one `refresh-views!` — a growing module replaces `memory.buffer`.
+The worklet adapter already re-viewed per block.
+
+The directory sits outside `:state`, so `init`/`reset`'s `memory.fill` never
+touches it; an uploaded buffer survives a reset.
+
+**Tests.** `tests/data.clj` gained
+`wasm-data-is-a-static-directory-over-dynamic-buffers` (directory shape, buffers
+not reserved, every static region below `:data-base`), and
+`wasm-compiles-a-data-process` lost its `:capacity` assertion. Three browser rows:
+`Wasm data growth` (160 000 bytes over a 64 KiB initial memory, tail read back),
+`Wasm data survives growth and reset` (a second upload replaces the buffer, a
+reset keeps the data, a stale view is never used), and `Wasm data out-of-memory`
+(a real 5 GiB request refused as `:data-out-of-memory` with the memory untouched).
+
+**P6 gate.** `(omkamra.dsp.tests.suite/run-all!)` is green:
+- JVM: `452 tests, 3753 assertions, 0 failures, 6 budgets met (~99s)`;
+- page: `94/94 checks`; `js 62/62`, `wasm 65/65`, shared `1/1`, 3 budgets each;
+- parity `353 cases, 0 gaps`; coverage `0 unowned`; all three targets green.
+
+`clj-kondo` and `cljfmt` are clean over the touched paths.
+
 ## HANDOFF
 
-P0–P5 are complete (Ext 1, Ext 2, Ext 5, Ext 4, Ext 3). Next is **P6**
-(`omkamra.dsp` Ext 6: Wasm `data-base` + `memory.grow`):
+P0–P6 are complete: every `omkamra.dsp` extension the plan needs (Ext 1, 2, 3, 4,
+5, 6) is implemented, and `run-all!` is green. Next is **P7 — the module model and
+packager**:
 
-1. `targets/wasm.cljc` already places the external data region above the static
-   regions at an aligned `:data-base` (Ext 1); expose that in `:memory` ABI
-   metadata and make the region growable.
-2. Let the host grow linear memory with `memory.grow` on upload, check for `-1`
-   OOM, and return a structured error rather than corrupting memory.
-3. Keep external data out of `init()`/`reset()`'s `memory.fill` (Ext 1 already
-   does), and refresh every typed-array view when `memory.buffer` changes
-   (`worklets/wasm.cljs`, and the harness's `process-runner`).
-4. Gate: a buffer larger than the initial pages uploads successfully; OOM returns
-   a structured error; a stale view is never used after growth; `run-all!` green.
+1. `omkamra.xmp.module` (`.cljc`): header/meta, order table, pattern index plus
+   packed 8-byte track events, channel defaults, instruments/subinstruments/
+   keymaps, envelopes, sample headers, and a PCM pool with guard frames
+   (following `libxmp/src/loaders/sample.c`).
+2. A packager from a normalized in-memory module to the external buffers Ext 1
+   uploads, plus the metadata/scanner inputs.
+3. JVM unit tests over hand-built structures: round-trip, guard frames at start /
+   end / loop points, offset arithmetic.
 
-Then P7–P19 (module model, parsers, scanner, engine, worklet host, UI). The rest
-of `PHASES.md` is unstarted.
+This is the first `omkamra.xmp` code: it is host-side `.cljc` (no engine changes),
+so it is JVM-testable before the engine consumes it. Then P8–P19 (MOD/FLT/ST,
+S3M, XM, IT parsers, scanner, engine, worklet host, UI). The rest of `PHASES.md`
+is unstarted.

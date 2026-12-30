@@ -25,15 +25,15 @@
 (dsp/defn sharing-entry
   {:process {:input false
              :controls []
-             :data [{:name :tbl :type :u8 :capacity 4}
-                    {:name :work :type :i32 :capacity 4 :access :read-write}]}}
+             :data [{:name :tbl :type :u8}
+                    {:name :work :type :i32 :access :read-write}]}}
   []
   (shared-sum 1.0))
 
 (dsp/defn sharing-store-entry
   {:process {:input false
              :controls []
-             :data [{:name :work :type :i32 :capacity 4 :access :read-write}]}}
+             :data [{:name :work :type :i32 :access :read-write}]}}
   []
   (shared-store 2.5))
 
@@ -45,7 +45,7 @@
 (dsp/defn unknown-entry
   {:process {:input false
              :controls []
-             :data [{:name :tbl :type :u8 :capacity 1}]}}
+             :data [{:name :tbl :type :u8}]}}
   []
   (unknown-from-callee 0.0))
 

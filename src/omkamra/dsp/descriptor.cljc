@@ -170,14 +170,14 @@
 
 ;; An external typed data region (Ext 1): host-uploaded, element-indexed, and
 ;; separate from the frame-indexed audio buffers above. `:type` is the storage
-;; element type; `:access` says whether the body may store into it. `:capacity`
-;; is the element count the host uploads: a static bound until Ext 6 makes the
-;; Wasm region growable (D6).
+;; element type; `:access` says whether the body may store into it. The element
+;; count is the host's to choose at upload time (Ext 6), so it is not declared
+;; here: an `:f64` sample pool's length is a property of the module loaded, not
+;; of the process.
 (def ^:private DataSource
   [:map {:closed true}
    [:name keyword?]
    [:type [:enum :i8 :u8 :i16 :u16 :i32 :f32 :f64]]
-   [:capacity pos-int?]
    [:access {:optional true} [:enum :read :read-write]]])
 
 (def ^:private Lifecycle
@@ -825,7 +825,6 @@
                      {:name (normalize-buffer-name (:name entry) source
                                                    [:process :data index :name])
                       :type (:type entry)
-                      :capacity (:capacity entry)
                       :access (or (:access entry) :read)})
                    (or data []) (range))]
     (when-not (= (count data) (count (set (map :name data))))

@@ -1754,8 +1754,8 @@
   "Ext 1 (P1b): sum a `u8` external region, report its length, and write an
   `i32` read-write region, echoing the result."
   {:process {:input false
-             :data [{:name :tbl :type :u8 :capacity 4}
-                    {:name :work :type :i32 :capacity 4 :access :read-write}]}}
+             :data [{:name :tbl :type :u8}
+                    {:name :work :type :i32 :access :read-write}]}}
   []
   (let [a (data-load :tbl 0)
         b (data-load :tbl 1)
@@ -2117,7 +2117,7 @@
 (dsp/defn sharing-fixture
   {:process {:input false
              :controls []
-             :data [{:name :tbl :type :u8 :capacity 4}]}}
+             :data [{:name :tbl :type :u8}]}}
   []
   (shared-data-callee 1.0))
 
@@ -2208,6 +2208,124 @@
                 :passed? true
                 :detail (str "a process-scoped callee read and advanced the"
                              " entry's state on " label)})))))))
+
+;; ---------------------------------------------------------------------------
+;; Dynamic Wasm linear memory (Ext 6, P6)
+;; ---------------------------------------------------------------------------
+
+(dsp/defn pool-tail-fixture
+  "Ext 6: report the last element of a host-uploaded `i32` region. The length is
+  whatever the host uploaded, so this answers correctly only if the buffer was
+  placed and the memory grown to hold it."
+  {:process {:input false
+             :data [{:name :pool :type :i32}]}}
+  []
+  (int->float (data-load :pool (- (data-length :pool) 1))))
+
+(defn- wasm-growth-target-test
+  "Upload an `i32` region far larger than the module's initial linear memory and
+  read its tail back. A static region could not hold it, so this passes only if
+  the host grew the memory and the module read the host-chosen offset from the
+  directory (Ext 6)."
+  []
+  (let [row-name "Wasm data growth"
+        elements 40000                       ;; 160000 bytes over a 64 KiB page
+        pool (js/Int32Array. elements)
+        _ (aset pool (dec elements) 12345)
+        artifact (dsp/compile pool-tail-fixture
+                              {:target :wasm :entry :process :precision :f32})
+        initial-bytes (* (long (get-in artifact [:memory :initial-pages])) 65536)]
+    (-> (loaded-module artifact :wasm)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 out (js/Float32Array. 1)]
+             (require! (< initial-bytes (.-byteLength pool))
+                       (str "this check only means something when the upload ("
+                            (.-byteLength pool) " bytes) exceeds the initial memory ("
+                            initial-bytes " bytes)"))
+             (dsp/set-data! runner :pool pool)
+             (dsp/process! runner {:output out :frames 1 :sample-rate 48000.0})
+             (let [actual (real->vector out)]
+               (require! (= [12345.0] actual)
+                         (str "the Wasm module did not read the grown buffer's"
+                              " tail: " (pr-str actual)))
+               {:name row-name
+                :passed? true
+                :detail (str "uploaded " (.-byteLength pool) " bytes over a "
+                             initial-bytes "-byte initial memory and read its tail"
+                             " back")})))))))
+
+(defn- wasm-refresh-target-test
+  "Upload a small region, run, then a much larger one (forcing growth and a new
+  `memory.buffer`), reset, and run again. The later run must see the new data —
+  a view over the detached old buffer would not — and a reset must leave the
+  uploaded region alone (Ext 1 keeps it out of `init`/`reset`)."
+  []
+  (let [row-name "Wasm data survives growth and reset"
+        small (js/Int32Array. #js [111])
+        large (js/Int32Array. 40000)
+        _ (aset large (dec (.-length large)) 22222)
+        artifact (dsp/compile pool-tail-fixture
+                              {:target :wasm :entry :process :precision :f32})
+        read-out (fn [runner]
+                   (let [out (js/Float32Array. 1)]
+                     (dsp/process! runner {:output out :frames 1
+                                           :sample-rate 48000.0})
+                     (real->vector out)))]
+    (-> (loaded-module artifact :wasm)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 memory (gobj/get (.-exports (:instance runner)) "memory")
+                 before (.-buffer memory)]
+             (dsp/set-data! runner :pool small)
+             (let [first-actual (read-out runner)]
+               (dsp/set-data! runner :pool large)
+               (let [after (.-buffer memory)]
+                 (require! (not (identical? before after))
+                           "the larger upload must have replaced the memory buffer")
+                 (dsp/reset! runner)
+                 (let [second-actual (read-out runner)]
+                   (require! (= [111.0] first-actual)
+                             (str "the small upload did not read back: "
+                                  (pr-str first-actual)))
+                   (require! (= [22222.0] second-actual)
+                             (str "the run after growth and reset did not read the"
+                                  " new buffer: " (pr-str second-actual)))
+                   {:name row-name
+                    :passed? true
+                    :detail (str "read a small region, grew the memory for a"
+                                 " larger one, reset, and still read the larger"
+                                 " region's tail")})))))))))
+
+(defn- wasm-out-of-memory-target-test
+  "Ask a real Wasm memory to grow past the 32-bit limit and take the refusal as a
+  structured error rather than letting a later store walk past the end of memory
+  (Ext 6)."
+  []
+  (let [memory (js/WebAssembly.Memory. #js {:initial 1})
+        before (.-byteLength (.-buffer memory))
+        failure (try
+                  (wasm-kernels/grow-memory! memory (* 5 1024 1024 1024) 65536 :pool)
+                  nil
+                  (catch :default error (ex-data error)))]
+    (require! (some? failure) "an impossible growth must throw")
+    (require! (= :data-out-of-memory (:kind failure))
+              (str "the refusal must be structured, not a bare host error: "
+                   (pr-str failure)))
+    (require! (= :pool (:data-id failure))
+              (str "the error must name the buffer that did not fit: "
+                   (pr-str failure)))
+    (require! (<= (* 5 1024 1024 1024) (long (:required-bytes failure)))
+              (str "the error must carry the size that was refused: "
+                   (pr-str failure)))
+    (require! (= before (.-byteLength (.-buffer memory)))
+              "a refused growth must leave the memory as it was")
+    {:name "Wasm data out-of-memory"
+     :passed? true
+     :detail (str "a 5 GiB request was refused as " (pr-str (:kind failure))
+                  " and left the memory at " before " bytes")}))
 
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
@@ -6481,6 +6599,12 @@
                      (fn [] (-> (shared-state-target-test :js) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm process-scoped state")
                      (fn [] (-> (shared-state-target-test :wasm) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm data growth")
+                     (fn [] (-> (wasm-growth-target-test) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm data survives growth and reset")
+                     (fn [] (-> (wasm-refresh-target-test) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm data out-of-memory")
+                     (fn [] (js/Promise.resolve [(wasm-out-of-memory-target-test)])))
                    (when (selected? selection "instance independence")
                      (fn [] (instance-independence-tests)))
                    (when (selected? selection "sample-accurate scheduling")

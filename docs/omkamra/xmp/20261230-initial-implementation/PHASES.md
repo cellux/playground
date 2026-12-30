@@ -184,7 +184,7 @@ fully-inlined interpreter oracle; `run-all!` green.
 
 ---
 
-## P6 — `omkamra.dsp` Ext 6: Wasm `data-base` + `memory.grow`
+## P6 — `omkamra.dsp` Ext 6: Wasm `data-base` + `memory.grow` (done)
 
 **Goal.** Variable-sized host buffers load above the static regions, growing
 linear memory safely.

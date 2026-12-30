@@ -11,8 +11,8 @@
 (dsp/defn data-sum
   "Sum three `u8` entries, add the region length, and echo it from `:work`."
   {:process {:input false
-             :data [{:name :tbl :type :u8 :capacity 4}
-                    {:name :work :type :i32 :capacity 4 :access :read-write}]}}
+             :data [{:name :tbl :type :u8}
+                    {:name :work :type :i32 :access :read-write}]}}
   []
   (let [a (data-load :tbl 0)
         b (data-load :tbl 1)
@@ -24,14 +24,14 @@
 (dsp/defn reads-unknown
   "Names a data buffer the process never declared."
   {:process {:input false
-             :data [{:name :tbl :type :u8 :capacity 1}]}}
+             :data [{:name :tbl :type :u8}]}}
   []
   (int->float (data-load :nope 0)))
 
 (dsp/defn writes-read-only
   "Stores into a region declared read-only."
   {:process {:input false
-             :data [{:name :tbl :type :u8 :capacity 1}]}}
+             :data [{:name :tbl :type :u8}]}}
   []
   (data-store :tbl 0 1)
   0.0)
@@ -112,9 +112,39 @@
                                           :precision :f32})]
     (is (= :wasm (:target artifact)))
     (is (some? (get-in artifact [:memory :regions :data])))
-    (is (= 4 (get-in artifact [:memory :data-layout :tbl :capacity])))
     (is (re-find #"i32\.load8_u" (:wat artifact)))
     (is (re-find #"i32\.store" (:wat artifact)))))
+
+(deftest wasm-data-is-a-static-directory-over-dynamic-buffers
+  ;; Ext 6: the module knows only the directory. Each declared region owns an
+  ;; eight-byte entry there -- a host-written byte offset and element length --
+  ;; and the buffers themselves live above it, in memory the host grows. So the
+  ;; static layout reserves the directory, never the buffers.
+  (let [artifact (dsp/compile #'data-sum {:entry :process :target :wasm
+                                          :precision :f32})
+        memory (:memory artifact)
+        data-base (long (:data-base memory))
+        data (:data-layout memory)
+        entry (get data :tbl)]
+    (is (zero? (mod data-base 8)) "the data directory starts aligned")
+    (is (= 2 (:data-count memory)))
+    (is (= 16 (get-in memory [:regions :data :bytes]))
+        "two eight-byte directory entries, and no buffer reservation")
+    (is (= data-base (:directory-offset entry)))
+    (is (= (+ data-base 8) (:directory-offset (get data :work))))
+    (is (= 0 (:index entry)))
+    (is (= 1 (:element-bytes (get data :tbl))) "a `u8` entry is one byte")
+    (is (= 4 (:element-bytes (get data :work))) "an `i32` entry is four bytes")
+    (is (= (+ data-base 16) (:data-buffer-start memory))
+        "a host may place its first buffer right above the directory")
+    (is (= (+ data-base 16) (:required-bytes memory))
+        "the static requirement stops at the directory")
+    ;; Every static region must sit below the directory, or a buffer placed
+    ;; above it could not be reached without moving them.
+    (doseq [[region-name region] (dissoc (:regions memory) :data :controls)]
+      (let [end (+ (long (or (:offset region) 0)) (long (or (:bytes region) 0)))]
+        (is (<= end data-base)
+            (str "the " (name region-name) " region ends below the data directory"))))))
 
 (deftest js-compiles-a-data-process
   ;; The JS emitter must lower the data ops and expose `setBuffer`; this is the
