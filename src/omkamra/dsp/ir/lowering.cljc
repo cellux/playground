@@ -1377,12 +1377,29 @@
                        :value (:value value)
                        :effects #{:write-state}}]))))))))
 
+(defn- entry-state-hint
+  "The sentence that says *whose* state an unresolvable name is, or nil when the
+  name is not the entry's at all.
+
+  A callee that names the entry's state without being `^:process-scoped` is
+  almost always a definition that meant to borrow it: the name is real, and the
+  marker is what is missing. The two refusals such a name can produce — a bare
+  symbol (a scalar slot or a record name) and a field access — both say so."
+  [env name]
+  (when (contains? (:entry-bindings env) name)
+    (str "`" name "` is the entry process's state, so the definition that names it"
+         " must be ^:process-scoped to address it (Ext 3)")))
+
 (defn- record-binding!
   [form env name]
   (let [binding (get-in env [:bindings name])]
     (when-not (= :record (:kind binding))
-      (fail "DSP field access requires a declared state record"
-            {:form form :state name}))
+      (let [hint (entry-state-hint env name)]
+        (fail (if hint
+                (str "DSP field access requires a declared state record: " hint)
+                "DSP field access requires a declared state record")
+              (cond-> {:form form :state name}
+                hint (assoc :entry-state name)))))
     binding))
 
 (defn- value-record-binding
@@ -1658,6 +1675,94 @@
       (expect-type! (:type (:leaf resolved)) (:value value) form)
       (leaf-store binding resolved value))))
 
+(defn- copy-record-stores
+  "The stores that assign every leaf of `source` at `source-index` to `target`
+  at `target-index`.
+
+  A leaf is one field of the record's flattened layout, so the shapes here are
+  the ones `field-leaf!` already reads back: a scalar field stores in one
+  `set-field!`/`get-field` pair, and an array field — one owning more than a
+  single element per record — stores one pair *per element*, the element index
+  trailing the field path.
+
+  The long spelling is deliberate. The terse `aset`/`aget` spelling of a record
+  array's array field resolves the field by `record-array-field!`, which exists
+  only when the record has *exactly one* array field; naming the field and its
+  element explicitly works whatever the record's shape."
+  [target target-index source source-index binding]
+  (let [record-array? (> (or (:size binding) 1) 1)]
+    (vec (mapcat
+          (fn [leaf]
+            (let [path (:path leaf)
+                  elements (field-element-count record-array? leaf)]
+              (for [element (range (max 1 elements))]
+                (let [selectors (if (> elements 1) (conj path element) path)]
+                  (list* 'set-field! target target-index
+                         (concat selectors
+                                 [(list* 'get-field source source-index
+                                         selectors)]))))))
+          (:leaves binding)))))
+
+(defn- lower-copy-record!
+  "Assign one record of a record array to another index of one: the language's
+  aggregate assignment.
+
+  This is *sugar*, not a primitive. It expands into the per-leaf stores the
+  record's own layout calls for and is lowered as those stores, so by the time
+  the IR exists the copy is exactly what a caller would have written by hand —
+  no new IR operation, and nothing for a backend to know.
+
+  It has to be a language form rather than a function of one, because **the
+  field list is only known where the state is declared**. A definition that
+  writes the copy is lowered without its caller's `:state` in hand (a
+  `^:process-scoped` callee names the caller's records without declaring them),
+  so nothing outside the lowering stage can enumerate their fields. Written out
+  by hand in a source file, such a copy drifts the moment a field is added to
+  the record; here it cannot, because there is no second list to fall behind.
+
+  Both records must be the same shape, and a copy keeps each field's type by way
+  of the ordinary `set-field!` check. The two indices are bound to locals first,
+  so an index expression — which may itself store — is evaluated once and not
+  once per field."
+  [form env]
+  (let [[_ target target-index source source-index & extra] form]
+    (when (or (nil? target) (nil? target-index) (nil? source) (nil? source-index)
+              extra)
+      (fail (str "copy-record! requires a target record and index, "
+                 "and a source record and index")
+            {:form form}))
+    (doseq [name [target source]
+            :when (value-record-binding env name)]
+      (fail "DSP record values are immutable" {:form form :record name}))
+    (let [target-binding (record-binding! form env target)
+          source-binding (record-binding! form env source)]
+      (doseq [binding [target-binding source-binding]
+              :let [name (:name binding)]]
+        (reject-constant-store! form binding)
+        (when-not (> (or (:size binding) 1) 1)
+          (fail (str "copy-record! requires aggregate state: "
+                     "a record array with an index")
+                {:form form :state name :size (:size binding)})))
+      ;; A copy is a whole-record assignment, so the two must have the same
+      ;; fields. Comparing paths is enough: each field's type is kept by the
+      ;; `set-field!` that the expansion writes for it.
+      (when-not (= (mapv :path (:leaves target-binding))
+                   (mapv :path (:leaves source-binding)))
+        (fail "copy-record! requires two records with the same fields"
+              {:form form
+               :target (mapv :path (:leaves target-binding))
+               :source (mapv :path (:leaves source-binding))}))
+      (let [to-name (names/fresh "copy-record-to")
+            from-name (names/fresh "copy-record-from")
+            stores (copy-record-stores target to-name source from-name
+                                       target-binding)]
+        (when-not (seq stores)
+          (fail "copy-record! requires a record with fields"
+                {:form form :state (:name target-binding)}))
+        (lower-value (list 'let [to-name target-index from-name source-index]
+                           (list* 'do stores))
+                     env)))))
+
 (defn- lower-field-read
   "Clojure-style field read for `(:field record)` and `(record :field)`."
   [form env record-name path]
@@ -1749,11 +1854,17 @@
           ;; slots extend the enclosing arena.
           callee (get (:modules env) function-id)
           ;; A process-scoped callee (Ext 3) addresses the entry's own state, so
-          ;; it takes no partition and its base is zero. Only the entry may call
-          ;; it: anywhere else a zero base would name the caller's own slots.
+          ;; it takes no partition and its base is zero. The entry may call it,
+          ;; and so may another process-scoped definition — both address the same
+          ;; state at base zero, which is what lets a process-scoped engine have
+          ;; a call graph instead of a flat fan-out (D152). A call from anywhere
+          ;; else is still refused: a zero base would name the caller's own
+          ;; slots, which is not the state the callee is written against.
           process-scoped? (boolean (:process-scoped callee))
-          _ (when (and process-scoped? (not (:entry? env)))
-              (fail "a process-scoped definition can only be called from the process entry"
+          _ (when (and process-scoped?
+                       (not (or (:entry? env) (:process-scoped? env))))
+              (fail (str "a process-scoped definition can only be called from the"
+                         " process entry or another process-scoped definition")
                     {:form form :function-id function-id}))
           partition-size (if process-scoped? 0 (or (:state-size callee) 0))
             ;; Every call site owns a partition, even when its callee has no state:
@@ -1904,8 +2015,11 @@
     (symbol? form)
     (if-let [binding (get-in env [:bindings form])]
       (fragment (binding-expression binding))
-      (fail "DSP expression refers to an unknown local"
-            {:form form :locals (keys (:bindings env))}))
+      (if-let [hint (entry-state-hint env form)]
+        (fail (str "DSP expression refers to an unknown local: " hint)
+              {:form form :entry-state form})
+        (fail "DSP expression refers to an unknown local"
+              {:form form :locals (keys (:bindings env))})))
 
     (seq? form)
     (let [op (first form)]
@@ -1940,6 +2054,7 @@
         (= 'aset op) (lower-array-store form env)
         (= 'get-field op) (lower-field form env)
         (= 'set-field! op) (lower-set-field! form env)
+        (= 'copy-record! op) (lower-copy-record! form env)
         (= 'nth op) (lower-nth form env)
         (= 'int->float op) (lower-conversion form env :int->float :int :float)
         (= 'float->int op) (lower-conversion form env :float->int :float :int)
@@ -2584,6 +2699,14 @@
          ;; parameters and bindings win a name clash.
          env (cond-> env
                process-scoped? (update :bindings merge (:bindings shared-state)))
+         ;; A callee that is *not* process-scoped cannot see the entry's state,
+         ;; and a body that names it anyway is almost always a definition that
+         ;; meant to borrow it and forgot to say so. Keep the entry's bindings
+         ;; where `record-binding!` can find them, to say which of the two it is
+         ;; rather than only that the name is unknown.
+         env (cond-> env
+               (and (not (:entry? env)) (not process-scoped?))
+               (assoc :entry-bindings (:bindings shared-state)))
          ;; Call-site partitions are allocated after this module's own state.
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
@@ -3430,7 +3553,19 @@
                              (not= :void (:type (:value output))))
          _ (when scalar-output?
              (expect-type! :float (:value output) (:body definition)))
-         tuple-stores (when tuple-output?
+         ;; The frame-mode sugar stores a body's own value at the *current*
+         ;; frame. A block body (Ext 4) has no current frame — it owns `:output`
+         ;; and writes the frames it is responsible for — so the sugar is not
+         ;; emitted for one. It was, and it read `frame` as an index after the
+         ;; body was done with it: a body whose loop left `frame` at `frames`
+         ;; wrote its value one frame past the block (D151).
+         sugared? (and (not block?) (or tuple-output? scalar-output?))
+         ;; A value a block body produces has nowhere to go, so say so rather
+         ;; than dropping it in silence.
+         block-output-warning (when (and block? (or tuple-output? scalar-output?))
+                                {:dsp/warning :ignored-block-output
+                                 :dsp/path [:frame-body]})
+         tuple-stores (when (and sugared? tuple-output?)
                         (mapv (fn [_ value channel]
                                 {:op :buffer-store
                                  :buffer-id :output
@@ -3443,7 +3578,8 @@
                               (range)))
          ;; A scalar body is the one-channel sugar: lowering stores it to channel
          ;; 0. A `:void` body has written `:output` itself, per channel (D40).
-         output-local (when scalar-output? (fresh-local! env "output" :float))
+         output-local (when (and sugared? scalar-output?)
+                        (fresh-local! env "output" :float))
          output-declaration (when output-local
                               {:op :declare
                                :name (:name output-local)
@@ -3497,8 +3633,9 @@
          ;; The entry's own warnings, then every retained callee's, tagged with
          ;; the callee they came from: the same warnings a backend sees in the
          ;; callees' bodies, but attributed (P15).
-         diagnostics (into (process-diagnostics frame-body memory)
-                           (callee-diagnostics modules))
+         diagnostics (cond-> (into (process-diagnostics frame-body memory)
+                                   (callee-diagnostics modules))
+                       block-output-warning (conj block-output-warning))
          ;; A callee may publish a special of its own (M6, seam 4): a voice's
          ;; `:activity` finish signal lives in the call partition the fused slot
          ;; resets. The partition covers its whole subtree, so the entry records

@@ -129,6 +129,32 @@
     #?(:clj (java.util.Arrays/copyOfRange ^bytes buffer offset (+ offset length))
        :cljs (.slice buffer offset (+ offset length)))))
 
+(defn copy
+  "An independent copy of `buffer`."
+  [buffer]
+  #?(:clj (aclone ^bytes buffer)
+     :cljs (.slice buffer)))
+
+(defn flip-words!
+  "Swap each byte pair in `[start, end)` of `buffer`, in place, and return it.
+
+  A few writers store 16-bit words little-endian inside a header the rest of the
+  format reads big-endian (Software Visions' DMF MODs), and this is
+  `flip_word_bytes` in the loaders that read them."
+  [buffer start end]
+  (let [start (int start)
+        end (int end)]
+    (loop [index start]
+      (when (< (inc index) end)
+        (let [low #?(:clj (aget ^bytes buffer index) :cljs (aget buffer index))
+              high #?(:clj (aget ^bytes buffer (inc index)) :cljs (aget buffer (inc index)))]
+          #?(:clj (do (aset ^bytes buffer index high)
+                      (aset ^bytes buffer (inc index) low))
+             :cljs (do (aset buffer index high)
+                       (aset buffer (inc index) low))))
+        (recur (+ index 2))))
+    buffer))
+
 (defn zeros?
   "True when `length` bytes at `offset` are all zero."
   [buffer offset length]

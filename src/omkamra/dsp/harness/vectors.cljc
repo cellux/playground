@@ -574,7 +574,7 @@
      buffer-load buffer-store data-load data-store data-length with-buffers nth
      state-load state-store store-special
      array array-load array-store aget aset get-field set-field!
-     int->float dsp/call})
+     copy-record! int->float dsp/call})
 
 ;; ---------------------------------------------------------------------------
 ;; The negative half: what the language must refuse, and what it must say
@@ -718,19 +718,24 @@
               :options {:target :interpreter :float->int :native}}
       :kind :unsupported-capability
       :context {:target :interpreter}}
-     {:id :refuse-capability-block-on-jvm
-      ;; Block mode (Ext 4) runs on the interpreter, JS, and Wasm; the JVM
-      ;; backend's once-per-frame method is deferred, so it refuses the request.
+     {:id :refuse-capability-wasm-math-table-at-f64
+      ;; Every target serves `:execution :block` and `:data` now, so the
+      ;; capability a target still refuses on purpose is the Wasm lookup table: a
+      ;; stride-addressed table has no f64 form (D14), and the backend declares
+      ;; that rather than emulating it.
       :stage :compile
       :input {:definition {:dsp/kind :function
-                           :name 'block-process
+                           :name 'table-process
                            :params []
-                           :process {:input false :execution :block :controls []}
+                           :process {:input false :controls []}
                            :return-type :void
                            :body ['(buffer-store :output 0 0 1.0)]}
-              :options {:target :jvm :entry :process}}
+              :options {:target :wasm :entry :process :precision :f64
+                        :wasm-math :table}}
       :kind :unsupported-capability
-      :context {:target :jvm :entry :process}}
+      :context {:target :wasm
+                :capabilities [{:capability :wasm-math :requested :table
+                                :precision :f64 :supported #{:polynomial}}]}}
      {:id :refuse-option-unknown-value
       :stage :compile
       :input {:definition gain

@@ -11,7 +11,7 @@
   would have to be transcribed into the kernel's IR a second time, which is what
   `D21` was about. Instead this walks the module exactly as a player would,
   through `omkamra.xmp.flow`, the one implementation of those semantics, and
-  records what it did as a *program*: a list of `[order row next]` steps, where
+  records what it did as a *program*: a list of `[order row next restart]` steps, where
   `next` is the index of the step to play after this one. A player's whole
   sequencer is then `step = program[step]`, which is why a scanner exists at all
   in a design with no room for a second `libxmp`.
@@ -83,9 +83,13 @@
 
 (def step-fields
   "A step of the program, in order: the order to play, the row to play, and the
-  index of the step to play after it, or -1 where the program ends. Flat like the
-  packed regions, and for the same reason — it is what a kernel indexes."
-  [:order :row :next])
+  next step (-1 at the end), and the restart flag for that edge. Flat like the
+  packed regions, and for the same reason — it is what a kernel indexes.
+
+  This is the scanner's name for the layout `pack/program-fields` defines: the
+  region belongs with every other region, and the scanner only has to write the
+  fields in that order."
+  pack/program-fields)
 
 (def ^:private effects
   "The `FX_*` codes `scan.c` reads, named as `libxmp/src/effects.h` names them.
@@ -175,7 +179,7 @@
                 (assoc-in state [:program previous 2] index)
                 state)]
     (-> state
-        (update :program conj [order row -1])
+        (update :program conj [order row -1 0])
         (assoc :previous-step index)
         (update :step-index
                 (fn [index-of] (if (contains? index-of [order row])
@@ -305,11 +309,13 @@
                         bpm start-bpm
                         time (+ start-time (frame-time 1 start-bpm))]
                    (if (< index speed)
-                     (let [bpm (step bpm (low parameter))]
+                     (let [bpm (long (step bpm (low parameter)))]
                        (recur (inc index) bpm (+ time (frame-time 1 bpm))))
                      (assoc state :bpm bpm
                             :time (- time (frame-time speed bpm))))))]
-      (case (high parameter)
+      ;; `case` over int tests needs a primitive to test (the compiler says so
+      ;; otherwise), and every branch below wants a long anyway.
+      (case (long (high parameter))
         0 (walk (fn [bpm step] (max 0x20 (- (long bpm) (long step)))))
         1 (walk (fn [bpm step] (min 0xff (+ (long bpm) (long step)))))
         (assoc state :bpm parameter)))))
@@ -521,6 +527,12 @@
                     (update :orders-since-last-valid inc)
                     (update :ord inc))
           wrapped? (>= (long (:ord state)) (:order-length ctx))
+          ;; A Bxx back to the current order and falling off the end of
+          ;; the order list can have identical destinations. Only the latter
+          ;; resets the clock. Record the distinction on the outgoing edge.
+          state (if (and wrapped? (:previous-step state))
+                  (assoc-in state [:program (:previous-step state) 3] 1)
+                  state)
           state (if wrapped?
                   (let [restart (:restart ctx)]
                     (if (or (>= restart (:order-length ctx))

@@ -8,7 +8,7 @@
   expanding it into the entry up to `inlining-statement-limit`.
 
   State sharing (P5b) is the other half of Ext 3 and is still to come."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]))
 
 (dsp/defn shared-sum
@@ -135,6 +135,43 @@
   []
   (self-state))
 
+(dsp/defn ^:process-scoped bump-twice
+  "A process-scoped callee calling another one. Both address the entry's arena
+  at base zero, which is what lets a process-scoped engine have a call graph
+  rather than a flat fan-out from the entry (D152)."
+  []
+  (+ (bump-counter) (bump-counter)))
+
+(dsp/defn chained-sharing-entry
+  {:state [{:name counter :type :int :init 0}]
+   :process {:input false :controls []}}
+  []
+  (bump-twice))
+
+(dsp/defn forgets-to-borrow
+  "Names the entry's state without declaring state of its own and without
+  borrowing the entry's — the shape a definition takes when it meant to be
+  process-scoped and did not say so."
+  []
+  (int->float counter))
+
+(dsp/defn forgetful-entry
+  {:state [{:name counter :type :int :init 0}]
+   :process {:input false :controls []}}
+  []
+  (forgets-to-borrow))
+
+(dsp/defn forgets-to-borrow-a-field
+  "The other shape: a *record* of the entry's, addressed by field."
+  []
+  (int->float (:count voices)))
+
+(dsp/defn forgetful-field-entry
+  {:state [{:name voices :size 2 :fields [{:name :count :type :int :init 0}]}]
+   :process {:input false :controls []}}
+  []
+  (forgets-to-borrow-a-field))
+
 (dsp/defn normal-caller
   [x]
   (bump-counter))
@@ -155,6 +192,27 @@
 (deftest a-process-scoped-callee-may-not-declare-its-own-state
   (is (re-find #"own\s+state" (compile-failure #'process-scoped-with-state-entry))))
 
-(deftest a-process-scoped-callee-may-only-be-called-from-the-entry
-  (is (re-find #"only be called from the process entry"
+(deftest a-process-scoped-callee-may-be-called-from-another-one
+  (let [artifact (dsp/compile #'chained-sharing-entry
+                              {:target :interpreter :entry :process})]
+    (is (= [3.0 7.0] (render artifact 2))
+        "the nested callee and its callee read and advance the same entry state")))
+
+(deftest a-process-scoped-callee-may-not-be-called-from-a-plain-one
+  (is (re-find #"process entry or another process-scoped definition"
                (compile-failure #'nested-call-entry))))
+
+(deftest a-callee-that-names-entry-state-without-borrowing-it-is-told-how
+  ;; The name is unresolvable, and that is doubly confusing: the failure arrives
+  ;; while compiling the *caller*, and the message says a local or a record is
+  ;; missing when what is missing is `^:process-scoped`. Both shapes — a scalar
+  ;; slot named bare, and a field of a record — now say which one it is.
+  (testing "a scalar slot of the entry's, named bare"
+    (let [message (compile-failure #'forgetful-entry)]
+      (is (re-find #"unknown local" message))
+      (is (re-find #"process-scoped" message)
+          "the refusal names the marker that would borrow the entry's state")))
+  (testing "a field of one of the entry's records"
+    (let [message (compile-failure #'forgetful-field-entry)]
+      (is (re-find #"requires a declared state record" message))
+      (is (re-find #"process-scoped" message)))))

@@ -4,7 +4,30 @@
   This is the page shell. It establishes the build wiring, the asset URL
   `goog-define`s, and the classic elevated/beveled control styling; the player
   engine, parsers, scanner, host, and transport controls are added by later
-  phases (see docs/omkamra/xmp/20261230-initial-implementation/PHASES.md).")
+  phases (see docs/omkamra/xmp/20261230-initial-implementation/PHASES.md)."
+  ;; Every namespace of the player, listed even though this shell does not call
+  ;; them yet. A `.cljc` has two compilers, and the browser's is the one that
+  ;; catches a `#?(:cljs …)` branch that no longer compiles — but only for the
+  ;; namespaces the build reaches, so the list *is* the check (R8). The player's
+  ;; engine, host and controls join them here as later phases add them.
+  (:require [omkamra.xmp.bytes]
+            [omkamra.xmp.flow]
+            [omkamra.xmp.kernel]
+            [omkamra.xmp.md5]
+            [omkamra.xmp.mixer]
+            [omkamra.xmp.module]
+            [omkamra.xmp.pack]
+            [omkamra.xmp.scan]
+            [omkamra.xmp.sequencer]
+            [omkamra.xmp.voices]
+            [omkamra.xmp.formats.common]
+            [omkamra.xmp.formats.it]
+            [omkamra.xmp.formats.itsex]
+            [omkamra.xmp.formats.mod]
+            [omkamra.xmp.formats.pcm]
+            [omkamra.xmp.formats.quirks]
+            [omkamra.xmp.formats.s3m]
+            [omkamra.xmp.formats.xm]))
 
 ;; ---------------------------------------------------------------------------
 ;; Asset URLs (subpath-safe for future `zengoerc.github.io` deployment)

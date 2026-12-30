@@ -392,6 +392,34 @@
       :controls [{:name 'index :type :int :default 2}]
       :input-samples sine-input-samples})
     (process-case
+     ;; `copy-record!` assigns one record of a record array to another index.
+     ;; It reaches every target as the per-leaf stores of the record's own
+     ;; layout — one per field, and one per element of an array field — which is
+     ;; what makes a case here worth having: the form never appears in a
+     ;; backend, so what the case covers is that the expansion is not a
+     ;; JVM-only path. The record is deliberately written from `from` and read
+     ;; from 0, so a copy that went the wrong way, or skipped the array field,
+     ;; is a different trace rather than the same one.
+     {:id :copy-record
+      :state [{:name 'voices
+               :size 3
+               :fields [{:name :phase :type :float :init 0.0}
+                        {:name :gain :type :float :init 1.0}
+                        {:name :line :type :float :size 2}]}]
+      :body '(let [previous (get-field voices from :phase)]
+               (do (set-field! voices from :phase (+ previous sample))
+                   (set-field! voices from :gain (- #dsp/float 1.0 previous))
+                   (set-field! voices from :line 0 sample)
+                   (set-field! voices from :line 1 (* #dsp/float 2.0 sample))
+                   (copy-record! voices 0 voices from)
+                   (+ (get-field voices 0 :phase)
+                      (get-field voices 0 :gain)
+                      (get-field voices 0 :line 0)
+                      (get-field voices 0 :line 1))))
+      :params [{:name 'sample :type :float}]
+      :controls [{:name 'from :type :int :default 1}]
+      :input-samples sine-input-samples})
+    (process-case
      ;; Tuple values, N6: construction and `let` destructuring, self-contained so
      ;; the case runs on all four targets.
      {:id :tuple-destructuring

@@ -73,6 +73,20 @@
 (def ^:private flag-linear-frequency 0x08)
 (def ^:private flag-old-effects 0x10)
 (def ^:private flag-link-gxx 0x20)
+(def ^:private flag-midi-config 0x80)
+
+;; Header special flags (`it.h`).
+(def ^:private special-edit-history 0x02)
+(def ^:private special-midi-config 0x08)
+
+;; The MIDI macro table `load_it_midi_config` reads when either MIDI flag is set:
+;; nine unused 32-byte "global" macros, then sixteen `SFx` parametered macros,
+;; then 128 `Zxx` fixed ones. Each field is 32 bytes and `libxmp` forces its
+;; last byte to NUL, so a macro is a C string of at most 31 bytes.
+(def ^:private midi-macro-size 32)
+(def ^:private midi-param-count 16)
+(def ^:private midi-fixed-count 128)
+(def ^:private midi-global-size (* 9 midi-macro-size))
 
 ;; Instrument envelope flags.
 (def ^:private envelope-on 0x01)
@@ -123,14 +137,6 @@
 (def ^:private no-subinstrument
   "A keymap entry that names no sample. `libxmp` writes `0xff` there."
   0xff)
-
-(def ^:private preamp-table
-  "`libxmp`'s (`libxmp_apply_mpt_preamp`): what an early ModPlug file's master
-  volume has to be scaled by, indexed by half its channel count."
-  [0x60 0x60 0x60 0x70
-   0x80 0x88 0x90 0x98
-   0xa0 0xa4 0xa8 0xb0
-   0xb4 0xb8 0xbc 0xc0])
 
 ;; ---------------------------------------------------------------------------
 ;; Effects
@@ -335,6 +341,49 @@
   [buffer base count context]
   (mapv (fn [index] (bytes/u32le! buffer (+ base (* 4 index)) context)) (range count)))
 
+(defn- midi-macro-string
+  "One 32-byte macro field as text.
+
+  `load_it_midi_config` reads the bytes and forces the field's last byte to NUL,
+  and `execute_midi_macro` is a C-string walk that stops at the first NUL — so a
+  macro is everything before byte 31 or an earlier NUL, whichever comes first.
+  The bytes are not trimmed: a space is a byte the interpreter skips, and a
+  lowercase `a`/`b`/`p`/`s`/`c` is a live value rather than punctuation."
+  [buffer offset context]
+  (let [length (loop [index 0]
+                 (if (and (< index (dec midi-macro-size))
+                          (not (zero? (long (bytes/byte! buffer (+ offset index) context)))))
+                   (recur (inc index))
+                   index))]
+    (apply str (map (fn [index]
+                      (char (long (bytes/byte! buffer (+ offset index) context))))
+                    (range length)))))
+
+(defn- read-midi-macros
+  "`load_it_midi_config`: the table at the file position after the pointer tables
+  and the edit history.
+
+  The nine leading fields are unused (Impulse Tracker's global macros); the
+  sixteen that follow are `SF0`..`SFF` and the 128 after them are the fixed
+  macros a `Zxx` of `0x80` or above selects. A file that sets the flag but is too
+  short for the table is rejected the way `libxmp` rejects it (`hio_read < 32`)."
+  [buffer offset context]
+  (let [start (+ (long offset) midi-global-size)
+        total (* midi-macro-size (+ midi-param-count midi-fixed-count))]
+    (when (> (+ start total) (long (bytes/byte-count buffer)))
+      (bytes/fail! context "the file ends inside the MIDI macro table it declares"
+                   {:xmp/error :truncated :offset (long offset)
+                    :size (bytes/byte-count buffer)}))
+    {:param (mapv (fn [index]
+                    (midi-macro-string buffer (+ start (* index midi-macro-size)) context))
+                  (range midi-param-count))
+     :fixed (mapv (fn [index]
+                    (midi-macro-string
+                     buffer
+                     (+ start (* (+ midi-param-count index) midi-macro-size))
+                     context))
+                  (range midi-fixed-count))}))
+
 (defn- two-digit
   [value]
   (common/zero-padded (bit-and 0xff (long value)) 2))
@@ -465,7 +514,7 @@
                                  :length length}))
                  (if (> rows maximum-rows)
                    highest
-                   (let [masks (long-array 64)
+                   (let [^longs masks (long-array 64)
                          end (+ start length)]
                      (loop [row 0 position (long start) highest highest]
                        (if (or (>= row rows) (>= position end))
@@ -482,9 +531,13 @@
                                                          0)))
                                       (+ position 2)]
                                      [(aget masks channel) (inc position)])]
-                               (aset masks channel mask)
+                               ;; Destructuring boxes, and a boxed index reaches
+                               ;; `aget`/`aset` as `Object` — the reflective
+                               ;; overload again, and a boxed `recur` argument.
+                               (aset masks channel (long mask))
                                (recur row
-                                      (+ position (long (nth packed-bytes mask)))
+                                      (+ (long position)
+                                         (long (nth packed-bytes (long mask))))
                                       highest)))))))))))
            0
            (subvec (vec pointers) 0 (long patnum)))))))
@@ -524,7 +577,7 @@
 
   `last-fxp` is the channel's last extended `Sxx` parameter, threaded back out
   because a later `S00` recalls it."
-  [buffer position end channel mask last-fxp last-events new-effects?]
+  [buffer position end channel mask ^longs last-fxp ^objects last-events new-effects?]
   (let [low (bit-and (long mask) 0x0f)]
     (if (> (+ (long position) (long (nth packed-bytes low))) (long end))
       nil
@@ -610,9 +663,13 @@
     ;; a per-channel list of events cannot express, and getting it wrong
     ;; compresses every sparse channel onto the top rows — which sounds like
     ;; nothing until a scan reads a position jump off the wrong row.)
-    (let [masks (long-array 64)
-          last-fxp (long-array 64)
-          last-events (object-array 64)
+    ;; Hinted, all three, because a bare `aget`/`aset` on an array whose type
+    ;; the compiler cannot see becomes `clojure.lang.RT`'s reflective overload,
+    ;; looked up by argument type on *every* call — which is most of the time a
+    ;; corpus of modules takes to parse (see the DIARY).
+    (let [^longs masks (long-array 64)
+          ^longs last-fxp (long-array 64)
+          ^objects last-events (object-array 64)
           cells (transient (vec (repeat (* rows channels) module/no-event)))
           finish (fn []
                    (let [grid (persistent! cells)]
@@ -636,7 +693,7 @@
                 (if (nil? mask)
                   (finish)
                   (do
-                    (aset masks channel mask)
+                    (aset masks channel (long mask))
                     (let [result (decode-event buffer position end channel mask
                                                (aget last-fxp channel) last-events
                                                new-effects?)]
@@ -710,6 +767,43 @@
 ;; ---------------------------------------------------------------------------
 ;; Instruments
 ;; ---------------------------------------------------------------------------
+
+(def ^:private duplicate-check
+  "The instrument's duplicate-check *type* byte as the model spells it.
+
+  `libxmp` does not validate this byte, and the player compares it against three
+  constants, so a byte outside 0..3 is not an error there — it simply never
+  matches, which is `:never`. `it_note_delay_nna.it` carries a 4 and is the
+  reference's own test for what such an instrument does."
+  [:off :note :sample :instrument])
+
+(defn- duplicate-check-of
+  [byte]
+  (if (< byte (count duplicate-check))
+    (nth duplicate-check byte)
+    :never))
+
+(def ^:private duplicate-actions
+  "`libxmp`'s `dca2nna[] = { cut, off, fade, fade }`: the byte is an action of
+  its own kind, not an index into the new-note actions."
+  [:cut :off :fade :fade])
+
+(defn- duplicate-action-of
+  "The duplicate-check *action* byte as one of the new-note actions.
+
+  A byte above 3 is set back to **zero** by `libxmp` — a *cut*, and not a clamp
+  to the last action — before the table lookup."
+  [byte]
+  (nth duplicate-actions (if (< byte 4) byte 0)))
+
+(defn- new-note-action-of
+  "The new-note action byte. A byte above 3 is stored as it is by `libxmp` and
+  then compared against the three actions it knows, so it behaves as
+  *continue* — the action that does nothing."
+  [byte]
+  (if (< byte (count [:cut :continue :off :fade]))
+    (nth [:cut :continue :off :fade] byte)
+    :continue))
 
 (def ^:private silent-subinstrument
   "What a subinstrument naming a sample the file does not hold is worth:
@@ -812,9 +906,9 @@
                                (dissoc tuned :pan))
                   (not (neg? (long (:pan tuned)))) (assoc :pan (:pan tuned))
                   true (assoc :sample (long (or sample 0))
-                              :nna (nth [:cut :continue :off :fade] nna)
-                              :dct (nth [:off :note :sample :instrument] dct)
-                              :dca (nth [:cut :off :fade :fade] dca)
+                              :nna (new-note-action-of nna)
+                              :dct (duplicate-check-of dct)
+                              :dca (duplicate-action-of dca)
                               :random-variation (bit-or (bit-shift-left rp 8) rv)
                               :initial-filter-cutoff (long (byte 58))
                               :initial-filter-resonance (long (byte 59))))))
@@ -952,8 +1046,16 @@
   a different thing from an envelope's sustain; both live in the model once.
 
   The subinstrument returned is the sample's contribution to whatever instrument
-  names it — its default volume, its vibrato, its base rate — which is the only
-  place either format keeps them."
+  names it — its default volume, its vibrato — which is the only place either
+  format keeps them.
+
+  The header's `C5Speed` is *not* the rate the mixer plays the sample at: it
+  becomes the subinstrument's transpose and finetune, and the sample's `:c2spd`
+  stays the module's. `libxmp` keeps it that way because one IT sample can
+  belong to several instruments, and because `xtra.c5spd` defaults to
+  `m->c4rate` and `it_load.c` never assigns it — every IT sample plays at C-4's
+  PC rate, and is pitched by its transpose instead. Storing the raw field as the
+  rate as well plays the sample at its own rate *and* transposes it by it."
   [buffer pointer context]
   (if-let [header (read-sample-header buffer pointer context)]
     (let [flags (long (:flags header))
@@ -983,7 +1085,7 @@
                    :loop-end (if loop? loop-end 0)
                    :sustain-start (if sustain? sustain-start 0)
                    :sustain-end (if sustain? sustain-end 0)
-                   :c2spd (long (:c5spd header))
+                   :c2spd module/ntsc-c4-rate
                    :flags (cond-> #{}
                             (pos? (bit-and flags sample-16-bit)) (conj :16-bit)
                             (:stereo header) (conj :stereo)
@@ -1059,6 +1161,19 @@
           sample-pointers (read-pointers buffer sample-base smpnum context)
           pattern-base (+ sample-base (* 4 (long smpnum)))
           pattern-pointers (read-pointers buffer pattern-base patnum context)
+          ;; The MIDI macro table sits after the pointer tables and any edit
+          ;; history, before the first instrument, sample or pattern (D63). A
+          ;; file that sets the flag but is too short for the table is a load
+          ;; failure, which is what `load_it_midi_config` returns in `libxmp`.
+          special-flag (long (:special header))
+          pointer-end (+ pattern-base (* 4 (long patnum)))
+          config-offset (if (pos? (bit-and special-edit-history special-flag))
+                          (let [count (bytes/u16le! buffer pointer-end context)]
+                            (+ pointer-end 2 (* 8 (long count))))
+                          pointer-end)
+          midi-macros (when (or (pos? (bit-and flag-midi-config (long flags)))
+                                (pos? (bit-and special-midi-config special-flag)))
+                        (read-midi-macros buffer config-offset context))
           sample-mode? (zero? (bit-and flag-use-instruments (long flags)))
           new-effects? (zero? (bit-and flag-old-effects (long flags)))
           patterns-before-samples? (and (pos? (long smpnum)) (pos? (long patnum))
@@ -1090,9 +1205,7 @@
             ;; Early ModPlug files need their master volume scaled down by the
             ;; channel count, which `libxmp` applies once the width is known.
             master-volume (if mpt-116?
-                            (quot (* master-volume 96)
-                                  (long (nth preamp-table
-                                             (bit-shift-right (max 1 (min 31 channels)) 1))))
+                            (common/mpt-preamp master-volume channels)
                             master-volume)]
         (module/module
          {:format :it
@@ -1118,7 +1231,11 @@
                    (pos? (bit-and flag-stereo (long flags))) (conj :stereo))
           :quirks (it-quirks flags sample-mode? new-effects?)
           :flow-mode (flow-mode (:cwt header) mpt-116?)
+          :midi-macros midi-macros
           :read-event-type :it
+          ;; Impulse Tracker is a PC tracker: `it_load.c` sets the NTSC rate, in
+          ;; both Amiga and linear period modes.
+          :c4-rate module/ntsc-c4-rate
           :samples samples
           :instruments instruments
           :patterns (read-patterns buffer pattern-pointers patnum channels

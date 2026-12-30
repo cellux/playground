@@ -56,6 +56,7 @@
    :global-volume-base :channels
    :order-length :end-order :restart :pattern-count :track-count
    :instrument-count :sample-count :pcm-frames :tracker-version :master-volume
+   :has-midi-macros
    :version])
 
 (def header-version
@@ -63,8 +64,13 @@
   `:tracker-version` and `:master-volume`, 3 narrowed the sample region to what
   the engine reads from a sample (volume, pan, transpose and finetune moved to
   the subinstrument), 4 added `:global-volume-base` and the envelope's
-  `:sustain-end`, 5 added `:flow-mode` and `:read-event-type`."
-  5)
+  `:sustain-end`, 5 added `:flow-mode` and `:read-event-type`, 6 added
+  `:c4-rate` — and 7 removed it again: the rate the mixer plays a sample at is
+  the sample's own `:c2spd` (a loader fills it in per sample, so a MOD-family
+  file keeps PAL where the module reports NTSC), and the header's copy was never
+  the one the engine used. 8 added `:has-midi-macros` and the `:midi-macros`
+  region (the IT macro table, D63)."
+  8)
 
 (def ^:private header-index
   (into {} (map-indexed (fn [index field] [field index])) header-fields))
@@ -136,11 +142,88 @@
   (first (keep-indexed (fn [index candidate] (when (= field candidate) index)) fields)))
 
 ;; ---------------------------------------------------------------------------
+;; MIDI macros (the IT table a `Zxx`/`SFx` runs)
+;; ---------------------------------------------------------------------------
+;;
+;; `libxmp` walks a macro one character at a time and turns each into a nibble:
+;; a hex digit is a literal nibble, a handful of letters are *live* values
+;; computed from the channel, and everything else is skipped. Doing that scan in
+;; the kernel would be a character dispatch in the DSP language; instead the
+;; packer expands a macro into the nibble stream once, as integer tokens, and
+;; the kernel walks those. A live token still emits two nibbles — its high nibble
+;; then its low one — because that is exactly the C's `midi_stream.buffer`, so a
+;; live value and a following hex digit can combine into one MIDI byte.
+
+(def midi-macro-size
+  "Bytes per macro field. `load_it_midi_config` reads 32 and forces the last to
+  NUL, so a macro is at most 31 characters and at most 31 tokens."
+  32)
+
+(def midi-param-count 16)
+(def midi-fixed-count 128)
+(def midi-macro-count (+ midi-param-count midi-fixed-count))
+
+(def midi-live-base
+  "Token codes at or above this are live values; below it a token *is* a nibble."
+  16)
+
+(def midi-macro-end
+  "The token that ends a macro entry. It is -1 because 0 is a literal nibble 0."
+  -1)
+
+(def midi-live-tokens
+  "The live value each letter stands for, in the order the kernel tests them.
+  `:zero` is `a`/`b`/`p`/`s` (one byte of 0) and `:nibble-zero` is `c` (one
+  nibble of 0, with no second byte)."
+  {:z 0 :n 1 :h 2 :o 3 :m 4 :v 5 :u 6 :x 7 :y 8 :zero 9 :nibble-zero 10})
+
+(def ^:private midi-hex
+  {\0 0 \1 1 \2 2 \3 3 \4 4 \5 5 \6 6 \7 7 \8 8 \9 9
+   \A 10 \B 11 \C 12 \D 13 \E 14 \F 15})
+
+(def ^:private midi-live-letters
+  ;; Lowercase `d`, `e` and `f` are deliberately absent: `midi_nibble` only
+  ;; accepts uppercase hex, so those fall through and are skipped.
+  {\z :z \n :n \h :h \o :o \m :m \v :v \u :u \x :x \y :y
+   \a :zero \b :zero \p :zero \s :zero
+   \c :nibble-zero})
+
+(defn- midi-token-of
+  "The token a macro byte becomes, or nil for a byte `midi_nibble` skips."
+  [ch]
+  (or (get midi-hex ch)
+      (when-let [live (get midi-live-letters ch)]
+        (+ midi-live-base (get midi-live-tokens live)))))
+
+(defn midi-macro-tokens
+  "A macro string as the token stream the kernel walks. Public so the kernel
+  test can bind its live-token numbering back to `midi-live-tokens`."
+  [text]
+  (into [] (keep midi-token-of) text))
+
+(defn- write-midi-macros!
+  [^ints region midi-macros]
+  (dotimes [index (* midi-macro-size midi-macro-count)]
+    (aset region index (int midi-macro-end)))
+  (when midi-macros
+    (let [macros (into [] cat [(:param midi-macros) (:fixed midi-macros)])]
+      (dotimes [index (count macros)]
+        (let [base (* index midi-macro-size)
+              tokens (midi-macro-tokens (nth macros index))]
+          (dotimes [position (count tokens)]
+            (aset region (+ base position) (int (nth tokens position))))))))
+  region)
+
+;; ---------------------------------------------------------------------------
 ;; Small encoders
 ;; ---------------------------------------------------------------------------
 
 (def ^:private nna-codes {:cut 0 :continue 1 :off 2 :fade 3})
-(def ^:private dct-codes {:off 0 :note 1 :sample 2 :instrument 3})
+(def ^:private dct-codes
+  "`libxmp`'s duplicate-check bytes. `:never` is not one of its four constants:
+  the loader stores an out-of-range byte as it is and the player's comparisons
+  simply fail, so the four is preserved (`it_note_delay_nna.it` carries one)."
+  {:off 0 :note 1 :sample 2 :instrument 3 :never 4})
 (def ^:private dca-codes {:cut 0 :off 2 :fade 3})
 
 (defn- code
@@ -158,6 +241,9 @@
 
 (defn- int16-region [length]
   #?(:clj (short-array length) :cljs (js/Int16Array. length)))
+
+(defn- float32-region [length]
+  #?(:clj (float-array length) :cljs (js/Float32Array. length)))
 
 (defn- region-length
   "The length of any region-backed value: an ordinary sequence or a typed array."
@@ -252,6 +338,7 @@
     (set-field! :pcm-frames (:pcm-frames module))
     (set-field! :tracker-version (:tracker-version module))
     (set-field! :master-volume (:master-volume module))
+    (set-field! :has-midi-macros (if (:midi-macros module) 1 0))
     (set-field! :version header-version))
   region)
 
@@ -266,7 +353,7 @@
                                                (inc cursor))
                                              cursor event))
                                 cursor track)]
-        (recur (next tracks) next-cursor))
+        (recur (next tracks) (long next-cursor)))
       region)))
 
 (defn- write-patterns!
@@ -411,22 +498,27 @@
                                                                  :initial-filter-resonance))
                   (int (:initial-filter-resonance sub)))))
         ;; Envelopes: volume, pan, frequency, contiguous.
+        ;; `(long ...)`: a bare call is an `Object` to the compiler, and a boxed
+        ;; cursor in the `recur` below allocates one per envelope per instrument.
         (let [points-cursor
-              (write-envelope! envelopes-region envelope-points-region
-                               (:volume-envelope instrument) envelope-index points-cursor)
-              envelope-index (inc envelope-index)
+              (long (write-envelope! envelopes-region envelope-points-region
+                                     (:volume-envelope instrument) envelope-index
+                                     points-cursor))
+              envelope-index (long (inc envelope-index))
               points-cursor
-              (write-envelope! envelopes-region envelope-points-region
-                               (:pan-envelope instrument) envelope-index points-cursor)
-              envelope-index (inc envelope-index)
+              (long (write-envelope! envelopes-region envelope-points-region
+                                     (:pan-envelope instrument) envelope-index
+                                     points-cursor))
+              envelope-index (long (inc envelope-index))
               points-cursor
-              (write-envelope! envelopes-region envelope-points-region
-                               (:frequency-envelope instrument) envelope-index points-cursor)
-              envelope-index (inc envelope-index)]
+              (long (write-envelope! envelopes-region envelope-points-region
+                                     (:frequency-envelope instrument) envelope-index
+                                     points-cursor))
+              envelope-index (long (inc envelope-index))]
           (recur (inc index)
                  (next instruments)
-                 (+ keymap-cursor (* 2 (count keymap)))
-                 (+ sub-cursor (* subinstrument-size (count subs)))
+                 (+ (long keymap-cursor) (* 2 (count keymap)))
+                 (+ (long sub-cursor) (* subinstrument-size (count subs)))
                  envelope-index
                  points-cursor)))
       instruments-region)))
@@ -524,12 +616,15 @@
          :envelopes envelopes-region
          :envelope-points envelope-points-region
          :samples (int32-region (* (count samples) sample-size))
-         :pcm (int16-region (long (:values pcm-plan)))}
+         :pcm (int16-region (long (:values pcm-plan)))
+         :midi-macros (write-midi-macros!
+                       (int32-region (* midi-macro-size midi-macro-count))
+                       (:midi-macros module))}
         _ (write-samples! (:samples regions) (:pcm regions) samples (:offsets pcm-plan))]
     {:regions regions
      :types {:header :i32 :orders :i32 :patterns :i32 :tracks :i32 :channels :i32
              :instruments :i32 :keymaps :i32 :subinstruments :i32 :envelopes :i32
-             :envelope-points :i32 :samples :i32 :pcm :i16}
+             :envelope-points :i32 :samples :i32 :pcm :i16 :midi-macros :i32}
      :meta {:format (:format module)
             :channels channels
             :order-length (count (:orders module))
@@ -553,9 +648,28 @@
 ;; layout. Both go through these accessors rather than spelling `base + 1 + chn`
 ;; themselves, so a layout change is one change.
 
+;; A region is read through `aget`, and `aget` only takes its fast path when the
+;; array's type is known at *compile* time. Unhinted — and `nth` on arrays is the
+;; same — it becomes `clojure.lang.RT`'s reflective accessor: `Array/get` per
+;; element, and a boxed value per element to allocate and collect. A scan reads a
+;; whole module through this function, so telling the packer's two region types
+;; apart once here is most of the difference between a scan that costs seconds
+;; and one that costs milliseconds (see the DIARY).
+#?(:clj (def ^:private int-region-class (class (int-array 0))))
+#?(:clj (def ^:private short-region-class (class (short-array 0))))
+
 (defn- region-value
+  "One element of a packed region."
   [region index]
-  #?(:clj (nth region (int index))
+  #?(:clj (let [index (int index)]
+            (cond
+              (instance? int-region-class region)
+              (let [^ints region region] (aget region index))
+
+              (instance? short-region-class region)
+              (let [^shorts region region] (aget region index))
+
+              :else (nth region index)))
      :cljs (aget region index)))
 
 (defn header
@@ -673,3 +787,84 @@
         base (+ (long (:keymap-offset instrument)) (* (long key) 2))]
     [(region-value region base) (region-value region (inc base))]))
 
+;; ---------------------------------------------------------------------------
+;; The program a scan produces
+;; ---------------------------------------------------------------------------
+;;
+;; A program is not a module region: it is what the pre-scanner derived from one,
+;; and it is the instrument the player follows (D22). It is packed like the rest
+;; because the kernel indexes it the same way, and it is here rather than in
+;; `omkamra.xmp.scan` because the *layout* of a region belongs with every other
+;; region — the scanner writes a step, it does not say where a step goes.
+
+(def program-fields
+  "One step of the *program* a player follows, in order: the order to play, the
+  row to play, the next step (-1 where the program ends), and whether that
+  transition restarts the module (1) rather than jumping within it (0).
+
+  These are the fields `omkamra.xmp.scan` records a walk with (`step-fields`),
+  and they are packed for the same reason everything else is: the kernel follows
+  the program by indexing a region, never by re-deriving where playback goes
+  (D22). A program is not part of the module — it is a property of a *scan* of
+  one — so it has its own region and `with-scan` adds it to a packed module."
+  [:order :row :next :restart])
+
+(def program-size (count program-fields))
+
+(defn program-region
+  "A scan's `:program` as the `:i32` region a kernel follows: step `n` starts at
+  `(* n program-size)`."
+  [program]
+  (let [^ints region (int32-region (* program-size (count program)))]
+    (dotimes [step (count program)]
+      (let [fields (nth program step)]
+        (dotimes [field program-size]
+          (aset region (+ (* (long step) program-size) field)
+                (int (nth fields field))))))
+    region))
+
+(defn order-times-region
+  "A scan's `:orders` as the `:f32` region the kernel's clock resets from:
+  `libxmp`'s `xxo_info[ord].time`, the time the order *starts*, in milliseconds.
+
+  An order the walk never reached carries 0, which is what a player that follows
+  the same walk can never read."
+  [orders]
+  (let [region (float32-region (count orders))]
+    (dotimes [index (count orders)]
+      (aset region index (float (or (:time-ms (nth orders index)) 0.0))))
+    region))
+
+(defn with-scan
+  "`packed` with a scan's program and order times added as regions.
+
+  A packed module is what the kernel reads; a scan is what it *follows*, and it
+  exists only once the module has been. Keeping them separate means `pack` stays
+  a function of the module, and the scanner — which reads a packed module —
+  never has to know how a program is laid out.
+
+  Two regions, because the player needs both halves of the walk: `:program` is
+  the steps, and `:order-times` is what `libxmp` re-seeds its clock from whenever
+  the order changes or the order table wraps (`next_order`)."
+  [packed {:keys [program orders]}]
+  (let [region (program-region program)]
+    (-> packed
+        (assoc-in [:regions :program] region)
+        (assoc-in [:types :program] :i32)
+        (assoc-in [:meta :lengths :program] (region-length region))
+        (assoc-in [:meta :program-steps] (count program))
+        (assoc-in [:regions :order-times] (order-times-region orders))
+        (assoc-in [:types :order-times] :f32)
+        (assoc-in [:meta :lengths :order-times] (count orders)))))
+
+(defn program-step
+  "Program step `index` as a map of `program-fields` keywords, or nil past the
+  end. A kernel follows `:next`; this is how a host or a test reads the walk."
+  [packed index]
+  (let [region (get-in packed [:regions :program])
+        index (long index)
+        base (* index program-size)]
+    (when (and (<= 0 index) (< base (long (region-length region))))
+      (into {} (map (fn [field]
+                      [field (region-value region (+ base (field-index program-fields field)))]))
+            program-fields))))

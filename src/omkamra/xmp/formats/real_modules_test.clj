@@ -95,7 +95,44 @@
                 (is (module/valid? module))
                 (is (pos? (count (:patterns module))))
                 (is (every? (fn [pattern] (<= 1 (:rows pattern) 256)) (:patterns module)))
-                (is (<= 1 (count (:orders module)))))
+                (is (<= 1 (count (:orders module))))
+                ;; The pitch base is a loader fact (D23), and `libxmp` reports
+                ;; every one of these modules as PAL or NTSC and nothing else
+                ;; (the `mode` probe in the DIARY prints its own `c4rate`).
+                (is (contains? #{module/pal-c4-rate module/ntsc-c4-rate}
+                               (:c4-rate module))
+                    "a pitch base no tracker uses")
+                (when-not (contains? #{:mod :flt :st} (:format module))
+                  (is (= module/ntsc-c4-rate (:c4-rate module))
+                      "every PC tracker's format plays NTSC"))
+                ;; The rate a sample plays at is the sample's own (`c5spd`),
+                ;; not the module's `:c4-rate`: a loader fills it in when the
+                ;; sample is allocated. A MOD-family loader adjusts the module's
+                ;; rate only afterwards, so those samples stay PAL; a PC
+                ;; tracker's loader sets its rate before reading samples, so
+                ;; theirs is the module's. Both halves are what the `mode` probe
+                ;; in the DIARY prints for these files.
+                ;;
+                ;; A per-sample speed a PC format *does* state — S3M's `c2spd`
+                ;; and IT's `C5Speed` — is not this rate: `libxmp` turns it into
+                ;; the subinstrument's transpose and finetune, and the sample
+                ;; plays at C-4's PC rate like everything else. Storing it here
+                ;; as well would transpose the note *and* play the sample fast.
+                (testing "every sample plays at the rate the loader gave it"
+                  (let [rates (distinct (mapv :c2spd (:samples module)))]
+                    (if (contains? #{:mod :flt :st} (:format module))
+                      (is (= #{module/pal-c4-rate} (set rates))
+                          "a MOD-family sample is PAL whatever the module reports")
+                      (when (contains? #{:s3m :xm :it} (:format module))
+                        (is (= #{(:c4-rate module)} (set rates))
+                            "a PC tracker's sample plays at the module's rate")))))
+                (when (contains? #{:mod :flt :st} (:format module))
+                  ;; `load_helpers.c`'s Amiga panning, which no MOD loader
+                  ;; overrides — the probe in the DIARY prints libxmp's own.
+                  (is (= (mapv (fn [channel] (* 0xff (mod (quot (+ channel 1) 2) 2)))
+                               (range (:channels module)))
+                         (mapv :pan (:channel-defaults module)))
+                      "a MOD-family module is panned L R R L")))
               (is (contains? documented-features error)
                   (str "a refusal this player does not document: " error)))))))))
 
@@ -144,3 +181,67 @@
                     (is (= [(:order (:loop result)) (:row (:loop result))]
                            [(nth (nth program target) 0) (nth (nth program target) 1)])
                         "the cycle closes at the loop point")))))))))))
+
+(def ^:private loader-identification
+  "What `libxmp` decided wrote each real MOD-family module, as
+  `[type channels c4-rate period-type read-event-type quirk-mask flow-mask]` —
+  captured with `.dev/xmp/ref/mode.c`, which reads the loader's own fields out of
+  `struct context_data` (the DIARY records the command). `period-type` is 0 for
+  Amiga and 1 for the MOD note range; the two masks are the words the probe
+  prints.
+
+  These six are the `:mod` and `:flt` files the sweep has; the `st-` modules are
+  Soundtracker, whose *subtype* name (`Soundtracker IX`, `D.O.C Soundtracker
+  2.0`) `st_load.c` chooses and this parser deliberately does not — a recorded
+  gap, and the reason the type is compared only where the MOD loader chose it.
+
+  The two `ft-` entries are why this is worth keeping. They are `6CHN`, and a
+  parser that reads only the magic calls them ProTrackers: it gives them
+  ProTracker's quirks and the MOD note range, where the reference gives them
+  FastTracker's event reading, no quirks and a plain Amiga period.
+
+  `ode2ptk.mod` is the other kind: its header details say FastTracker, and this
+  parser said so too, but its **MD5 is in `libxmp`'s known-module table**, whose
+  `XMP_MODE_PROTRACKER` entry replaces the loader's answer in the load epilogue
+  (`XMP-T15`) — PAL, `QUIRK_PROTRACK`, Protracker event reading and the MOD note
+  range, which is what the reference's player actually uses. It is the entry that
+  made `quirks.cljc` exist."
+  {"flt8-gidion.mod" ["Startrekker FLT8" 8 8287 0 0 0x00 0x00]
+   "ft-bonus.mod" ["Fast Tracker 6CHN" 6 8363 0 1 0x00 0x00]
+   "ft-castle.mod" ["Fast Tracker 6CHN" 6 8363 0 1 0x00 0x00]
+   "ode2ptk.mod" ["Fast Tracker M.K." 4 8287 1 0 0x04 0x00]
+   "pt-0men-groove.mod" ["Protracker M.K." 4 8287 1 0 0x04 0x00]
+   "pt-gandalf-grace.mod" ["Protracker M.K." 4 8287 1 0 0x04 0x00]})
+
+(defn- identification-facts
+  [module]
+  [(:type module)
+   (:channels module)
+   (:c4-rate module)
+   (cond (contains? (:flags module) :linear-frequency) 2
+         (contains? (:flags module) :amiga-mod-range) 1
+         :else 0)
+   (case (:read-event-type module) :mod 0 :ft2 1 :st3 2 :it 3 :med 4)
+   (module/quirk-mask (:quirks module))
+   (module/flow-mode-mask (:flow-mode module))])
+
+(deftest a-real-module-is-identified-as-the-reference-identifies-it
+  ;; The tracker a loader settles on is not decoration: it chooses the quirks,
+  ;; the rate, the event reading, the period range and the flow mode. These
+  ;; files are the only place the identification can be checked against a writer
+  ;; nobody chose — a real tracker's output — so what `libxmp` reports for them
+  ;; is recorded above rather than asserted from the format's name.
+  (let [files (real-module-files)
+        expected (filter (fn [file] (contains? loader-identification (.getName ^java.io.File file)))
+                         files)]
+    (if (empty? files)
+      (is (empty? files) "no test-modules/ directory: real-module identification check skipped")
+      (do
+        (is (seq expected) "no identified module is present to check")
+        (doseq [file expected]
+          (testing (.getName ^java.io.File file)
+            (let [[module _error] (parse-file file)]
+              (is (some? module) "a module the reference loads")
+              (when module
+                (is (= (get loader-identification (.getName ^java.io.File file))
+                       (identification-facts module)))))))))))

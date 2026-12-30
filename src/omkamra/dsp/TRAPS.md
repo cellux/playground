@@ -209,3 +209,63 @@ dependency walk and are fine.
 function, or the same name through a namespace alias — or define the voice in the
 namespace that owns its helpers. When writing a throwaway voice in a REPL or a
 test, prefer `(* 1.0 …)`/`(clojure.core/double …)` over the bare cast.
+
+## DSP-T9 — a bare `dsp/defn` returns `:float`, and the refusal names the callee
+
+**Symptom:** compiling an entry that calls a helper fails with
+`DSP expression does not match the declared return type` and
+`{:expected :float :actual :int …}` — but the `:form` in the error is **inside
+the helper**, not in the entry, and nothing in the message names the helper. It
+reads like a call-site rule ("this callee may not be called here") and it is not
+one: nothing about the caller is wrong.
+
+**Cause:** a definition with no `:return-type` *is* a float definition
+(`capture.cljc`: `(or (:return-type spec) :float)`), exactly as a bare parameter
+is a float. An integer-valued body therefore contradicts its own declaration, and
+the check runs when the unit is lowered — from the caller's compile, over the
+callee's body. `:void` is not a way out either: it is refused outside a
+process-shaped definition ("DSP function return type :void is not supported by
+the initial expression entry").
+
+**Remedy:** say what the definition returns — `(dsp/defn frames-per-tick
+{:return-type :int} [rate bpm] …)` — with the options map before the params
+vector. A callee called only for its effect can stay a float definition and be
+ignored, because a block-mode body's own value is dropped (D151); an integer
+*value* must be declared, and a caller is free to ignore a declared `:int`.
+
+## DSP-T10 — a 32-bit mask written as an unsigned literal is a runtime overflow
+
+**Symptom:** a kernel that compiled cleanly throws
+`java.lang.ArithmeticException: integer overflow` from `clojure.lang.RT.intCast`
+the first time the code runs, with no line of DSP source in the stack — the Clojure
+frames are the interpreter's, so the failing form has to be found by reading the
+body.
+
+**Cause:** a DSP `:int` is 32 bits, but the *literal* in the source is an ordinary
+Clojure number. `0xffff0000` is `4294901760`, which does not fit in 32 bits, so
+lowering it into the IR's int slot overflows — and it does so at *evaluation*
+time in the interpreter even though every target will accept the signed value.
+
+**Remedy:** write the signed 32-bit equivalent: `(bit-and x -65536)` for
+`x & 0xffff0000`, `0xffff` and below for the rest. The arithmetic is identical
+(bit operations do not care about the interpretation), and the literal fits.
+
+This is not the same as `DSP-T7`/`unchecked-*` wrapping: nothing here wraps, the
+value never reaches the wrapping operations.
+
+## DSP-T11 — a `definterface` parameter hint is a class name, not a mnemonic
+
+**Symptom:** loading a namespace that defines a `definterface` with an array
+parameter fails with `java.lang.objects` — a class name that looks like it was
+mangled by something, and no line of the interface in the message.
+
+**Cause:** `^objects` is a *mnemonic* the Clojure compiler understands in `defn`
+and `deftype` signatures, where it expands to `[Ljava.lang.Object;`. `definterface`
+resolves a type hint as a class name instead, so `^objects` becomes
+`java/lang/objects` and the class is not found. (`^ints`, `^floats` and the other
+primitive array mnemonics behave the same way for the same reason.)
+
+**Remedy:** name the class: `^"[Ljava.lang.Object;" data`. If the same ABI is also
+implemented in a `deftype`, either spelling produces the same descriptor there —
+`^objects` works in `deftype` — but writing the class name in both is what makes
+the two signatures obviously identical.

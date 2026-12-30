@@ -23,6 +23,8 @@
     omkamra.xmp.pack-test
     omkamra.xmp.flow-test
     omkamra.xmp.scan-test
+    omkamra.xmp.kernel-test
+    omkamra.xmp.formats.quirks-test
     omkamra.xmp.formats.mod-test
     omkamra.xmp.formats.s3m-test
     omkamra.xmp.formats.xm-test

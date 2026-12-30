@@ -89,6 +89,8 @@
     (is (= 100 (:initial-bpm m)))
     (is (= 64 (:global-volume m)))
     (is (= 0 (:restart m)))
+    (is (= module/ntsc-c4-rate (:c4-rate m))
+        "Scream Tracker is a PC tracker: `s3m_load.c` sets the NTSC rate")
     (is (module/valid? m))))
 
 (deftest a-version-word-becomes-a-tracker-name-and-its-quirks

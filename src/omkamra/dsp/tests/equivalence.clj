@@ -52,7 +52,7 @@
 (deftest the-payload-is-the-catalog-the-browser-can-compile
   (let [{:keys [cases uncompilable]} (conformance/equivalence-payload)
         library (filter (comp :library? val) cases)]
-    (is (= 69 (count cases)))
+    (is (= 70 (count cases)))
     (is (empty? uncompilable))
     (is (every? (fn [[id entry]]
                   (and (string? id)

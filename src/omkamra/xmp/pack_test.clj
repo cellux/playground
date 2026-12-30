@@ -3,9 +3,10 @@
   the PCM pool's guard frames. The decoders in `omkamra.xmp.pack` are the
   round-trip oracle here — they are also what the scanner reads the same regions
   with."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [omkamra.xmp.module :as module]
-            [omkamra.xmp.pack :as pack]))
+            [omkamra.xmp.pack :as pack]
+            [omkamra.xmp.scan :as scan]))
 
 (defn- fixture
   "A hand-built module with two patterns (one track shared), two samples of
@@ -190,3 +191,75 @@
         "the pool holds the interleaved values as they came")
     (is (= (+ 4 (* 2 pack/guard-frames)) (:pcm-frames (:meta packed)))
         "four values and their two guards")))
+
+(deftest a-program-is-a-region-the-kernel-follows
+  ;; A program is not part of the module — it is what a *scan* of one produced
+  ;; (D22) — so it is added to a packed module rather than packed from it. Step
+  ;; `n` is `program-size` integers, and the walk is in the region, not in the
+  ;; kernel: `:next` is the step to play after this one, and -1 ends it.
+  (let [packed (pack/pack (fixture))
+        program [[0 0 1 0] [1 0 2 0] [1 3 2 1]]
+        times [{:time-ms 0.0} {:time-ms 62.5} {:time-ms 125.0} nil]
+        with (pack/with-scan packed {:program program :orders times})]
+    (is (= [:order :row :next :restart] pack/program-fields))
+    (is (= pack/program-fields scan/step-fields)
+        "the scanner writes the fields the region defines, not its own")
+    (is (= :i32 (get-in with [:types :program])))
+    (is (= 12 (get-in with [:meta :lengths :program])))
+    (is (= 3 (get-in with [:meta :program-steps])))
+    (is (= {:order 1 :row 3 :next 2 :restart 1} (pack/program-step with 2)))
+    (is (nil? (pack/program-step with 3)) "past the end")
+    (testing "and the time each order starts, which the clock resets from"
+      (is (= :f32 (get-in with [:types :order-times])))
+      (is (= 12 (get-in with [:meta :lengths :program])))
+      (is (= 4 (get-in with [:meta :lengths :order-times])))
+      (is (= [0.0 62.5 125.0 0.0] (vec (get-in with [:regions :order-times])))
+          "an order the scan never reached carries zero"))
+    (testing "the walk is the scanner's own"
+      (is (= (mapv vec program)
+             (mapv (fn [step] (let [{:keys [order row next restart]} (pack/program-step with step)]
+                                [order row next restart]))
+                   (range 3)))))
+    (testing "and the module's own regions are untouched"
+      (is (= (:regions packed)
+             (dissoc (:regions with) :program :order-times))))))
+
+(deftest a-midi-macro-becomes-the-nibble-tokens-the-kernel-walks
+  ;; `libxmp` scans a macro one byte at a time; this packer expands it once into
+  ;; the nibble stream the kernel walks (D63). The binding this test pins is the
+  ;; letter set: hex is *uppercase only*, and the lowercase letters are live
+  ;; values — `a`/`b`/`c` are not hex, which is the trap `midi_nibble` itself has.
+  (testing "hex digits are literal nibbles, and only uppercase is hex"
+    (is (= [15 0 15 0 0 1 16] (pack/midi-macro-tokens "F0F001z")))
+    (is (= [] (pack/midi-macro-tokens "de f!"))
+        "lowercase d/e/f are not hex; every other byte is skipped"))
+  (testing "the live letters carry `midi-live-tokens`' codes"
+    (is (= (mapv #(+ pack/midi-live-base (pack/midi-live-tokens %))
+                 [:z :n :h :o :m :v :u :x :y :nibble-zero])
+           (pack/midi-macro-tokens "znhomvuxyc")))
+    (is (= [25 25 25 25] (pack/midi-macro-tokens "abps"))
+        "a, b, p and s are one live value — a byte of 0"))
+  (testing "the region carries the tokens, with the end token after each"
+    (let [packed (pack/pack (module/module
+                             {:format :it :channels 1 :orders [0]
+                              :patterns [{:rows 1 :tracks [[]]}]
+                              :midi-macros
+                              {:param (assoc (vec (repeat 16 "")) 0 "F0F000z")
+                               :fixed (assoc (vec (repeat 128 "")) 0 "F0F001z")}}))
+          region (vec (get-in packed [:regions :midi-macros]))
+          base (* pack/midi-macro-size pack/midi-param-count)]
+      (is (= :i32 (get-in packed [:types :midi-macros])))
+      (is (= (* pack/midi-macro-size pack/midi-macro-count) (count region)))
+      (is (= 1 (:has-midi-macros (pack/header packed))))
+      (is (= (pack/midi-macro-tokens "F0F000z") (subvec region 0 7)))
+      (is (= pack/midi-macro-end (nth region 7)) "the token after the macro ends it")
+      (is (= (pack/midi-macro-tokens "F0F001z") (subvec region base (+ base 7)))
+          "the fixed macros follow the sixteen parametered ones")))
+  (testing "a module with no table gets a table of end tokens and no flag"
+    (let [packed (pack/pack (module/module
+                             {:format :it :channels 1 :orders [0]
+                              :patterns [{:rows 1 :tracks [[]]}]}))
+          region (vec (get-in packed [:regions :midi-macros]))]
+      (is (= 0 (:has-midi-macros (pack/header packed))))
+      (is (every? #(= pack/midi-macro-end %) region)
+          "a stray walk would do nothing"))))

@@ -113,8 +113,13 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private fixed-magic-channels
+  "The magics whose channel count is in the signature rather than in its digits.
+  The three Atari signatures matter here because `mod_load.c` reads all of them
+  and their widths are fixed too."
   {"M.K." 4 "M!K!" 4 "N.T." 4 "M&K!" 4
-   "FLT4" 4 "EXO4" 4 "FLT8" 8 "EXO8" 8})
+   "FLT4" 4 "EXO4" 4 "FLT8" 8 "EXO8" 8
+   "CD61" 6 "CD81" 8 "TDZ1" 1 "TDZ2" 2 "TDZ3" 3 "TDZ4" 4
+   "FA04" 4 "FA06" 6 "FA08" 8 ".M.K" 4})
 
 (defn- startrekker? [magic]
   (or (str/starts-with? magic "FLT") (str/starts-with? magic "EXO")))
@@ -158,7 +163,8 @@
                              [(bit-and (long song-length) 0xff)
                               (bit-and (long restart) 0xff)]
                              orders
-                             (padded magic 4)))
+                             (padded magic 4)
+                             (when (#{"FA04" "FA06" "FA08"} magic) [0 64 0 0])))
         pattern-bytes (into []
                             (mapcat (fn [pattern]
                                       (if flt8?
@@ -734,7 +740,7 @@
   * `:samples`     — `it-sample-header` argument maps, each with `:data` (the
                      raw source bytes it points at)"
   [{:keys [name orders patterns instruments samples cwt cmwt flags gv mv is it
-           special channel-pans channel-volumes declared-counts]
+           special channel-pans channel-volumes declared-counts midi-macros]
     :or {name "" orders [] patterns [] instruments [] samples []
          cwt 0x0217 cmwt 0x0214 flags 0x0d gv 128 mv 48 is 6 it 125 special 0
          channel-pans (vec (repeat 64 0x20))
@@ -752,6 +758,15 @@
                         declared-counts)
         table-end (+ 192 (long (:ordnum declared)) (* 4 (long (:insnum declared)))
                      (* 4 (long (:smpnum declared))) (* 4 (long (:patnum declared))))
+        ;; `load_it_midi_config`'s block, when a caller asks for one: nine unused
+        ;; 32-byte global macros, sixteen `SFx` parametered ones and 128 `Zxx`
+        ;; fixed ones. It sits right after the pointer tables (and would follow an
+        ;; edit history, which this fixture does not build).
+        config-block (when midi-macros
+                       (vec (concat (repeat (* 9 32) 0)
+                                    (mapcat #(padded % 32) (:param midi-macros))
+                                    (mapcat #(padded % 32) (:fixed midi-macros)))))
+        table-base (+ table-end (long (if config-block (count config-block) 0)))
         packed (mapv (fn [pattern]
                        (cond
                          (nil? pattern) nil
@@ -760,7 +775,7 @@
                          (vec (:bytes pattern))
                          :else (it-pattern pattern)))
                      patterns)
-        [pattern-offsets after-patterns] (place packed table-end)
+        [pattern-offsets after-patterns] (place packed table-base)
         instrument-blocks (mapv it-instrument instruments)
         [instrument-offsets headers-start] (place instrument-blocks after-patterns)
         [sample-header-offsets data-start]
@@ -797,6 +812,7 @@
     (->bytes
      (as-> out out
        (put out 0 (concat header tables))
+       (if config-block (put out table-end config-block) out)
        (reduce (fn [out [offset block]]
                  (if block (put out offset block) out))
                out (map vector pattern-offsets packed))

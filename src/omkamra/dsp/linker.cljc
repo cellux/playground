@@ -24,7 +24,7 @@
            data-load data-store data-length
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
-           get-field set-field! int->float float->int
+           get-field set-field! copy-record! int->float float->int
            + - * / = not= < <= > >= and or not
            bit-and bit-or bit-xor bit-not
            bit-shift-left bit-shift-right unsigned-bit-shift-right

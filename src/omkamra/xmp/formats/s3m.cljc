@@ -591,6 +591,8 @@
                       quirks))
           :flow-mode flow-mode
           :read-event-type :st3
+          ;; Scream Tracker 3 is a PC tracker and `s3m_load.c` sets the NTSC rate.
+          :c4-rate module/ntsc-c4-rate
           :samples samples
           :instruments (mapv (fn [{:keys [name subinstruments]}]
                                (module/instrument

@@ -41,10 +41,11 @@
    :jvm {:entries #{:function :process}
          :calls? true
          :float->int #{:saturating :native}
-         :data false
-         ;; Block mode (Ext 4) is delivered on the interpreter, JS, and Wasm;
-         ;; the JVM backend's once-per-frame method is deferred.
-         :execution #{:frame}}
+         :data true
+         ;; Ext 4: a block body runs once per call and owns its `frame`, so the
+         ;; backend emits no loop around it. The same process method serves both
+         ;; executions.
+         :execution #{:frame :block}}
    :js {:entries #{:function :process}
         :calls? true
         :float->int #{:saturating :native}

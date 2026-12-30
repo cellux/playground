@@ -167,10 +167,12 @@
   [flow-set]
   (bit-mask flow-modes flow-set))
 
-;; The presets our four formats actually select, named as `libxmp` names them.
-;; Upstream has more (Orpheus, Liquid, Octalyser, DTM, ST2, …) for trackers this
-;; player does not read. `flow-mode-presets-match-libxmp` in `module_test`
-;; checks each mask against the number the C macro evaluates to.
+;; The presets our formats actually select, named as `libxmp` names them. Two of
+;; them — Octalyser's and Digital Tracker's — are chosen by a *MOD* signature
+;; rather than by another format's loader, which is how a `CD61` and an `FA04`
+;; get here. Upstream has more (Orpheus, Liquid, ST2, …) for trackers this player
+;; does not read. `flow-mode-preset-masks-are-the-upstream-numbers` in
+;; `module_test` checks each mask against the number the C macro evaluates to.
 
 (def flow-generic
   "No flow quirks at all (`FLOW_MODE_GENERIC`): what an unidentified or
@@ -188,6 +190,21 @@
   #{:loop-global-target :loop-global-count :loop-pattern-reset
     :loop-end-advances :loop-delay-break :loop-delay-jump
     :loop-unset-break :loop-unset-jump :jump-no-row-set})
+
+(def flow-octalyser
+  "Atari Octalyser (`FLOW_MODE_OCTALYSER`), which one MOD signature names. A loop
+  target is global and never reset by another `E60`, a finished loop cancels the
+  row's other jumps, and a loop jump suppresses both a later and an earlier
+  break or jump on the same row."
+  #{:loop-global-target :loop-global-count :loop-ignore-target :loop-end-cancels
+    :loop-delay-break :loop-delay-jump :loop-unset-break :loop-unset-jump})
+
+(def flow-dtm-2015
+  "Digital Tracker 2.0/2015 (`FLOW_MODE_DTM_2015`), which one MOD signature
+  names: a per-track loop with only the first `E60`/`E6x` on a row counting, and
+  a loop jump suppressing both a later and an earlier break or jump."
+  #{:loop-global-target :loop-global-count :loop-first-effect
+    :loop-delay-break :loop-delay-jump :loop-unset-break :loop-unset-jump})
 
 (def flow-it-100
   "Impulse Tracker before 1.04 (`FLOW_MODE_IT_100`): loops were global."
@@ -227,6 +244,15 @@
   stores the index, including `:med`, which is a tracker this player does not
   read."
   [:mod :ft2 :st3 :it :med])
+
+(def pal-c4-rate
+  "`C4_PAL_RATE` (8287 Hz): the rate a C-4 period plays at on a PAL Amiga, which
+  is what an Amiga tracker's note numbers mean."
+  8287)
+
+(def ntsc-c4-rate
+  "`C4_NTSC_RATE` (8363 Hz): its NTSC sibling, and what the PC trackers use."
+  8363)
 
 (def flags
   "Module-level playback flags, packed into the header's flag word. These are
@@ -330,7 +356,10 @@
    [:random-variation {:optional true} :int]
    [:sample :int]
    [:nna {:optional true} [:enum :cut :continue :off :fade]]
-   [:dct {:optional true} [:enum :off :note :sample :instrument]]
+   ;; `:never` is `libxmp`'s reading of a DCT byte outside 0..3: its condition
+   ;; matches nothing, so the new-note action still happens and the duplicate
+   ;; check never does (`it_note_delay_nna.it` has one).
+   [:dct {:optional true} [:enum :off :note :sample :instrument :never]]
    [:dca {:optional true} [:enum :cut :off :fade]]
    [:initial-filter-cutoff {:optional true} :int]
    [:initial-filter-resonance {:optional true} :int]])
@@ -398,6 +427,9 @@
    [:loop-end {:optional true} :int]
    [:sustain-start {:optional true} :int]
    [:sustain-end {:optional true} :int]
+   ;; The rate the mixer plays this sample at (`libxmp`'s `c5spd`), which is
+   ;; the module's `:c4-rate` as it stood when the sample was read. A format
+   ;; with a per-sample speed field (IT's C5Speed) states its own.
    [:c2spd {:optional true} :int]
    [:flags {:optional true} [:set [:enum :16-bit :loop :loop-bidir :loop-reverse
                                    :loop-full :sustain-loop :sustain-bidir :stereo]]]
@@ -431,6 +463,19 @@
    [:global-volume-base {:optional true} :int]
    [:flags {:optional true}
     [:set [:enum :linear-frequency :instrument-mode :stereo :amiga-mod-range]]]
+   ;; Impulse Tracker can carry a MIDI macro table (`IT_MIDI_CONFIG`): sixteen
+   ;; `SFx` parameter macros and 128 `Zxx` fixed ones, each a NUL-terminated
+   ;; string of at most 31 bytes. A file with the flag set has a table even when
+   ;; every entry is empty, and that is *not* the same as no table at all: the
+   ;; engine's defaults apply only when `libxmp`'s `m->midi` is NULL (D63).
+   ;; `:param` is `SF0`..`SFF` (0..15), `:fixed` is the value `Zxx` carries above
+   ;; `0x80` (0..127). The parser writes `nil` for a file without one, so a
+   ;; present key is always either a table or `nil` rather than absent.
+   [:midi-macros {:optional true}
+    [:maybe
+     [:map {:closed true}
+      [:param [:vector :string]]
+      [:fixed [:vector :string]]]]]
    [:quirks {:optional true} [:set [:enum :s3m-loop :env-fade :protracker :rt-once
                                     :st3-bugs :fine-fx :vol-in-all :pitch-in-all
                                     :per-pat :vol-down :uni-slide :it-vol-por
@@ -447,6 +492,18 @@
            :loop-unset-jump :loop-shared-break :jump-then-break :jump-queued
            :jump-no-row-set]]]
    [:read-event-type {:optional true} [:enum :mod :ft2 :st3 :it :med]]
+   ;; The module's pitch base: the rate a C-4 period plays at, which is what an
+   ;; Amiga tracker's note numbers mean and what a PC tracker overrides. A
+   ;; *loader* fact (D23), like `:flow-mode`, because it follows the tracker
+   ;; rather than the format — a ProTracker `M.K.` is PAL and a FastTracker
+   ;; `xCHN` is NTSC.
+   ;;
+   ;; This is what the loader *reports*; what the mixer plays a sample at is the
+   ;; sample's own `:c2spd` (see `Sample`), which for a MOD-family file is the
+   ;; rate the loader had when the samples were read, before this field was
+   ;; adjusted. The two disagree exactly there, and the sample's is the audible
+   ;; one.
+   [:c4-rate {:optional true} :int]
    [:instruments {:optional true} [:vector Instrument]]
    [:samples {:optional true} [:vector Sample]]
    [:patterns [:vector Pattern]]])
@@ -507,8 +564,12 @@
   "A sample with the model's defaults filled in. `:data` is the unguarded PCM;
   `:length` is always its frame count, even when a source header disagrees with
   the bytes actually read — so a `:stereo` sample's `:data` is twice that long.
-  `:c2spd` is the sample's *base rate* (the speed of C-4), 8363 when the format
-  has no per-sample speed."
+  `:c2spd` is the rate the *mixer* plays this sample at — `libxmp`'s
+  `c5spd` — which is not always the module's `:c4-rate`: a loader fills it in
+  when a sample is allocated, so a MOD-family file keeps the PAL default even
+  where the loader later reports the module as NTSC (a FastTracker `xCHN`
+  module; `mod_load.c` adjusts `m->c4rate` at the end of the load). 8363 is the
+  default for a format that states no per-sample speed."
   [fields]
   (let [data (or (:data fields) [])
         sample (merge {:name "" :loop-start 0 :loop-end 0
@@ -625,7 +686,8 @@
             :restart 0 :initial-speed 6 :initial-bpm 125
             :global-volume 64 :global-volume-base 64
             :flags #{} :quirks #{} :flow-mode flow-generic
-            :read-event-type :mod :instruments [] :samples []}
+            :read-event-type :mod :c4-rate pal-c4-rate
+            :instruments [] :samples []}
            fields
            {:orders (vec (:orders fields))
             :channels channels

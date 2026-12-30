@@ -116,6 +116,8 @@
     (let [module (it/parse (fixtures/it-file {:cmwt 0x0100 :flags 0x09
                                               :samples [{:length 4 :data [0 0 0 0]}]}))]
       (is (module/valid? module))
+      (is (= module/ntsc-c4-rate (:c4-rate module))
+          "Impulse Tracker is a PC tracker: `it_load.c` sets the NTSC rate")
       (is (= 1 (count (:instruments module))))))
   (testing "a ModPlug ADPCM4 sample"
     (is (= [:unsupported-feature :adpcm-sample]
@@ -126,6 +128,36 @@
                                                            :declared-counts {:insnum 300}}))))))
   (testing "a global volume past its base"
     (is (= :corrupt-header (:xmp/error (refusal-of (fixtures/it-file {:gv 200})))))))
+
+(deftest it-midi-macro-table
+  ;; The table `load_it_midi_config` reads when an IT header sets either MIDI
+  ;; flag (D63). `it_smooth_macro.it` is the corpus file that carries one; this
+  ;; builds its own so the reader is checked without it.
+  (let [macros {:param (assoc (vec (repeat 16 "")) 0 "F0F000z" 1 "F0F001z")
+                :fixed (assoc (vec (repeat 128 "")) 0 "F0F002z")}]
+    (testing "a file with the flag carries the table"
+      (let [module (it/parse (fixtures/it-file {:flags 0x89 :midi-macros macros
+                                                :patterns [[[]]]}))]
+        (is (module/valid? module))
+        (is (= "F0F000z" (get-in module [:midi-macros :param 0])))
+        (is (= "F0F001z" (get-in module [:midi-macros :param 1])))
+        (is (= "" (get-in module [:midi-macros :param 2])))
+        (is (= 128 (count (get-in module [:midi-macros :fixed]))))
+        (is (= "F0F002z" (get-in module [:midi-macros :fixed 0])))))
+    (testing "the special flag carries one too, with the header flag clear"
+      (let [module (it/parse (fixtures/it-file {:flags 0x09 :special 0x08
+                                                :midi-macros macros
+                                                :patterns [[[]]]}))]
+        (is (= "F0F000z" (get-in module [:midi-macros :param 0])))))
+    (testing "a file with neither flag has no table"
+      (let [module (it/parse (fixtures/it-file {:flags 0x09 :patterns [[[]]]}))]
+        (is (nil? (:midi-macros module)))))
+    (testing "a table the file is too short for is a load failure"
+      ;; No patterns or samples, so the table is the tail of the file and eight
+      ;; bytes off the end cut into it.
+      (let [buffer (fixtures/it-file {:flags 0x89 :midi-macros macros})
+            short (subvec (vec buffer) 0 (- (count buffer) 8))]
+        (is (= :truncated (:xmp/error (refusal-of (fixtures/->bytes short)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Header
@@ -274,6 +306,16 @@
   (testing "c5spd becomes the subinstrument's transpose and finetune"
     (let [sub (only-sub (sample-module {:length 4 :c5spd 16726 :data [0 0 0 0]}))]
       (is (= [12 0] [(:transpose sub) (:finetune sub)]))))
+  (testing "and the sample still plays at the module's rate, not its own"
+    ;; One IT sample can belong to several instruments, so `libxmp` keeps the
+    ;; per-sample speed in the transpose and plays every sample at `m->c4rate`
+    ;; (`xtra.c5spd` defaults to it and `it_load.c` never assigns it). Storing
+    ;; the field as the rate as well plays the sample at its own rate *and*
+    ;; transposes it by it: `bookworm.it`'s 22050 samples came out 2.64x sharp.
+    (let [module (sample-module {:length 4 :c5spd 22050 :data [0 0 0 0]})
+          sub (only-sub module)]
+      (is (= [module/ntsc-c4-rate] (distinct (map :c2spd (:samples module)))))
+      (is (= [16 100] [(:transpose sub) (:finetune sub)]))))
   (testing "vibrato comes off the sample header, doubled and inverted"
     (let [sub (only-sub (sample-module {:length 4 :vis 5 :vid 3 :vir 0x10 :vit 2
                                         :data [0 0 0 0]}))]

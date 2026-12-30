@@ -312,15 +312,225 @@ checkpoints; 0-duration module seeks disabled; JVM tests green.
 
 Split so the first playable MOD loop can be measured early (`PLAN.md` §8).
 
-**P13a — sequencer, mixer, core effects (MOD).** Mixer (voice-outer/frame-inner,
-P4 block mode), forward loops, nearest & linear interpolation, set speed/BPM,
-position jump/break, pattern loop/delay, volume/pan, sample offset.
+**P13a — sequencer, mixer, core effects (MOD).** **Done** (D24): the kernel is
+one block-mode process over the packed module and the scanner's program; the
+mixer walks the voices frame by frame with the measured `libxmp` amplitude; a
+MOD fixture walks the scanner's program step for step and its clock reads the
+scanner's duration to the millisecond. Set speed/BPM, pattern delay, volume, pan
+and sample offset are in; position jump and break are *not read at all* — the
+scan resolved them into the program (D22). The "voice-outer/frame-inner" of the
+plan became frame-by-frame with a voice loop inside, because a DSP callee cannot
+write the caller's `:output` port, so the block loop has to live in the entry.
 **P13b — remaining core effects** from `PLAN.md` §4: porta, vibrato, tremolo,
 arpeggio, retrig, tremor, fine slides, global volume, keyoff, panning slide,
-panbrello.
-**P13c — format quirks** for S3M/XM/IT: Amiga/linear periods, volume column,
-envelopes, fadeout, auto-vibrato; IT filter, NNA virtual voices, surround,
-deterministic PRNG.
+panbrello. Split so each family is measured against `libxmp` on its own:
+
+- **P13b1 — the effect state and the tick pass (D26).** **Done.** The
+  base/effective split, the per-channel flags and memories, the per-tick pass
+  `begin-tick` drives, and the pitch effects: arpeggio, portamento up and down
+  with the `E1x`/`E2x` fine forms, and tone portamento. `FX_TONE_VSLIDE` is its
+  pitch half; the volume slide it also carries is P13b3's. Two things the phase
+  found on the way: a note whose instrument is not named retriggers the
+  channel's *current* instrument (ProTracker), and a MOD's loader drops a
+  parameterless repeat of the previous effect, so no player sees the "continue"
+  the pattern wrote.
+- **P13b2 — the LFOs.** **Done.** Vibrato and tremolo with their memories,
+  their waveform switches (`E4x`/`E7x`), and ProTracker's 64-entry table —
+  computed (`trunc(255 sin(2πi/64))`, which reproduces it exactly) rather than
+  stored. The per-*format* shapes (S3M's square, FT2's inverted ramp) and the
+  random waveform, which needs the deterministic PRNG, are P13c's. Two things
+  this phase found, both recorded: a MOD's tracker is decided by `libxmp` from
+  the header details rather than the magic (D27, XMP-T1), which changes what a
+  synthetic fixture means; and `PERIOD_MODRNG` clamps an Amiga period to the MOD
+  note range, which the model carried as `:amiga-mod-range` and the kernel now
+  applies.
+- **P13b3 — volume and timing.** **Done, as far as a MOD can carry it.** Volume
+  slides (plain, fine, and which ticks they run over), the note cut and the note
+  delay, the retrigger and the multi-retrigger, key-off, the global volume and
+  its slide, and the tremor. The *code* is format-independent, but a MOD's
+  effect byte is one nibble: `Vxx`, `Qxy`, `Ixy` — and `Xxy`/`Yxy` below — cannot
+  be written in one at all, so those four (and key-off, whose only effect is an
+  envelope a MOD does not have) are carried into P13b3-c, verified against an
+  S3M/XM/IT file in P13c.
+- **P13b4 — panning.** **Done, with the same caveat.** The panning slide and the
+  panbrello are implemented; both are two-nibble effects, so their verification
+  is P13c's too. What a MOD *can* carry — `E8x`, the pan set that works where
+  `8xx` does not — is verified here.
+
+**Verification.** `xmp_get_frame_info` publishes, per channel per tick, exactly
+what an effect changes — the final period, the sample position, the volume and
+the pan — and `.dev/xmp/ref/effectdump.c` prints them. So the kernel is checked
+against the reference tick by tick, in the reference's own currency, rather than
+by ear: a wrong vibrato depth shows up as a period. `kernel_test.clj` plays a
+MOD of 26 rows at 4 kHz (the lowest rate `libxmp` starts a player at, and one
+whose tick rounding matches its own) and compares 104 ticks of two channels;
+what it cannot compare bit for bit is the reference's own rounding — a period to
+1/4096 and the sample of position drift that follows — and nothing else.
+**P13c — format quirks.** Split by what a quirk *is*, because they differ in
+kind: one is what the file says wrote it, one is what an event means, one is a
+per-voice envelope, and the rest are IT's own machinery.
+
+- **P13c1 — what wrote this file (D28, D27).** **Done.** `mod_load.c`'s tracker
+  recognition, transcribed and verified against the reference over eighteen
+  synthetic files (one per branch) and the real modules: the full magic table
+  with each entry's `detected` flag, the `##CH`/`#CHN` width signatures, the
+  header-detail search, the three size tests (FlexTrax, Mod's Grave, ProTracker's
+  own song layout), the pattern scan (out-of-range notes, `EFx`, same-row `Fxx`)
+  and the VBlank/CIA reading of high `Fxx` parameters, together with everything
+  the answer decides: the type, the quirks, the C-4 rate, the per-pattern event
+  decoder, the period range, the two Atari flow modes, `:external-samples` for a
+  song module, the restart-order rule, and the `:loop-full` sample flag
+  ProTracker's samples get — the *loader* half: the mixer still has to honour
+  `:loop-full` by playing the sample to its end once before the loop, which
+  P13c2 carries. `mod_test`'s recognition checks and the Software Visions word
+  flip are in as well. **Recorded gaps:** the scan-side
+  `compare_vblank` refinement (the loader only guesses; `scan.c` scans both ways
+  and keeps the shorter) and `st_load.c`'s Soundtracker subtype names.
+- **P13c2 — what an event means.** **Done** (P13c2a, P13c2b and the trigger
+  half of P13c2c; `Kxx` and IT's `S7x` instrument functions are release
+  semantics and moved to P13c3/P13c4, where the envelopes that make them audible
+  arrive). The measurement is `omkamra.xmp.tests.reference` plus
+  `.dev/xmp/harness/`, which play any module file
+  tick by tick in the kernel and prints the same columns
+  `.dev/xmp/ref/effectdump.c` prints, so the two can be diffed field by field
+  (`omkamra.xmp.tests.reference`, `.dev/xmp/harness/cmp3.py`).
+  - **P13c2a — the two period tables and the loaders' rates (D29, D30).** IT's
+    per-sample `C5Speed` is a transpose and not a rate (a sample at 22050 was
+    playing **2.64× sharp**), and a channel's period lives in the file's table
+    while the mixer's is always an Amiga one (a linear module's slides and
+    vibrato were off by the ratio of the two tables' unit sizes). A linear XM
+    fixture with five pitch effects went from 24 period and 32 position
+    differences to none, and `kernel_test`'s `play-ticks` goldens hold both.
+  - **P13c2b — the volume column, the second effect slot and the note markers
+    (D32–D34).** Both effect slots run in the reader's order, the column applies
+    before them with its own slide state, a key-cut ends the voice, and the
+    clock gained the S3M and IT spellings of speed and tempo. Two fixtures (an
+    IT and an XM) match the reference tick for tick, and the clock is checked
+    against the *scan* rather than the reference.
+  - **P13c2c — instrument vs sample triggers (D35).** `select-instrument` runs
+    between the flags and the volume column and does the four readers'
+    bookkeeping: which instrument the channel has, which one a row *named*
+    (FT2's `:old-ins`), the key a row reads an instrument at (`:key`), and the
+    volume, pan, finetune and offset resets that the row's own column and
+    effects then get to override. IT replays the channel's current key for an
+    instrument row with no note. Four fixtures — IT, XM, S3M and a MOD offset —
+    match the reference where none did. Still open from this piece: ProTracker's
+    queued sample swap, `Kxx` (P13c3) and IT's `S7x` (P13c4).
+  What is left of the *measurement* is not the engine's: on `bookworm.it` the
+  remaining differences are all later phases — the volume and frequency
+  envelopes (P13c3) and the random pan variation, which is the PRNG (P13c4).
+  Two position questions are open and deliberately not chased: `candee.it` stops
+  a non-looping 16-bit sample at frame 6563 where we stop at 6540, and no
+  fixture reproduces it.
+
+  **What settles the rest is a WAV comparison, and that is now built.** The three
+  pieces are `.dev/xmp/ref/wavdump.c` (libxmp renders a module to a 16-bit stereo
+  WAV), `omkamra.xmp.tests.reference`'s `render-wav!`/`render-corpus!` (this
+  kernel renders the
+  same interval of the same module to a second WAV), and
+  `.dev/xmp/harness/wavdiff.py` (a sample-by-sample diff: per-channel counts, the
+  first difference beyond a one-step tolerance, the maximum and RMS difference,
+  the peak of each side, and the *runs* of difference with the time each starts).
+  A per-tick probe asks about one effect at a time; this asks about the whole
+  module and names every remaining difference at once.
+
+  It needed one thing from `omkamra.dsp` first: the JVM target did not serve
+  block-mode processes or external typed data buffers, which is what the kernel
+  is. Both are now served (D154/D155 there), so a whole module renders in about
+  1200 frames per millisecond — the interpreter renders one — and five seconds of
+  `bookworm.it` takes 40 ms rather than hours.
+
+  **Two findings from the first whole-module diff** (before the tool, neither was
+  visible: the per-tick state comparison agrees, because a voice's *position* is
+  in frames either way):
+
+  * `bookworm.it`'s samples are all `:16-bit :stereo`, and **our mixer ignores
+    the stereo flag** — it reads the interleaved stream as if it were mono. The
+    two renders are not a scale of each other and no time shift aligns them
+    (every shift is equally far off), which is what a wrong sample *content* looks
+    like. `libxmp` handles `XMP_SAMPLE_STEREO` in its mixer (`FLAG_STEREO`, and
+    its interpolation prologue doubles the sample indices). This is the next fix.
+  * `ne-distant.xm` — whose per-tick comparison is now `identical` with `ins` and
+    `smp` compared as well as period, position, volume and pan — still differs
+    from 0.24 s on in 89.6% of its samples, and its *mono* XM samples rule out
+    the stereo flag. So the voice is playing the right sample, at the right
+    pitch, from the right position, at the right volume: what differs is the
+    sample *data* the mixer reads. The comparison was blind to this class of bug
+    until the columns were fixed (`XMP-T4`): four of the nine were printed as
+    zeros and compared by nothing.
+
+  **All five mixer-level causes are now found and fixed** (D36–D39), each
+  verified against the reference rather than reasoned about:
+
+  | what | evidence |
+  |---|---|
+  | the stereo flag was ignored | a stereo fixture matches on both channels, correlation 1.000 |
+  | the global-volume base was a constant 64 | MOD 8192, IT 4096 — the reference's own numbers |
+  | the mix volume was never applied | `bookworm.it` 1.62× too loud; 48/30 = 1.60 |
+  | the anticlick ramp was missing | the fixture's `frame / 120`; `ft-bonus.mod` 213 → 52 RMS |
+  | the kernel mixed with nearest | `libxmp`'s default is `XMP_INTERP_LINEAR` |
+
+  A snapshot of five modules, channel 0, whole file at 48 kHz — the numbers to
+  start the next session from (`wavdiff.py` prints more):
+
+  | module | ref peak | our peak | correlation | difference RMS | signal RMS |
+  |---|---|---|---|---|---|
+  | `ft-bonus.mod` | 13516 | 13533 | **0.9995** | 51 | 1526 |
+  | `candee.it` | 16797 | 16800 | **0.9930** | 246 | 2081 |
+  | `pt-gandalf-grace.mod` | 16355 | 16355 | 0.6203 | 4005 | 4596 |
+  | `bookworm.it` | 11859 | 11990 | 0.5936 | 1431 | 1358 |
+  | `ne-distant.xm` | 3700 | 2886 | 0.4308 | 475 | 446 |
+
+  The whole-file correlations are dominated by each module's worst stretch:
+  `bookworm.it`'s *middle* seconds are 0.96–0.98 with the level within 3%, and
+  `pt-gandalf-grace.mod` is 1.000 for its first 40000 frames. `candee.it` at
+  0.9930 shows the engine is already close on a real IT; the two that are far
+  off are far off *late*, which is what makes them phase problems rather than
+  level problems. What is left is *phase*: `pt-gandalf-grace.mod` agrees to 1.000 for
+  its first 40000 frames and then breaks at ~row 21 and drifts — a difference
+  that *grows* is a pitch or position difference, not a gain — and `bookworm.it`
+  has one sample with `:loop-bidir`, which the mixer does not implement. That is
+  P13c's territory: envelopes and fade-out (c3), the loop types and IT's own
+  machinery (c4), and the `E6x`/`S7x` release semantics that go with them.
+  * Our peak was **2.76×** libxmp's on the same module (`32768`, clipped, against
+    `11859`), which is `128/48` within the clipping of our own peak: the module's
+    IT **master volume** (`:master-volume`, 48) was not in the amplitude chain.
+    **Closed by `D38` inside P13c2** — on the committed tree `bookworm.it` peaks
+    at ref 10574 / ours 10517 and 12116 / 12121, so this was never P13c4's; the
+    paragraph above is the state *before* the mixer causes D36–D39 were found.
+- **P13c3 — envelopes and fade-out.** **Done** (D40–D43). The three envelopes
+  and the three readers' sustain/loop rules; the fade-out and the four ways a
+  note ends; `Kxx`; the key-off/key-fade markers; the instrument's own vibrato;
+  and `QUIRK_INSVOL`. **Evidence:** `bookworm.it`'s pan differences 12 → 0, its
+  period differences 21 → 0, its volume differences 36 → 0 — and its last six,
+  on the one channel whose LFO uses the random waveform, are the reference's own
+  nondeterminism (`XMP-T6`). The deterministic part of the module now matches for
+  all 24 ticks in every column.
+- **P13c4 — IT's own machinery.** **Done, with a named remainder.** The PRNG
+  (D44) and the random LFO waveform; the bidirectional loops (D45); the LFO's
+  per-format shapes — an IT's and an S3M's square is `255/0` where a MOD's is
+  `255/-255`, and an FT2 vibrato's ramp is the MOD ramp inverted (D59); the
+  resonant filter on the macro table (D62/D63); surround (D70); NNA and DCT
+  (D71–D76); the IT MIDI macro table (D77); the pitch path's two integer stages
+  (D79); and the clock, pool and reader tail (D80–D84). The sustain loop the
+  mixer does not implement *was* implemented — a sample's sustain loop reads its
+  own bit and range in `voices.cljc`. What remains is not a mechanism but a
+  measurement, and it is named below and in the DIARY's 2027-01-09 audit: the
+  whole-module residuals the last handoff over-reported. The audit found one
+  mechanism still missing — `:loop-full` (`XMP_SAMPLE_LOOP_FULL`;
+  `libxmp`'s `mixer.c:345` keeps `end = sample-len` until the voice's first loop
+  wrap, and nothing here read the flag) — and it is **in as of the
+  2027-01-09T15:00Z entry**, proved against the reference by a fixture (no
+  corpus module carries the flag, so the fixture is the mechanism's only
+  coverage). A degenerate full-repeat loop also exposed the reference's bounded
+  loop-reposition spin (`XMP-T13`), recorded rather than reproduced.
+
+  **The fixtures for all of it exist**: libxmp's own test corpus is 85 `.it`
+  modules named after the mechanism each one tests (`it_channel_filter.it`,
+  `it_note_delay_nna.it`, `it_sus_after_loop_bidi.it`, `bidi_sync.it`,
+  `storlek_20.it`…), and a copy of the ones this phase needs is in
+  `test-modules/libxmp/`. Measured over *our* corpus first: no module uses the
+  resonant filter at all, seven use bidirectional loops, three use NNA.
 
 **Gate (P13a).** A synthetic MOD plays through the `:interpreter` oracle to
 finite, non-silent RMS with correct order/row progression. **Gate (P13c).** All

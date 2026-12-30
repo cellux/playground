@@ -106,6 +106,8 @@
   (is (= 1073748484 (module/flow-mode-mask module/flow-it-210)))
   (is (= 1073749632 (module/flow-mode-mask module/flow-mpt-116)))
   (is (= 268445712 (module/flow-mode-mask module/flow-orpheus)))
+  (is (= 7947 (module/flow-mode-mask module/flow-octalyser)))
+  (is (= 7747 (module/flow-mode-mask module/flow-dtm-2015)))
   ;; The bits `scan.c` reads by name.
   (is (= 16 (module/flow-mode-mask #{:loop-pattern-reset})))
   (is (= 3 (module/flow-mode-mask #{:loop-global-target :loop-global-count})))

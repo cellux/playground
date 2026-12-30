@@ -37,6 +37,7 @@
   See `omkamra.xmp.bytes` for the failure envelope and
   `docs/.../DECISIONS.md` (D17) for what the model carries."
   (:require [omkamra.xmp.bytes :as bytes]
+            [omkamra.xmp.formats.common :as common]
             [omkamra.xmp.formats.pcm :as pcm]
             [omkamra.xmp.module :as module]))
 
@@ -510,7 +511,13 @@
                                (long (:loop-length header))))
                       actual)
         type (long (:type header))
-        looped? (and (pos? (bit-and loop-forward type))
+        ;; `libxmp` tests the forward and the ping-pong bit *independently*:
+        ;; either one sets `XMP_SAMPLE_LOOP`, and the second adds
+        ;; `XMP_SAMPLE_LOOP_BIDIR` (`xm_load.c`). A ping-pong-only sample
+        ;; (`type & 2`) is therefore looped, which is what `bidi_sync.xm`
+        ;; carries and what a test of the forward bit alone drops.
+        looped? (and (or (pos? (bit-and loop-forward type))
+                         (pos? (bit-and loop-pingpong type)))
                      (< loop-start actual) (< loop-start loop-end))]
     {:loop-start (if looped? loop-start 0)
      :loop-end (if looped? loop-end 0)
@@ -551,13 +558,14 @@
     (when (> samples max-samples-per-instrument)
       (fail! context "an instrument declares more samples than an XM can hold"
              {:xmp/error :corrupt-header :offset cursor :samples samples}))
-    (when (and (pos? samples) (> (long header-size) 0x100))
+    (when (and (pos? samples) (> (long sample-header-size-field) 0x100))
       (fail! context "an instrument's sample header size is not one an XM has"
              {:xmp/error :corrupt-header :offset cursor
               :header-size sample-header-size-field}))
     (if (zero? samples)
       {:instrument (module/instrument {:name name :subinstruments []})
        :samples []
+       :mpt-header? (and (= size 0x107) (zero? sample-header-size-field))
        :next-cursor (+ (long cursor) (long size))}
       (let [extended (when (>= (long size) instrument-full-size)
                        (extended-instrument buffer (+ cursor 33) context))
@@ -626,52 +634,61 @@
          cursor (long cursor)
          instruments []
          all-samples []
+         mpt? false
          sample-base 0]
     (cond
       (>= index (long instrument-count))
-      {:instruments instruments :samples all-samples}
+      {:instruments instruments :samples all-samples :end cursor :mpt-header? mpt?}
 
       (> (+ cursor instrument-header-size 4) (bytes/byte-count buffer))
       {:instruments (into instruments
                           (repeat (- (long instrument-count) index)
                                   (module/instrument {:subinstruments []})))
-       :samples all-samples}
+       :samples all-samples :end cursor :mpt-header? mpt?}
 
       :else
-      (let [{:keys [instrument samples next-cursor]}
+      (let [{:keys [instrument samples next-cursor mpt-header?]}
             (read-instrument buffer cursor sample-base context)]
         (recur (inc index)
                next-cursor
                (conj instruments instrument)
                (into all-samples samples)
+               (or mpt? mpt-header?)
                (+ sample-base (count samples)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Trackers
 ;; ---------------------------------------------------------------------------
 
-(defn- tracker
-  "The tracker that wrote `header` and the quirks its writing implies.
+(defn- mpt-extensions?
+  "Look for ModPlug chunks after the last sample, never inside PCM. Unknown
+  chunks are skipped by their declared size; a truncated tail is harmless."
+  [buffer end]
+  (loop [offset (long end)]
+    (when-let [size (bytes/u32le buffer (+ offset 4))]
+      (when (<= 0 (long size) 0x7fffffff)
+        (let [id (bytes/string-at buffer offset 4)]
+          (or (contains? #{"text" "MIDI" "PNAM" "CNAM" "CHFX" "XTPM"} id)
+              (= "FX" (bytes/string-at buffer offset 2))
+              (recur (+ offset 8 (long size)))))))))
 
-  `xm_load.c` reads the tracker name, trims it, and then corrects a handful of
-  writers whose output needs the FT2-bug quirks turned off, or a flow mode of
-  its own. The extension chunks ModPlug appends to the end of a file (the rest
-  of `xm_load.c`'s second pass) are not read yet: they carry the song comment,
-  the pattern and channel names, and the instrument extensions, none of which
-  playback reads, and the mix volume they set is the base — unity — anyway. The
-  one behaviour they carry that playback *does* read is ModPlug's flow mode, so
-  a `ModPlug Tracker 1.16` XM is the one file whose flow mode is still missing."
-  [header]
+(defn- tracker
+  "An XM claiming FastTracker v2.00 can be ModPlug 1.16. Its extensions
+  or oversized empty instrument headers select different flow and preamp."
+  [header buffer {:keys [end mpt-header?]}]
   (let [name (:tracker header)
         starts? (fn [prefix] (and (>= (count name) (count prefix))
                                   (= prefix (subs name 0 (count prefix)))))
-        ft2? (or (starts? "FastTracker v2.00")
+        claims-ft2? (starts? "FastTracker v2.00")
+        mpt-116? (and claims-ft2? (or mpt-header? (mpt-extensions? buffer end)))
+        ft2? (or claims-ft2?
                  (starts? "Fasttracker II clone")
                  (starts? "OpenMPT "))
         unknown? (= 0x0113 (long (:headersz header)))
         old-mpt? (starts? "FastTracker v 2.00")
         med2xm? (starts? "MED2XM by J.Pynnone")
-        name (cond unknown? "unknown tracker"
+        name (cond mpt-116? "ModPlug Tracker 1.16"
+                   unknown? "unknown tracker"
                    (empty? name) "Digitrakker"
                    old-mpt? "old ModPlug Tracker"
                    :else name)
@@ -679,7 +696,7 @@
         bpm (if (and med2xm? (<= bpm 10))
               (quot (* 125 (- 0x35 (* 2 bpm))) 33)
               bpm)
-        bugs? (and ft2? (not unknown?) (not old-mpt?) (not med2xm?))
+        bugs? (and (not mpt-116?) ft2? (not unknown?) (not old-mpt?) (not med2xm?))
         ;; Skale Tracker lets a jump and a break on the same row land on the
         ;; jump's row (`xm_load.c`'s `FLOW_JUMP_NO_ROW_SET`), and old ModPlug
         ;; Tracker gets its own flow mode — which replaces the base rather than
@@ -691,7 +708,8 @@
      :bpm bpm
      :quirks (cond-> #{:ft2-env}
                bugs? (conj :ft2-bugs))
-     :flow-mode (cond old-mpt? module/flow-mpt-116
+     :master-volume (if (or old-mpt? mpt-116?) (common/mpt-preamp 48 (:channels header)) 48)
+     :flow-mode (cond (or old-mpt? mpt-116?) module/flow-mpt-116
                       skale? (conj module/flow-generic :jump-no-row-set)
                       :else module/flow-generic)
      :read-event-type :ft2}))
@@ -719,10 +737,10 @@
                                            (+ (long (:headersz header)) header-offset)
                                            (:patterns header) (:channels header)
                                            context)
-          {:keys [instruments samples]} (read-instruments buffer cursor
-                                                          (:instruments header)
-                                                          context)
-          {:keys [type bpm quirks flow-mode read-event-type]} (tracker header)
+          {:keys [instruments samples] :as loaded} (read-instruments buffer cursor
+                                                                     (:instruments header)
+                                                                     context)
+          {:keys [type bpm quirks flow-mode read-event-type master-volume]} (tracker header buffer loaded)
           song-length (long (:songlen header))
           restart (long (:restart header))]
       (module/module
@@ -736,12 +754,14 @@
         :initial-speed (long (:speed header))
         :initial-bpm bpm
         :global-volume 64
+        :master-volume master-volume
         :flags (if (pos? (bit-and linear-period-mode (long (:flags header))))
                  #{:linear-frequency}
                  #{})
         :quirks quirks
         :flow-mode flow-mode
         :read-event-type read-event-type
+        :c4-rate module/ntsc-c4-rate
         :samples samples
         :instruments instruments
         :patterns patterns}))))

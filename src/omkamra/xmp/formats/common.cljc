@@ -105,3 +105,17 @@
   "A format's effect table entry meaning “`libxmp` has no code for this”, which
   a translation turns into an empty event effect."
   0xff)
+
+(def ^:private preamp-table
+  "`libxmp`'s (`libxmp_apply_mpt_preamp`): what an early ModPlug file's master
+  volume has to be scaled by, indexed by half its channel count."
+  [0x60 0x60 0x60 0x70
+   0x80 0x88 0x90 0x98
+   0xa0 0xa4 0xa8 0xb0
+   0xb4 0xb8 0xbc 0xc0])
+
+(defn mpt-preamp
+  "Scale an early ModPlug XM or IT's master volume by its channel count."
+  [volume channels]
+  (quot (* (long volume) 96)
+        (long (nth preamp-table (bit-shift-right (max 1 (min 31 (long channels))) 1)))))

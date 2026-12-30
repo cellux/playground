@@ -3,8 +3,10 @@
 
   The interpreter is the oracle for Ext 1: it holds host-uploaded typed regions
   in its instance context, reads them with `data-load`, queries them with
-  `data-length`, and writes read-write ones with `data-store`. The code-generation
-  targets are refused until their own upload paths land (P1b/P1c)."
+  `data-length`, and writes read-write ones with `data-store`. Every target serves
+  them now — `:js` since P1b, `:wasm` since P1c, and `:jvm` by handing the
+  generated `process` an `Object[]` of host arrays — so the JVM cases below are
+  held to the interpreter's own answers."
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]))
 
@@ -38,6 +40,9 @@
 
 (defn- interpreter-artifact []
   (dsp/compile #'data-sum {:entry :process :target :interpreter :precision :f32}))
+
+(defn- jvm-artifact []
+  (dsp/compile #'data-sum {:entry :process :target :jvm :precision :f32}))
 
 (defn- upload!
   "Give an artifact/instance its two data regions; `tbl` is caller-supplied."
@@ -96,14 +101,54 @@
        clojure.lang.ExceptionInfo #"not writable"
        (dsp/compile #'writes-read-only {:entry :process :target :interpreter}))))
 
-(deftest data-buffers-are-gated-on-the-unserved-targets
-  ;; `:js` serves data since P1b, `:wasm` since P1c; only `:jvm` is still gated.
-  (doseq [target [:jvm]]
-    (testing (name target)
+(deftest jvm-round-trip
+  (let [artifact (upload! (jvm-artifact) (byte-array [1 2 3]))]
+    (is (= 9.0 (render! artifact)) "1 + 2 + 3 + length 3")
+    (testing "reset preserves uploaded data (it is not instance state)"
+      (dsp/reset! artifact)
+      (is (= 9.0 (render! artifact))))))
+
+(deftest jvm-u8-reads-are-unsigned
+  ;; The region is a `byte[]`, so the read is masked rather than trusted: the
+  ;; generated code is the same rule the interpreter applies.
+  (let [artifact (upload! (jvm-artifact) (byte-array [(byte -1) 0 0]))]
+    (is (= 258.0 (render! artifact)) "-1 byte reads as 255, + length 3")))
+
+(deftest jvm-read-write-region-holds-the-written-value
+  (let [artifact (upload! (jvm-artifact) (byte-array [1 2 3]))
+        work (int-array 1)]
+    (dsp/set-data! artifact :work work)
+    (render! artifact)
+    (is (= 9 (aget work 0)) "`data-store` wrote through the host's own array")))
+
+(deftest jvm-instances-hold-their-own-data
+  (let [artifact (jvm-artifact)
+        a (upload! (dsp/create-instance artifact) (byte-array [1 0 0]))
+        b (upload! (dsp/create-instance artifact) (byte-array [0 0 5]))]
+    (is (= 4.0 (render! a)) "1 + 0 + 0 + length 3")
+    (is (= 8.0 (render! b)) "0 + 0 + 5 + length 3")
+    (dsp/destroy! a)
+    (dsp/destroy! b)))
+
+(deftest jvm-data-uploads-are-checked
+  (testing "the declared element type decides the array class"
+    (let [artifact (jvm-artifact)]
       (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo #"cannot serve the requested options"
-           (dsp/compile #'data-sum {:entry :process :target target
-                                    :precision :f32}))))))
+           clojure.lang.ExceptionInfo #"wrong array type"
+           (dsp/set-data! artifact :tbl (int-array [1 2 3])))
+          "`:tbl` is `:u8`, so it wants a `byte[]` (the emitter casts to one)")
+      (testing "and a valid upload is accepted"
+        (dsp/set-data! artifact :tbl (byte-array [1 2 3]))
+        (dsp/set-data! artifact :work (int-array 1))
+        (is (= 9.0 (render! artifact))))))
+  (testing "a region the process never declared is refused"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"unknown DSP data buffer"
+         (dsp/set-data! (jvm-artifact) :nope (byte-array [1])))))
+  (testing "a call before the upload names the region it is missing"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"was never uploaded"
+         (render! (jvm-artifact))))))
 
 (deftest wasm-compiles-a-data-process
   ;; The Wasm emitter must lower the data ops and expose a data region; this is

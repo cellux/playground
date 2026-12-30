@@ -10,25 +10,25 @@
   (^void process [^floats input ^floats output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
                   ^floats float-state ^ints int-state
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspMultiKernel
   (^void process [^"[[F" input ^"[[F" output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
                   ^floats float-state ^ints int-state
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspKernelD64
   (^void process [^doubles input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
                   ^doubles float-state ^ints int-state
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspMultiKernelD64
   (^void process [^"[[D" input ^"[[D" output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
                   ^doubles float-state ^ints int-state
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 ;; The final `lanes` argument is the block's flat per-frame automation region,
 ;; or nil when the process declares no lane. All of a process's lanes share it,
@@ -40,22 +40,22 @@
 (definterface DspProcess
   (^void process [^floats input ^floats output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspMultiProcess
   (^void process [^"[[F" input ^"[[F" output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspProcessD64
   (^void process [^doubles input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspMultiProcessD64
   (^void process [^"[[D" input ^"[[D" output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 ;; Asymmetric shapes (N6/R7e): a mono->stereo or stereo->mono process. The input
 ;; and output classes are independent, and bytecode has no planar-to-planar
@@ -65,45 +65,45 @@
   (^void process [^floats input ^"[[F" output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
                   ^floats float-state ^ints int-state
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspKernelInNOut1
   (^void process [^"[[F" input ^floats output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
                   ^floats float-state ^ints int-state
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspKernelIn1OutND64
   (^void process [^doubles input ^"[[D" output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
                   ^doubles float-state ^ints int-state
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspKernelInNOut1D64
   (^void process [^"[[D" input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
                   ^doubles float-state ^ints int-state
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspProcessIn1OutN
   (^void process [^floats input ^"[[F" output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspProcessInNOut1
   (^void process [^"[[F" input ^floats output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls
-                  ^floats lanes ^floats shared]))
+                  ^floats lanes ^floats shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspProcessIn1OutND64
   (^void process [^doubles input ^"[[D" output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 (definterface DspProcessInNOut1D64
   (^void process [^"[[D" input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls
-                  ^doubles lanes ^doubles shared]))
+                  ^doubles lanes ^doubles shared ^"[Ljava.lang.Object;" data]))
 
 (deftype ^:private F32ProcessAdapter [^DspKernel kernel
                                       ^floats float-state
@@ -111,9 +111,9 @@
   DspProcess
   (^void process [_ ^floats input ^floats output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls ^floats lanes
-                  ^floats shared]
+                  ^floats shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F32MultiProcessAdapter [^DspMultiKernel kernel
                                            ^floats float-state
@@ -121,9 +121,9 @@
   DspMultiProcess
   (^void process [_ ^"[[F" input ^"[[F" output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls ^floats lanes
-                  ^floats shared]
+                  ^floats shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F64ProcessAdapter [^DspKernelD64 kernel
                                       ^doubles float-state
@@ -131,9 +131,9 @@
   DspProcessD64
   (^void process [_ ^doubles input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls ^doubles lanes
-                  ^doubles shared]
+                  ^doubles shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F64MultiProcessAdapter [^DspMultiKernelD64 kernel
                                            ^doubles float-state
@@ -141,9 +141,9 @@
   DspMultiProcessD64
   (^void process [_ ^"[[D" input ^"[[D" output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls ^doubles lanes
-                  ^doubles shared]
+                  ^doubles shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F32In1OutNProcessAdapter [^DspKernelIn1OutN kernel
                                              ^floats float-state
@@ -151,9 +151,9 @@
   DspProcessIn1OutN
   (^void process [_ ^floats input ^"[[F" output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls ^floats lanes
-                  ^floats shared]
+                  ^floats shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F32InNOut1ProcessAdapter [^DspKernelInNOut1 kernel
                                              ^floats float-state
@@ -161,9 +161,9 @@
   DspProcessInNOut1
   (^void process [_ ^"[[F" input ^floats output ^int frames ^float sample-rate
                   ^floats float-controls ^ints int-controls ^floats lanes
-                  ^floats shared]
+                  ^floats shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F64In1OutNProcessAdapter [^DspKernelIn1OutND64 kernel
                                              ^doubles float-state
@@ -171,9 +171,9 @@
   DspProcessIn1OutND64
   (^void process [_ ^doubles input ^"[[D" output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls ^doubles lanes
-                  ^doubles shared]
+                  ^doubles shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (deftype ^:private F64InNOut1ProcessAdapter [^DspKernelInNOut1D64 kernel
                                              ^doubles float-state
@@ -181,13 +181,85 @@
   DspProcessInNOut1D64
   (^void process [_ ^"[[D" input ^doubles output ^int frames ^double sample-rate
                   ^doubles float-controls ^ints int-controls ^doubles lanes
-                  ^doubles shared]
+                  ^doubles shared ^"[Ljava.lang.Object;" data]
     (.process kernel input output frames sample-rate
-              float-controls int-controls float-state int-state lanes shared)))
+              float-controls int-controls float-state int-state lanes shared data)))
 
 (def ^:private float-array-class (Class/forName "[F"))
 (def ^:private int-array-class (Class/forName "[I"))
 (def ^:private float-2d-array-class (Class/forName "[[F"))
+
+;; External typed data buffers (Ext 1). A JVM kernel reaches a region through an
+;; `Object[]` handed to `process` — one entry per declared region, in declaration
+;; order — and casts each entry to the array class its declared element type
+;; names. The class is therefore part of the upload contract rather than
+;; something a host may choose: `set-data!` checks it here so a mismatch is a
+;; clear refusal at upload rather than a `ClassCastException` inside audio.
+(def ^:private object-array-class (Class/forName "[Ljava.lang.Object;"))
+
+(defn- data-array-class
+  [element-type]
+  (case element-type
+    (:u8 :i8) (Class/forName "[B")
+    (:u16 :i16) (Class/forName "[S")
+    :i32 int-array-class
+    :f32 float-array-class
+    :f64 (Class/forName "[D")))
+
+(defn- data-load-op
+  "The array load a region's element type reads with. A `:u8`/`:u16` region is
+  backed by a *signed* array (`byte[]`/`short[]`), so the read is masked where
+  the declared type is unsigned — the same rule the interpreter applies, so a
+  host that uploads `byte-array [(byte -1)]` reads 255 either way."
+  [element-type]
+  (case element-type
+    (:u8 :i8) :baload
+    (:u16 :i16) :saload
+    :i32 :iaload
+    :f32 :faload
+    :f64 :daload))
+
+(defn- data-store-op
+  [element-type]
+  (case element-type
+    (:u8 :i8) :bastore
+    (:u16 :i16) :sastore
+    :i32 :iastore
+    :f32 :fastore
+    :f64 :dastore))
+
+(defn- data-mask
+  "The mask an unsigned read needs, or nil."
+  [element-type]
+  (case element-type
+    :u8 0xff
+    :u16 0xffff
+    nil))
+
+(defn- data-regions-of
+  "The declared regions of `ir`, in declaration order, each with the array class
+  and the ops its element type implies. The order *is* the ABI: entry `i` of the
+  `Object[]` is this list's entry `i`."
+  [ir]
+  (mapv (fn [{:keys [name type]}]
+          {:name name
+           :type type
+           :array-class (data-array-class type)
+           :load-op (data-load-op type)
+           :store-op (data-store-op type)
+           :mask (data-mask type)})
+        (:data ir)))
+
+(defn- check-data!
+  "Refuse a call whose declared regions were never uploaded. Reading a nil
+  region would be a null-pointer fault inside the kernel; a host that forgets
+  `set-data!` should be told which region it forgot."
+  [regions ^objects arrays]
+  (dotimes [i (count regions)]
+    (when (nil? (aget arrays i))
+      (throw (ex-info "DSP process data buffer was never uploaded"
+                      {:data-id (:name (nth regions i))
+                       :data (mapv :name regions)})))))
 
 (def ^:dynamic *precision* nil)
 
@@ -276,15 +348,39 @@
       (expression-instructions channel slots labels)
       [[:ldc channel]])))
 
+(defn- data-region
+  "The declared region an IR data access names, from the process's own table.
+
+  This cannot fail for a definition that lowered: the lowering refuses an unknown
+  region, and a region's array class, load/store ops and mask are derived from the
+  declared element type. It is here to say so if that ever stops being true."
+  [slots data-id expression]
+  (let [index (get (:data-index slots) data-id)]
+    (if (nil? index)
+      (throw (ex-info "JVM data access names an undeclared region"
+                      {:data-id data-id :expression expression
+                       :data (mapv :name (:data-regions slots))}))
+      (nth (:data-regions slots) index))))
+
 (defn- index-instructions
+  "The index a frame-indexed buffer access reads at.
+
+  Frame mode has three shapes and only three: the current frame, a constant
+  offset from it, and a dynamic one. A block body (Ext 4) indexes absolutely —
+  there is no implicit current frame to add — so its index is whatever int
+  expression the body wrote, which is why the default arm evaluates one rather
+  than refusing."
   [index slots labels]
   (case (:op index)
-    :frame [[:iload (:frame slots)]]
-    :frame-offset [[:iload (:frame slots)] [:ldc (:offset index)] [:iadd]]
-    :frame-plus (vec (concat [[:iload (:frame slots)]]
-                             (expression-instructions (:offset index) slots labels)
-                             [[:iadd]]))
-    (throw (ex-info "unknown JVM buffer index" {:index index}))))
+    (:local :const :binary :builtin :bitwise :convert :call :state-load :array-load)
+    (expression-instructions index slots labels)
+    (case (:op index)
+      :frame [[:iload (:frame slots)]]
+      :frame-offset [[:iload (:frame slots)] [:ldc (:offset index)] [:iadd]]
+      :frame-plus (vec (concat [[:iload (:frame slots)]]
+                               (expression-instructions (:offset index) slots labels)
+                               [[:iadd]]))
+      (throw (ex-info "unknown JVM buffer index" {:index index})))))
 
 (defn- buffer-reference-instructions
   [operation slots labels]
@@ -625,6 +721,9 @@
             (base-instructions :int slots (:int bases))
             [[:iload (:frames slots)]]
             [[(real-local-load-op) (:sample-rate slots)]]
+            ;; The external data regions, in the same ABI position
+            ;; `callee-descriptor` declares (Ext 1).
+            [[:aload (:data slots)]]
             ;; A callee that addresses anything by frame is handed the current
             ;; frame (F2) before its own arguments, matching `callee-descriptor`.
             (when (seq (:region-slots definition))
@@ -666,6 +765,18 @@
     :buffer-load (vec (concat (buffer-reference-instructions expression slots labels)
                               (index-instructions (:index expression) slots labels)
                               [[(real-load-op)]]))
+    ;; An external typed region (Ext 1) is one entry of the `Object[]` handed to
+    ;; `process`, cast to the array class its declared element type names.
+    :data-load (let [region (data-region slots (:data-id expression) expression)]
+                 (vec (concat [[:aload (:data slots)] [:ldc (:index region)] [:aaload]
+                               [:checkcast (:array-class region)]]
+                              (expression-instructions (:index expression) slots labels)
+                              [[(:load-op region)]]
+                              (when-let [mask (:mask region)]
+                                [[:ldc (int mask)] [:iand]]))))
+    :data-length (let [region (data-region slots (:data-id expression) expression)]
+                   [[:aload (:data slots)] [:ldc (:index region)] [:aaload]
+                    [:checkcast (:array-class region)] [:arraylength]])
     :binary (if (and (= :int (:type expression)) (= :/ (:operator expression)))
               (int-division-instructions :div (:left expression)
                                          (:right expression) slots labels)
@@ -743,6 +854,12 @@
                         (index-instructions (:index statement) slots labels)
                         (expression-instructions (:value statement) slots labels)
                         [[(real-store-op)]]))
+    :data-store (let [region (data-region slots (:data-id statement) statement)]
+                  (vec (concat [[:aload (:data slots)] [:ldc (:index region)] [:aaload]
+                                [:checkcast (:array-class region)]]
+                               (expression-instructions (:index statement) slots labels)
+                               (expression-instructions (:value statement) slots labels)
+                               [[(:store-op region)]])))
     (:state-store :array-store) (let [entry (get (:state-layout slots) (:index statement))]
                                   (vec (concat (state-reference-instructions
                                                 entry (:element-index statement) slots labels)
@@ -992,7 +1109,9 @@
   directly through its matching `Dsp*Process` interface when possible.
 
   The optional final arguments are the flat per-frame lane region (D28) and the
-  pool-wide shared region (M5)."
+  pool-wide shared region (M5). The uploaded data buffers (Ext 1) are the holder's
+  own and need no argument unless a host keeps several in flight for one
+  instance, which is what the longest arity is for."
   ([holder input output frames sample-rate float-controls int-controls]
    (process-unchecked! holder input output frames sample-rate float-controls
                        int-controls nil nil))
@@ -1001,6 +1120,10 @@
                        int-controls lanes nil))
   ([holder input output frames sample-rate float-controls int-controls lanes
     shared]
+   (process-unchecked! holder input output frames sample-rate float-controls
+                       int-controls lanes shared (:arrays (:data holder))))
+  ([holder input output frames sample-rate float-controls int-controls lanes
+    shared data]
    (let [artifact (or (:artifact holder) holder)
          adapter (:unchecked holder)
          multi-input? (:multi-input? holder)
@@ -1016,33 +1139,33 @@
        :f32 (cond
               (and multi-input? multi-output?)
               (.process ^DspMultiProcess adapter input output (int frames)
-                        (float sample-rate) float-controls int-controls lanes shared)
+                        (float sample-rate) float-controls int-controls lanes shared data)
               multi-input?
               (.process ^DspProcessInNOut1 adapter input output (int frames)
-                        (float sample-rate) float-controls int-controls lanes shared)
+                        (float sample-rate) float-controls int-controls lanes shared data)
               multi-output?
               (.process ^DspProcessIn1OutN adapter input output (int frames)
-                        (float sample-rate) float-controls int-controls lanes shared)
+                        (float sample-rate) float-controls int-controls lanes shared data)
               :else
               (.process ^DspProcess adapter input output (int frames)
-                        (float sample-rate) float-controls int-controls lanes shared))
+                        (float sample-rate) float-controls int-controls lanes shared data))
        :f64 (cond
               (and multi-input? multi-output?)
               (.process ^DspMultiProcessD64 adapter input output (int frames)
-                        (double sample-rate) float-controls int-controls lanes shared)
+                        (double sample-rate) float-controls int-controls lanes shared data)
               multi-input?
               (.process ^DspProcessInNOut1D64 adapter input output (int frames)
-                        (double sample-rate) float-controls int-controls lanes shared)
+                        (double sample-rate) float-controls int-controls lanes shared data)
               multi-output?
               (.process ^DspProcessIn1OutND64 adapter input output (int frames)
-                        (double sample-rate) float-controls int-controls lanes shared)
+                        (double sample-rate) float-controls int-controls lanes shared data)
               :else
               (.process ^DspProcessD64 adapter input output (int frames)
-                        (double sample-rate) float-controls int-controls lanes shared))))))
+                        (double sample-rate) float-controls int-controls lanes shared data))))))
 
 (defn- kernel-process!
   [kernel multi-input? multi-output? input output frames sample-rate controls
-   state lanes shared]
+   state lanes shared data]
   (let [f64 (f64?)]
     (cond
       (and multi-input? multi-output?)
@@ -1050,47 +1173,47 @@
         (.process ^DspMultiKernelD64 kernel input output frames sample-rate
                   ^doubles (:float controls) ^ints (:int controls)
                   ^doubles (:float state) ^ints (:int state)
-                  ^doubles lanes ^doubles shared)
+                  ^doubles lanes ^doubles shared data)
         (.process ^DspMultiKernel kernel input output frames sample-rate
                   ^floats (:float controls) ^ints (:int controls)
                   ^floats (:float state) ^ints (:int state)
-                  ^floats lanes ^floats shared))
+                  ^floats lanes ^floats shared data))
 
       multi-input?
       (if f64
         (.process ^DspKernelInNOut1D64 kernel input output frames sample-rate
                   ^doubles (:float controls) ^ints (:int controls)
                   ^doubles (:float state) ^ints (:int state)
-                  ^doubles lanes ^doubles shared)
+                  ^doubles lanes ^doubles shared data)
         (.process ^DspKernelInNOut1 kernel input output frames sample-rate
                   ^floats (:float controls) ^ints (:int controls)
                   ^floats (:float state) ^ints (:int state)
-                  ^floats lanes ^floats shared))
+                  ^floats lanes ^floats shared data))
 
       multi-output?
       (if f64
         (.process ^DspKernelIn1OutND64 kernel input output frames sample-rate
                   ^doubles (:float controls) ^ints (:int controls)
                   ^doubles (:float state) ^ints (:int state)
-                  ^doubles lanes ^doubles shared)
+                  ^doubles lanes ^doubles shared data)
         (.process ^DspKernelIn1OutN kernel input output frames sample-rate
                   ^floats (:float controls) ^ints (:int controls)
                   ^floats (:float state) ^ints (:int state)
-                  ^floats lanes ^floats shared))
+                  ^floats lanes ^floats shared data))
 
       :else
       (if f64
         (.process ^DspKernelD64 kernel ^doubles input ^doubles output frames
                   sample-rate ^doubles (:float controls) ^ints (:int controls)
                   ^doubles (:float state) ^ints (:int state)
-                  ^doubles lanes ^doubles shared)
+                  ^doubles lanes ^doubles shared data)
         (.process ^DspKernel kernel ^floats input ^floats output frames sample-rate
                   ^floats (:float controls) ^ints (:int controls)
                   ^floats (:float state) ^ints (:int state)
-                  ^floats lanes ^floats shared)))))
+                  ^floats lanes ^floats shared data)))))
 
 (defn- process-callable
-  [precision kernel ir layout state control-layout controls-state]
+  [precision kernel ir layout state control-layout controls-state data-regions]
   (fn [input output frames & controls]
     (binding [*precision* precision]
       (when-not (= (count (:controls ir)) (count controls))
@@ -1104,16 +1227,17 @@
         (check-buffer! ir output :output frames
                        (or (:output-channels ir) (:channels ir) 1))
         (check-state! layout state)
+        (check-data! (:regions data-regions) (:arrays data-regions))
         (write-controls! control-layout controls controls-state)
         (kernel-process! kernel (> (long (or (:input-channels ir) 1)) 1)
                          (> (long (or (:output-channels ir) (:channels ir) 1)) 1)
                          input output frames
                          (if (f64?) 0.0 (float 0.0))
-                         controls-state state nil nil)
+                         controls-state state nil nil (:arrays data-regions))
         nil))))
 
 (defn- process-context-callable
-  [precision kernel ir layout state control-layout controls-state]
+  [precision kernel ir layout state control-layout controls-state data-regions]
   (fn [{:keys [input output frames sample-rate controls lanes shared]
         :or {sample-rate 0.0 controls []}}]
     (binding [*precision* precision]
@@ -1128,13 +1252,43 @@
         (check-buffer! ir output :output frames
                        (or (:output-channels ir) (:channels ir) 1))
         (check-state! layout state)
+        (check-data! (:regions data-regions) (:arrays data-regions))
         (write-controls! control-layout controls controls-state)
         (kernel-process! kernel (> (long (or (:input-channels ir) 1)) 1)
                          (> (long (or (:output-channels ir) (:channels ir) 1)) 1)
                          input output frames
                          (if (f64?) (double sample-rate) (float sample-rate))
-                         controls-state state lanes shared)
+                         controls-state state lanes shared (:arrays data-regions))
         nil))))
+
+(defn- data-holder
+  "The external data buffers of one holder — an artifact or an instance.
+
+  The arrays are the host's and are never touched by `reset!` (Ext 1: they hold a
+  loaded module, not player state), so this is an `Object[]` built once and
+  filled by `set-data!`, in the declaration order the generated `process` method
+  reads. `regions` is `data-regions-of`'s list. The holder map carries it so a
+  host can see which regions exist and what each one wants."
+  [regions]
+  (let [index (into {} (map-indexed (fn [position region] [(:name region) position])
+                                    regions))
+        arrays (object-array (count regions))]
+    {:regions regions
+     :arrays arrays
+     :set-data (fn [data-id array]
+                 (if-let [position (get index data-id)]
+                   (let [region (nth regions position)]
+                     (when-not (instance? (:array-class region) array)
+                       (throw (ex-info "DSP data buffer has the wrong array type"
+                                       {:data-id data-id
+                                        :element-type (:type region)
+                                        :expected (.getName ^Class (:array-class region))
+                                        :actual (some-> array class .getName)})))
+                     (aset arrays (int position) array)
+                     nil)
+                   (throw (ex-info "unknown DSP data buffer"
+                                   {:data-id data-id
+                                    :data (mapv :name regions)}))))}))
 
 (defn- slot-layout
   [entries start]
@@ -1163,7 +1317,11 @@
   takes it."
   [definition]
   (let [{:keys [frame?]} (common/abi-flags definition)]
-    (conj (into [(real-array-class) int-array-class :int :int :int (real-type)]
+    ;; The ABI is the two state arrays, the two arena bases, the frame count, the
+    ;; sample rate, the process's external data regions (one `Object[]`, Ext 1),
+    ;; and then the current frame for a callee that addresses anything by frame.
+    (conj (into [(real-array-class) int-array-class :int :int :int (real-type)
+                 object-array-class]
                 (concat (when frame? [:int])
                         (map (comp jvm-type :type) (:params definition))))
           ;; A record/tuple return is written into the callee's out-slots, so
@@ -1193,11 +1351,14 @@
   addressed relative to the base registers it was handed. A callee that addresses
   anything by frame takes the current frame after the ABI (F2), in the order
   `callee-descriptor` declares it."
-  [definition layout]
+  [definition layout regions]
   (let [region? (boolean (seq (:region-slots definition)))
         frame? region?
-        frame-slot (+ 5 (real-param-width))
-        first-param (if frame? (inc frame-slot) frame-slot)
+        ;; The data array is the last ABI parameter, so it is here that a callee
+        ;; reads the same host buffers the entry does (Ext 1).
+        data-slot (+ 5 (real-param-width))
+        frame-slot (when frame? (inc data-slot))
+        first-param (if frame? (+ data-slot 2) (inc data-slot))
         [param-slots next-slot] (slot-layout (:params definition) first-param)
         [local-slots next-slot] (slot-layout (:locals definition) next-slot)]
     (merge {:float-state 0
@@ -1205,6 +1366,11 @@
             :base-slots {:float 2 :int 3}
             :frames 4
             :sample-rate 5
+            :data data-slot
+            :data-regions regions
+            :data-index (into {} (map-indexed (fn [position region]
+                                                [(:name region) position])
+                                              regions))
             :state-layout (into {}
                                 (map (fn [entry]
                                        [(:state-index entry)
@@ -1223,11 +1389,12 @@
   A method's body is the definition's own IR, emitted with its state addressed
   relative to the two base registers it was handed — which is why one method serves
   every call site even though D19 gives each site its own partition."
-  [ir class signatures]
+  [ir class signatures regions]
   (mapv (fn [[id {:keys [method desc]}]]
           (let [definition (get (:definitions ir) id)
                 slots (assoc (callee-slots definition
-                                           (state-layout (:state definition)))
+                                           (state-layout (:state definition))
+                                           regions)
                              :definitions (:definitions ir)
                              :calls signatures
                              :class class)]
@@ -1284,6 +1451,13 @@
             multi-output? (> output-channels 1)
             multi-channel? (or multi-input? multi-output?)
             control-layout (state-layout (:controls ir))
+            ;; Ext 1: the external typed regions this process reads and writes,
+            ;; in declaration order. That order is the ABI the generated method
+            ;; and `data-holder` agree on, and the position is what the emitted
+            ;; access pushes before the `aaload`.
+            data-regions (vec (map-indexed (fn [position region]
+                                             (assoc region :index position))
+                                           (data-regions-of ir)))
             ;; State and local-array scratch share one arena, so scratch slots
             ;; are additional entries in the same typed arrays. The state-only
             ;; layout is kept as well: it says how much of each physical array a
@@ -1299,7 +1473,11 @@
             ;; adding them shifts no existing slot number.
             lanes-slot (inc int-state-slot)
             shared-slot (inc lanes-slot)
-            first-local-slot (inc shared-slot)
+            ;; Ext 1: the external typed regions, one `Object[]` entry each, in
+            ;; declaration order. It is the last array parameter, so adding it
+            ;; shifts no state, lane or shared slot either.
+            data-slot (inc shared-slot)
+            first-local-slot (inc data-slot)
             [control-slots next-slot] (slot-layout (:controls ir) first-local-slot)
             [local-slots next-slot] (slot-layout (:locals ir) next-slot)
             channel-slot (when multi-channel? next-slot)
@@ -1317,7 +1495,12 @@
                                                            float-state-slot int-state-slot))])
                                    (:entries state-layout)))
             slots (merge {:input 1 :output 2 :frames 3 :sample-rate sample-rate-slot
-                          :frame frame-slot :multi-channel? multi-channel?
+                          :frame frame-slot :data data-slot
+                          :data-regions data-regions
+                          :data-index (into {} (map-indexed (fn [position region]
+                                                              [(:name region) position])
+                                                            data-regions))
+                          :multi-channel? multi-channel?
                           :state-layout state-slots
                           :float-state float-state-slot
                           :int-state int-state-slot
@@ -1330,14 +1513,19 @@
                          {:next-temp (atom (inc frame-slot))})
             labels (atom 0)
             frame-body (statement-instructions (:frame-body ir) slots labels [])
-            frame-loop (concat [[:iload frame-slot] [:iload 3] [:if-icmpge :frame-done]]
-                               frame-body
-                               [[:iinc frame-slot 1] [:goto :frame-loop]
-                                [:mark :frame-done]])
+            ;; Ext 4: a block body runs once per call and owns its own `frame`
+            ;; local, so the target emits neither the counter nor the loop around
+            ;; it; a frame-mode body keeps both (D40).
+            block? (= :block (:execution ir))
             ;; One evaluation per frame (D40): no channel loop. A multi-channel
             ;; process writes its output channels explicitly.
-            loops (concat [[:iconst-0] [:istore frame-slot] [:mark :frame-loop]]
-                          frame-loop)
+            loops (if block?
+                    frame-body
+                    (concat [[:iconst-0] [:istore frame-slot] [:mark :frame-loop]
+                             [:iload frame-slot] [:iload 3] [:if-icmpge :frame-done]]
+                            frame-body
+                            [[:iinc frame-slot 1] [:goto :frame-loop]
+                             [:mark :frame-done]]))
             control-initializers
             (mapcat (fn [[control {:keys [storage index]}]]
                       (let [array-slot (if (= :float storage)
@@ -1364,14 +1552,15 @@
             type {:name class-symbol
                   :flags #{:public :final}
                   :interfaces [interface]
-                  :methods (conj (callee-methods ir class-symbol signatures)
+                  :methods (conj (callee-methods ir class-symbol signatures data-regions)
                                  {:flags #{:public}
                                   :name :process
                                   :desc [input-class output-class :int (real-type)
                                          (real-array-class) int-array-class
                                          (real-array-class) int-array-class
                                          (real-array-class)
-                                         (real-array-class) :void]
+                                         (real-array-class)
+                                         object-array-class :void]
                                   :emit (vec (concat control-initializers loops [[:return]]))})}
             class (define-class type)
             kernel (.newInstance ^Class class)
@@ -1385,6 +1574,10 @@
             (fn []
               (let [state {:float (real-array (:float-count state-layout))
                            :int (int-array (:int-count state-layout))}
+                    ;; Data buffers are host-owned and belong to the holder, like
+                    ;; the state arrays: two instances of one artifact may play
+                    ;; two different modules.
+                    data (data-holder data-regions)
                     ;; The factory runs long after `compile-process` returns, so
                     ;; the precision the layout helpers read is rebound here.
                     f64-precision (binding [*precision* precision]
@@ -1490,10 +1683,16 @@
                  :has-shared? (boolean (seq (:shared ir)))
                  :unchecked (unchecked-adapter precision kernel multi-input?
                                                multi-output? state)
+                 ;; `set-data!` looks for `:set-data` on the holder; the holder
+                 ;; struct itself is `:data`, so a host can also see the regions.
+                 :data data
+                 :set-data (:set-data data)
                  :invoke (process-callable precision kernel ir state-layout state
-                                           control-layout controls-state)
-                 :invoke-context (process-context-callable precision kernel ir state-layout state
-                                                           control-layout controls-state)}))
+                                           control-layout controls-state data)
+                 :invoke-context (process-context-callable precision kernel ir
+                                                           state-layout state
+                                                           control-layout controls-state
+                                                           data)}))
             instance (create-instance)]
         (merge instance
                {:class class :class-name (.getName class) :kernel kernel

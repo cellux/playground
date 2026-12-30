@@ -532,3 +532,43 @@ post the messages in the suspend's `.then`, wait for each reply, then
 `ctx.resume()`. Port messages are ordered, so a reply proves the earlier messages
 were handled; this is the transport barrier of `DSP-T1` at a chosen frame. The
 pattern is `pool-lifecycle-render!` in `harness/testbed.cljs`.
+
+## T32 — a file loaded by hand keeps calling the namespace `tools/reload` replaced
+
+**Symptom:** an edit has no effect through a hand-loaded script — `.dev/**/*.clj`,
+a `/tmp` scratch file, a helper defined in the REPL — while calling the same
+function directly through a freshly `require`d alias shows the new behaviour. The
+stale caller keeps working, and keeps returning the old answer, so it looks like
+the fix failed.
+
+**Cause:** `omkamra.dev.tools/reload` **unloads** each changed namespace before
+re-requiring it ("each namespace is unloaded first, which clears removed vars"),
+so the reloaded namespace's vars are new Var objects. Clojure compiles a
+var reference to the Var it resolved at compile time, and a `load-file`d script is
+not in the reload's scan scope: the script's compiled code holds the *old* Var and
+goes on calling the old function, even though the namespace on the classpath is
+current.
+
+**Remedy:** `load-file` the script again after a reload that touched a namespace
+it calls. When a script and the REPL disagree about a change, suspect this before
+suspecting the code — the REPL's freshly required alias is the one telling the
+truth.
+
+## T33 — a path-limited `git stash push` rewinds the index for those paths
+
+**Symptom:** work that was staged (and only staged — this repository is often
+staged ahead of a commit) is suddenly *unstaged*: `git status --short` shows
+` M path` where it showed `M  path`, `git show :path` returns the old committed
+file, and a `git commit` would silently leave the newest work behind. Nothing in
+the stash/pop output says the index was touched.
+
+**Cause:** `git stash push -- <pathspec>` saves the working-tree changes, then
+*resets both the working tree and the index* for those paths to `HEAD`. `git
+stash pop` restores the working tree only — it applies the stash as a change, not
+as a stage — so the staged content is gone even though the files look right.
+
+**Remedy:** if the stage matters, do not stage-experiment through stash; copy the
+file out (`cp path /tmp/`) and restore it, or use `git stash push --keep-index`
+(which leaves the index alone) / `git stash pop --index` (which restores it).
+After the fact, `git add <paths>` restores the state, but only if the working
+tree still holds the content — the stash's own copy is the last resort.

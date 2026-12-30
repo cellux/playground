@@ -493,7 +493,10 @@
               {:path [:cursor] :type :int :offset 6 :size 2}]
              (get-in explicit [:abi :records 0 :fields])))
       ;; `(aset voices i k v)` is exactly `(set-field! voices i :field k v)`.
-      (is (= (:ir (:process (:ir explicit))) (:ir (:process (:ir terse)))))
+      ;; The comparison is the *frame body*: an IR has no `:process` key, so
+      ;; comparing `(:ir (:process (:ir …)))` compares nil with nil and holds
+      ;; whatever the two spellings lower to.
+      (is (= (:frame-body (:ir terse)) (:frame-body (:ir explicit))))
       ;; Writing record 1 leaves record 0's slice alone, so the read-back of the
       ;; other record is the constant 3.0 while this record's value advances.
       ;; Each artifact is invoked once: an invocation continues the instance's
@@ -532,6 +535,140 @@
          (dsp/compile (assoc-in wavetable [:body 0]
                                 '(set-field! tables bank :samples index sample))
                       {:entry :process})))))
+
+(deftest copy-record-assigns-a-whole-record
+  ;; `copy-record!` is sugar over the per-field stores a caller would write, so
+  ;; the check that it is *complete* is an IR equality against those stores
+  ;; written out — field for field, and array element for array element. The
+  ;; second copy below leaves one array element out on purpose: it is the
+  ;; negative control, because a completeness check that cannot observe a
+  ;; missing field is not a check.
+  (let [definition {:dsp/kind :function
+                    :name 'copy-voice
+                    :params [{:name 'sample :type :float}
+                             {:name 'from :type :int}]
+                    :process {:input :sample
+                              :controls [{:name 'from :type :int}]}
+                    :state [{:name 'voices
+                             :size 3
+                             :fields [{:name :a :type :float :init 0.0}
+                                      {:name :b :type :int :init 0}
+                                      {:name :line :type :float :size 2}]}]
+                    :return-type :float
+                    :body ['(do (set-field! voices from :a 1.0)
+                                (set-field! voices from :b 2)
+                                (set-field! voices from :line 0 0.25)
+                                (set-field! voices from :line 1 0.5)
+                                (copy-record! voices 0 voices from)
+                                (+ (get-field voices 0 :a)
+                                   (int->float (get-field voices 0 :b))
+                                   (get-field voices 0 :line 0)
+                                   (get-field voices 0 :line 1)))]}
+        written-out (assoc-in
+                     definition [:body 0]
+                     '(do (set-field! voices from :a 1.0)
+                          (set-field! voices from :b 2)
+                          (set-field! voices from :line 0 0.25)
+                          (set-field! voices from :line 1 0.5)
+                          (set-field! voices 0 :a (get-field voices from :a))
+                          (set-field! voices 0 :b (get-field voices from :b))
+                          (set-field! voices 0 :line 0 (get-field voices from :line 0))
+                          (set-field! voices 0 :line 1 (get-field voices from :line 1))
+                          (+ (get-field voices 0 :a)
+                             (int->float (get-field voices 0 :b))
+                             (get-field voices 0 :line 0)
+                             (get-field voices 0 :line 1))))
+        missing-an-element (assoc-in
+                            written-out [:body 0]
+                            '(do (set-field! voices from :a 1.0)
+                                 (set-field! voices from :b 2)
+                                 (set-field! voices from :line 0 0.25)
+                                 (set-field! voices from :line 1 0.5)
+                                 (set-field! voices 0 :a (get-field voices from :a))
+                                 (set-field! voices 0 :b (get-field voices from :b))
+                                 (set-field! voices 0 :line 0 (get-field voices from :line 0))
+                                 (+ (get-field voices 0 :a)
+                                    (int->float (get-field voices 0 :b))
+                                    (get-field voices 0 :line 0)
+                                    (get-field voices 0 :line 1))))
+        sugar (dsp/compile definition {:entry :process})
+        sugar-jvm (dsp/compile definition {:target :jvm :entry :process})
+        explicit (dsp/compile written-out {:entry :process})
+        partial (dsp/compile missing-an-element {:entry :process})
+        render (fn [compiled]
+                 (let [input (float-array [0.0 0.0])
+                       output (float-array 2)]
+                   (dsp/invoke compiled input output 2 1)
+                   (vec output)))]
+    ;; The copy writes every field of the target — one store per field, and one
+    ;; per element of an array field. That is the property the form exists for:
+    ;; a hand-written copy is complete only as long as someone remembers every
+    ;; field, and the record's own layout is the only thing that knows them all.
+    ;; The expectation is read off that layout rather than written down here, so
+    ;; adding a field to the record moves both sides together.
+    (let [copy-only {:dsp/kind :function
+                     :name 'copy-only
+                     :params [{:name 'sample :type :float}
+                              {:name 'from :type :int}]
+                     :process {:input :sample
+                               :controls [{:name 'from :type :int}]}
+                     :state (:state definition)
+                     :return-type :float
+                     :body ['(do (copy-record! voices 0 voices from)
+                                 (get-field voices 0 :a))]}
+          artifact (dsp/compile copy-only {:entry :process})
+          record (first (get-in artifact [:abi :records]))
+          stores (filter #(= :state-store (:op %))
+                         (get-in artifact [:ir :frame-body :statements]))]
+      (is (= (into {} (map (fn [field]
+                             [(:offset field)
+                              (quot (:size field) (:size record))])
+                           (:fields record)))
+             (frequencies (map :index stores)))))
+    ;; 1.0 + 2 + 0.25 + 0.5: every field of the record, and both elements of its
+    ;; array field, arrived.
+    (is (= [3.75 3.75] (render sugar)))
+    (testing "and the interpreter, the JVM, and the written-out stores agree"
+      (is (= (render sugar) (render explicit)))
+      (is (= (render sugar) (render sugar-jvm))))
+    (testing "the check can see a missing field"
+      ;; Without the second array element the sum loses exactly 0.5, which is
+      ;; what makes the equality above evidence rather than a tautology.
+      (is (= [3.25 3.25] (render partial)))
+      (is (not= (render sugar) (render partial))))
+    (testing "what the language refuses"
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"copy-record! requires two records with the same fields"
+           (dsp/compile (-> definition
+                            (assoc :state
+                                   (conj (:state definition)
+                                         {:name 'other :size 2
+                                          :fields [{:name :a :type :float :init 0.0}
+                                                   {:name :c :type :float :init 0.0}]}))
+                            (assoc-in [:body 0] '(copy-record! other 0 voices from)))
+                        {:entry :process})))
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"copy-record! requires aggregate state"
+           (dsp/compile (-> definition
+                            (assoc :state
+                                   [{:name 'solo
+                                     :fields [{:name :a :type :float :init 0.0}]}])
+                            (assoc-in [:body 0] '(copy-record! solo 0 solo 0)))
+                        {:entry :process})))
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"read-only"
+           (dsp/compile (assoc definition :state
+                               [(assoc (first (:state definition)) :constant true)])
+                        {:entry :process})))
+      (is (thrown-with-msg?
+           clojure.lang.ExceptionInfo
+           #"copy-record! requires a target record and index"
+           (dsp/compile (assoc-in definition [:body 0]
+                                  '(copy-record! voices 0 voices))
+                        {:entry :process}))))))
 
 (deftest dynamic-memory-access-and-checks
   (let [definition {:dsp/kind :function

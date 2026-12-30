@@ -143,7 +143,10 @@
 
   An options map may precede the params vector (N7), for parameters that are not
   `:float` or for a non-default return type; typed parameters travel inside the
-  vector as maps:
+  vector as maps. **A definition returns `:float` unless it says otherwise** —
+  a bare parameter is a float and so is a bare return — so an integer-valued
+  body declares itself, and the refusal for one that does not arrives when a
+  *caller* is compiled, naming the callee's own body (see `DSP-T7`):
 
     (dsp/defn gain
       {:return-type :float}

@@ -26,8 +26,10 @@
   (Ultimate Soundtracker vs Soundtracker IX vs D.O.C.) and its effect
   conversions, and Startrekker's AM-synth extras (which live in a companion file
   the player has no concept of). Both are noted where they would apply."
-  (:require [omkamra.xmp.bytes :as bytes]
+  (:require [clojure.string :as str]
+            [omkamra.xmp.bytes :as bytes]
             [omkamra.xmp.formats.pcm :as pcm]
+            [omkamra.xmp.formats.quirks :as quirks]
             [omkamra.xmp.module :as module]))
 
 ;; ---------------------------------------------------------------------------
@@ -35,6 +37,12 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private mod-header-size 1084)
+
+(defn- pattern-start [tracker]
+  ;; Digital Tracker writes four more bytes after FA04/FA06/FA08. They
+  ;; precede the very first event; every pattern and the PCM move together.
+  (+ mod-header-size (if (= :digital-tracker tracker) 4 0)))
+
 (def ^:private st-header-size 600)
 (def ^:private sample-header-size 30)
 (def ^:private mod-sample-count 31)
@@ -142,23 +150,47 @@
 ;; Recognition
 ;; ---------------------------------------------------------------------------
 
-(def ^:private fixed-magics
-  {"M.K." {:format :mod :tracker "Protracker" :channels 4 :quirks #{:protracker}
-           :flags #{:amiga-mod-range}}
-   "M!K!" {:format :mod :tracker "Protracker" :channels 4 :quirks #{:protracker}
-           :flags #{:amiga-mod-range}}
-   "N.T." {:format :mod :tracker "Noisetracker" :channels 4 :quirks #{:no-bpm}
-           :flags #{:amiga-mod-range}}
-   "M&K!" {:format :mod :tracker "Noisetracker" :channels 4 :quirks #{:no-bpm}
-           :flags #{:amiga-mod-range}}
-   "FLT4" {:format :flt :tracker "Startrekker" :channels 4 :quirks #{}}
-   "EXO4" {:format :flt :tracker "Startrekker" :channels 4 :quirks #{}}
-   "FLT8" {:format :flt :tracker "Startrekker" :channels 8 :quirks #{}}
-   "EXO8" {:format :flt :tracker "Startrekker" :channels 8 :quirks #{}}})
+(def ^:private flt-magics
+  "The four signatures Startrekker's own loader accepts. `FLT8` is *paired*:
+  a real 8-channel pattern is two 4-channel blocks, and the order table counts
+  blocks, so an order entry is halved to find its pattern."
+  #{"FLT4" "EXO4" "FLT8" "EXO8"})
+
+(def ^:private mod-magics
+  "`mod_load.c`'s magic table: what each four-byte signature at 1080 announces.
+
+  `:detected?` is the table's own `flag`, and it means *this signature names its
+  writer*. Only that stops the header-detail search below from overturning the
+  answer, and only that makes an entry immune to the timing rule. The entries
+  without it — `M.K.`, `6CHN`, `8CHN`, the two whose writers signed nothing
+  and the one that signed only its width — are exactly the ones the search
+  exists for."
+  [{:magic "M.K." :tracker :protracker :detected? false :channels 4}
+   {:magic "M!K!" :tracker :protracker :detected? true :channels 4}
+   {:magic "M&K!" :tracker :noisetracker :detected? true :channels 4}
+   {:magic "N.T." :tracker :noisetracker :detected? true :channels 4}
+   {:magic "6CHN" :tracker :fasttracker :detected? false :channels 6}
+   {:magic "8CHN" :tracker :fasttracker :detected? false :channels 8}
+   {:magic "CD61" :tracker :octalyser :detected? true :channels 6}
+   {:magic "CD81" :tracker :octalyser :detected? true :channels 8}
+   {:magic "TDZ1" :tracker :taketracker :detected? true :channels 1}
+   {:magic "TDZ2" :tracker :taketracker :detected? true :channels 2}
+   {:magic "TDZ3" :tracker :taketracker :detected? true :channels 3}
+   {:magic "TDZ4" :tracker :taketracker :detected? true :channels 4}
+   {:magic "FA04" :tracker :digital-tracker :detected? true :channels 4}
+   {:magic "FA06" :tracker :digital-tracker :detected? true :channels 6}
+   {:magic "FA08" :tracker :digital-tracker :detected? true :channels 8}
+   {:magic ".M.K" :tracker :software-visions :detected? true :channels 4}
+   {:magic "LARD" :tracker :unknown :detected? true :channels 4}
+   {:magic "NSMS" :tracker :unknown :detected? true :channels 4}])
 
 (defn- digit?
   [byte]
   (and (some? byte) (>= (long byte) 0x30) (<= (long byte) 0x39)))
+
+(defn- digit-value
+  [byte]
+  (- (long byte) 0x30))
 
 (defn- magic-at
   "The four magic bytes at 1080 as a string, or nil when the file is too short."
@@ -166,31 +198,37 @@
   (when (>= (bytes/byte-count buffer) mod-header-size)
     (bytes/string-at buffer 1080 4)))
 
-(defn- magic-descriptor
-  "The fixed magic's descriptor, or the channel count of an `xCHN`/`xxCH` magic,
-  or nil.
+(defn- channels-magic
+  "The channel count a `##CH` or `#CHN` signature announces, or nil.
 
-  `xxCH` is two digits and `CH`, `xCHN` one digit and `CHN` — the signatures
-  FastTracker wrote for its wider modules and its 6- and 8-channel ones."
+  FastTracker wrote these for modules wider than four channels, so the count is
+  the whole message: `mod_load.c` takes the width as enough to name the writer,
+  and calls an odd one TakeTracker and an even one FastTracker 2 (a guess it
+  locks in, so no header detail can overturn it)."
+  [buffer]
+  (let [a (bytes/byte-at buffer 1080)
+        b (bytes/byte-at buffer 1081)
+        c (bytes/byte-at buffer 1082)
+        d (bytes/byte-at buffer 1083)]
+    (cond
+      (and (digit? a) (digit? b) (= 0x43 c) (= 0x48 d))
+      (let [channels (+ (* 10 (digit-value a)) (digit-value b))]
+        (when (<= 1 channels max-channels) channels))
+      (and (digit? a) (= 0x43 b) (= 0x48 c) (= 0x4e d))
+      (let [channels (digit-value a)]
+        (when (<= 1 channels max-channels) channels)))))
+
+(defn- magic-match
+  "What the bytes at 1080 announce: `{:magic :tracker :detected? :channels}`, or
+  nil when the file carries no signature this loader knows."
   [buffer]
   (when-let [magic (magic-at buffer)]
-    (or (get fixed-magics magic)
-        (let [[a b c d] (mapv (fn [index] (bytes/byte-at buffer (+ 1080 index)))
-                              (range 4))]
-          (cond
-            (and (digit? a) (digit? b) (= 0x43 c) (= 0x48 d))
-            (let [channels (+ (* 10 (- (long a) 0x30)) (- (long b) 0x30))]
-              (when (<= 1 channels max-channels)
-                {:format :mod :tracker "FastTracker" :channels channels
-                 :quirks #{:protracker} :flags #{:amiga-mod-range}
-                 :read-event-type :ft2}))
-            (and (digit? a) (= 0x43 b) (= 0x48 c) (= 0x4e d))
-            (let [channels (- (long a) 0x30)]
-              (when (<= 1 channels max-channels)
-                {:format :mod :tracker "FastTracker" :channels channels
-                 :quirks #{:protracker} :flags #{:amiga-mod-range}
-                 :read-event-type :ft2}))
-            :else nil)))))
+    (or (some (fn [entry] (when (= (:magic entry) magic) entry)) mod-magics)
+        (when-let [channels (channels-magic buffer)]
+          {:magic magic
+           :tracker (if (odd? (long channels)) :taketracker :fasttracker2)
+           :detected? true
+           :channels channels}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared header pieces
@@ -221,6 +259,18 @@
   [nibble]
   (bytes/signed-byte (bit-shift-left (bit-and 0x0f nibble) 4)))
 
+(defn- sample-header
+  "A MOD-family sample, tuned to the rate the mixer will play it at.
+
+  A MOD file states no per-sample speed, so `libxmp` fills each sample's `c5spd`
+  from `m->c4rate` *when the sample is allocated* — and `mod_load.c` only
+  adjusts `m->c4rate` to NTSC at the very end of the load, after every sample is
+  in. So a wide `xCHN` module reports `c4rate 8363` while all its samples play
+  at the PAL default, and it is the sample's rate that is audible. Verified with
+  the `mode` probe in the DIARY, which now prints both."
+  [name fields]
+  (module/sample (merge {:name name :c2spd module/pal-c4-rate} fields)))
+
 (defn- read-samples
   "Read every declared sample's PCM from `offset` on, in order, as
   `[samples subinstruments]`.
@@ -247,7 +297,7 @@
                            :finetune (long (or finetune 0))}]
         (if (zero? length)
           (recur (inc index) offset
-                 (conj samples (module/sample {:name (:name header)}))
+                 (conj samples (sample-header (:name header) nil))
                  (conj subinstruments subinstrument))
           (let [sample (pcm/signed-8 buffer (+ offset skip) length)
                 actual (long (module/frame-count sample))
@@ -256,13 +306,14 @@
                 loop-start (min (long (or loop-start 0)) actual)
                 loop-end (min (long (or loop-end 0)) actual)
                 flags (if (and (contains? (or flags #{}) :loop) (> loop-end loop-start))
-                        #{:loop}
+                        (cond-> #{:loop}
+                          (contains? (or flags #{}) :loop-full) (conj :loop-full))
                         #{})]
             (recur (inc index)
                    (+ offset skip length)
                    (conj samples
-                         (module/sample {:name (:name header)
-                                         :data sample
+                         (sample-header (:name header)
+                                        {:data sample
                                          :loop-start loop-start
                                          :loop-end loop-end
                                          :flags flags}))
@@ -307,12 +358,19 @@
   "Every pattern's tracks, as `omkamra.xmp.module/pattern` maps.
 
   A plain MOD pattern is one row-major block of `channels`; an `FLT8` pattern is
-  two 4-channel blocks, the first four channels then the second four."
-  [buffer base count descriptor decode]
+  two 4-channel blocks, the first four channels then the second four.
+
+  `decodes` is one event decoder per pattern rather than one for the file, which
+  is not a refinement but the reference's own shape: a MOD that turns out to
+  spend effects its suspected Noisetracker never wrote stops being decoded as a
+  Noisetracker *from the pattern where that is noticed on* (`mod_load.c` decides
+  per pattern, in the same pass that looks for the evidence)."
+  [buffer base count descriptor decodes]
   (let [channels (:channels descriptor)
         flt8? (and (= :flt (:format descriptor)) (> channels 4))]
     (mapv (fn [index]
-            (let [tracks (if flt8?
+            (let [decode (nth decodes index)
+                  tracks (if flt8?
                            (into (read-block-tracks buffer (+ base (* index 2 block-bytes))
                                                     4 decode)
                                  (read-block-tracks buffer
@@ -325,112 +383,684 @@
               (module/pattern {:rows rows-per-pattern :channels channels :tracks tracks})))
           (range count))))
 
-(defn- read-event-type
-  "How `mod_load.c` chooses the event reading for a module: FastTracker's own
-  writers get FT2's, and so does any module wider than four channels whatever
-  wrote it — which is what gives a Startrekker `FLT8` its reading, and what
-  makes a six-channel `M.K.` (Mod's Grave) differ from a four-channel one."
-  [descriptor]
-  (if (> (long (:channels descriptor)) 4)
-    :ft2
-    (or (:read-event-type descriptor) :mod)))
+;; ---------------------------------------------------------------------------
+;; What wrote this file
+;;
+;; Everything above recognizes a MOD-family *container*. Who wrote the music
+;; into it is a separate question, and an audible one: `mod_load.c` decides it
+;; from the file's header details — the restart byte, which samples loop and how
+;; long, which are empty, what they are called, whether a note is out of range,
+;; whether an `EFx` invert-loop appears anywhere — and then *plays* the answer.
+;; The tracker it settles on is what picks the quirks, the C-4 rate, the way
+;; events are read, whether an Amiga period is clamped to the MOD note range and,
+;; for two Atari trackers, the flow mode.
+;;
+;; Only a magic can settle the question outright (its `:detected?` above); the
+;; details are asked only when none does. That is why a synthetic `M.K.` with no
+;; `EFx`, no loop-less instrument and no out-of-range note is a *clone* to libxmp,
+;; played with no ProTracker quirks at all (D27, XMP-T1) — and why a `6CHN` file,
+;; whose writer signed only its width, ends up called "Unknown tracker 6CHN" and
+;; is nevertheless played as a FastTracker's, because `mod_load.c` finishes with
+;; one last clause about width (D28).
+;;
+;; The two clocks a MOD's `Fxx` can mean are a *timing* question this same pass
+;; guesses at, from where the high `Fxx` parameters appear: `QUIRK_NOBPM` says a
+;; module's tempo parameter is a no-op because its writer ran on the vertical
+;; blank rather than on a CIA timer. `scan.c` can still overturn that guess by
+;; scanning the module both ways and keeping the shorter one (`compare_vblank`),
+;; which our scanner does not do yet — recorded in the DIARY as a gap.
+;; ---------------------------------------------------------------------------
+
+(def ^:private tracker-table
+  "`mod_load.c`'s `switch` over the tracker it settled on: the name it writes
+  into the module and, for some, a period type or a flow mode. A tracker the
+  table does not mention keeps the period type every MOD starts with
+  (`PERIOD_MODRNG`, the Amiga range) and the generic flow mode; the clauses after
+  the switch are in `tracker-behaviour`."
+  {:protracker {:name "Protracker"}
+   :openmpt {:name "OpenMPT"}
+   :probably-noisetracker {:name "Noisetracker"}
+   :noisetracker {:name "Noisetracker"}
+   :soundtracker {:name "Soundtracker"}
+   :fasttracker {:name "Fast Tracker" :period :amiga}
+   :fasttracker2 {:name "Fast Tracker" :period :amiga}
+   :taketracker {:name "Take Tracker" :period :amiga}
+   :octalyser {:name "Octalyser" :flow-mode module/flow-octalyser}
+   :digital-tracker {:name "Digital Tracker" :flow-mode module/flow-dtm-2015}
+   :flextrax {:name "Flextrax"}
+   :modsgrave {:name "Mod's Grave"}
+   :screamtracker3 {:name "Scream Tracker" :period :amiga}
+   :software-visions {:name "Software Visions DMF"}
+   :convertedst {:name "Converted"}
+   :converted {:name "Converted"}
+   :clone {:name "Protracker clone" :period :amiga}
+   :unknown-conv {:name "Unknown tracker" :period :amiga}
+   :unknown {:name "Unknown tracker" :period :amiga}})
+
+(defn- st-instrument?
+  "True when a sample name has the shape Soundtracker's own instruments have —
+  `ST-01:`, and the like. Converted modules keep the names, so their presence
+  tells a converted Soundtracker from a plain MOD."
+  [name]
+  (let [name (str/lower-case (or name ""))]
+    (and (<= 6 (count name))
+         (= "st" (subs name 0 2))
+         (= "-" (subs name 2 3))
+         (every? digit? [(nth name 3) (nth name 4)])
+         (= ":" (subs name 5 6)))))
+
+(defn- get-tracker-id
+  "`mod_load.c`'s header-detail search: which tracker's habits a MOD shows.
+  Called only when no magic settled the question.
+
+  The restart byte alone narrows it to five habits. A *pattern number* in the
+  field is Soundtracker's; `0x78` is a Noisetracker's, but ProTracker modules
+  carry it too, so it only says \"probably\"; anything under `0x7f` is
+  Noisetracker's unless an empty instrument has a volume, which Noisetracker
+  never wrote; exactly `0x7f` says nothing — a module that loops where it began
+  — except that an instrument with an *empty* loop then makes it a *clone*, and
+  that a wider module is Scream Tracker 3's; and over `0x7f` says nothing at all.
+  Two of those answer outright, the rest fall through to the samples."
+  [headers channels restart pattern-count incoming]
+  (let [loop-0? (boolean (some (fn [header] (zero? (long (:loop-size header)))) headers))
+        volume-in-empty? (boolean (some (fn [header]
+                                          (and (zero? (long (:words header)))
+                                               (pos? (long (:volume header)))))
+                                        headers))
+        settled (cond
+                  (= restart pattern-count)
+                  [(if (= 4 (long channels)) :soundtracker :unknown) false]
+
+                  (= restart 0x78)
+                  [(if (= 4 (long channels)) :probably-noisetracker :unknown) true]
+
+                  (< restart 0x7f)
+                  [(if (and (= 4 (long channels)) (not volume-in-empty?))
+                     :noisetracker
+                     :unknown)
+                   false]
+
+                  (= restart 0x7f)
+                  [(if (= 4 (long channels))
+                     (if loop-0? :clone incoming)
+                     :screamtracker3)
+                   true]
+
+                  :else [:unknown true])
+        [id settled?] settled]
+    (if settled?
+      id
+      (if loop-0?
+        ;; There is an instrument whose loop is empty.
+        (let [tail-unused? (every? (fn [header]
+                                     (and (not (:named? header))
+                                          (zero? (long (:words header)))))
+                                   (subvec headers 15))]
+          (cond
+            (and tail-unused? (st-instrument? (:name (nth headers 14)))) :convertedst
+            (some (fn [header] (st-instrument? (:name header))) headers) :unknown-conv
+            (contains? #{4 6 8} (long channels)) :fasttracker
+            :else :unknown))
+
+        ;; Every loop is at least one word long.
+        (cond
+          (some (fn [header] (and (= 1 (long (:words header)))
+                                  (zero? (long (:volume header)))))
+                headers)
+          :converted
+
+          ;; Soundtracker's own instrument names mean this is not the writer.
+          (some (fn [header] (st-instrument? (:name header))) headers)
+          incoming
+
+          :else
+          (if (some (fn [header] (and (zero? (long (:words header)))
+                                      (= 1 (long (:loop-size header)))))
+                    headers)
+            (case (long channels)
+              4 (if volume-in-empty? :openmpt :noisetracker)
+              (6 8) :octalyser
+              :unknown)
+            (case (long channels)
+              4 :protracker
+              (6 8) :fasttracker
+              :unknown)))))))
+
+(defn- scan-pattern
+  "What one pattern's raw events say about the file, the way `mod_load.c` reads
+  them *before* it decodes anything.
+
+  Three facts and one habit. A raw period outside `108`–`907` is a note no Amiga
+  tracker writes, so it counts against one. Effect `EFx` is ProTracker's
+  invert-loop, which no other tracker of the era has, so it counts *for* one. A
+  row that sets both a speed (`Fxx` under `0x20`), and a tempo (from `0x20` up),
+  on different channels tells the timing rule that its writer knew about both,
+  which is what CIA timing is for. And an effect a merely-suspected Noisetracker
+  cannot have (`07`, `08`, `09`, or an `E` beyond `E1x`) makes it stop being
+  suspected: from there on it is decoded as a ProTracker's."
+  [buffer base pattern channels tracker]
+  (let [row-base (+ base (* pattern rows-per-pattern channels bytes-per-event))
+        events (fn [row]
+                 (mapv (fn [channel]
+                         (let [offset (+ row-base (* (+ (* row channels) channel)
+                                                     bytes-per-event))]
+                           [(or (bytes/byte-at buffer offset) 0)
+                            (or (bytes/byte-at buffer (+ offset 1)) 0)
+                            (or (bytes/byte-at buffer (+ offset 2)) 0)
+                            (or (bytes/byte-at buffer (+ offset 3)) 0)]))
+                       (range channels)))
+        fact (fn [[b0 b1 b2 b3]]
+               (let [period (+ (bit-shift-left (bit-and 0x0f b0) 8) b1)
+                     fxt (bit-and 0x0f b2)
+                     fxp (bit-and 0x0f b3)]
+                 {:out-of-range? (and (pos? period) (or (< period 108) (> period 907)))
+                  ;; `EFx`: the *high* nibble of the parameter is the F.
+                  :invert-loop? (and (= 0x0e fxt) (>= (long b3) 0xf0))
+                  :tempo (when (and (= 0x0f fxt) (>= (long b3) 0x20)) (long b3))
+                  :speed? (and (= 0x0f fxt) (< (long b3) 0x20))
+                  :non-noisetracker? (or (and (> fxt 0x06) (< fxt 0x0a))
+                                         (and (= 0x0e fxt) (> fxp 1)))}))
+        rows (mapv (fn [row]
+                     (let [facts (mapv fact (events row))]
+                       {:out-of-range? (boolean (some :out-of-range? facts))
+                        :invert-loop? (boolean (some :invert-loop? facts))
+                        :non-noisetracker? (boolean (some :non-noisetracker? facts))
+                        :samerow-fxx? (and (boolean (some :tempo facts))
+                                           (boolean (some :speed? facts)))
+                        :tempo (or (last (keep :tempo facts)) 0)}))
+                   (range rows-per-pattern))]
+    {:out-of-range? (boolean (some :out-of-range? rows))
+     :invert-loop? (boolean (some :invert-loop? rows))
+     :samerow-fxx? (boolean (some :samerow-fxx? rows))
+     ;; The *last* high `Fxx` in a pattern is the one the timing rule reads.
+     :tempo (reduce (fn [tempo row] (if (pos? (long (:tempo row))) (:tempo row) tempo))
+                    0 rows)
+     :tracker (if (and (= :probably-noisetracker tracker)
+                       (some :non-noisetracker? rows))
+                :unknown
+                tracker)}))
+
+(defn- scan-patterns
+  "Walk every pattern's raw events, settling as it goes which tracker the file
+  shows. The id is threaded because the evidence *changes* it — which is not a
+  simplification but the reference's own shape: `mod_load.c` scans and decodes
+  each pattern in one iteration, so a pattern whose effects give a suspected
+  Noisetracker away is decoded as a ProTracker's from there on.
+
+  `:pattern-trackers` is the id after each pattern's own scan — the id that
+  pattern is decoded with. The rest is the whole file's: whether any note is out
+  of range, whether any `EFx` appears, whether any row sets a speed and a tempo
+  together, and, per pattern, the last tempo it sets."
+  [buffer base pattern-count channels restart tracker detected?]
+  (loop [pattern 0
+         tracker tracker
+         out-of-range? false
+         invert-loop? false
+         samerow-fxx? false
+         pattern-tempo []
+         pattern-trackers []]
+    (if (>= pattern pattern-count)
+      {:tracker tracker
+       :pattern-trackers pattern-trackers
+       :pattern-tempo pattern-tempo
+       :out-of-range? out-of-range?
+       :invert-loop? invert-loop?
+       :samerow-fxx? samerow-fxx?
+       :high-fxx? (boolean (some pos? pattern-tempo))}
+      (let [facts (scan-pattern buffer base pattern channels tracker)
+            out-of-range? (or out-of-range? (:out-of-range? facts))
+            invert-loop? (or invert-loop? (:invert-loop? facts))
+            samerow-fxx? (or samerow-fxx? (:samerow-fxx? facts))
+            ;; The two adjustments `mod_load.c` makes after each pattern's scan.
+            tracker (cond
+                      out-of-range?
+                      (cond
+                        (and (= :unknown tracker) (= 0x7f (long restart))) :screamtracker3
+                        (contains? #{:protracker :noisetracker :probably-noisetracker
+                                     :soundtracker}
+                                   tracker)
+                        :unknown
+                        :else tracker)
+
+                      (and invert-loop? (not detected?)
+                           (contains? #{:noisetracker :probably-noisetracker} tracker))
+                      :protracker
+
+                      :else tracker)]
+        (recur (inc pattern) tracker out-of-range? invert-loop? samerow-fxx?
+               (conj pattern-tempo (:tempo facts))
+               (conj pattern-trackers tracker))))))
+
+(defn- settle-timing
+  "The VBlank/CIA rule at the end of `mod_load.c`. `QUIRK_NOBPM` says a module's
+  low `Fxx` sets *speed only*: its writer ran on the Amiga's vertical blank
+  rather than on a CIA timer, so the tempo parameter meant nothing.
+
+  A magic that *is* one of the two VBlank-only trackers — Noisetracker and
+  Soundtracker — says so outright, but only for a file whose magic did not claim
+  ProTracker, which is the pair this rule is enabled for at all. Otherwise three
+  shapes argue the other way: a row setting a speed and a tempo together, a
+  tempo anywhere but the last two orders (so it is not the add-silence-at-the-end
+  trick), and the exception inside that, `F7D`, which is what a VBlank module
+  edited to play under CIA timing ends with.
+
+  Returns `[tracker nobpm?]`."
+  [{:keys [orders song-length pattern-tempo]} scan timing? tracker]
+  (let [song-length (long song-length)
+        order-tempo (fn [index] (long (nth pattern-tempo (long (nth orders index 0)) 0)))]
+    (cond
+      (not timing?)
+      (if (contains? #{:noisetracker :soundtracker} tracker)
+        [tracker true]
+        [tracker false])
+
+      (:samerow-fxx? scan)
+      [(if (contains? #{:noisetracker :probably-noisetracker :soundtracker} tracker)
+         :unknown
+         tracker)
+       false]
+
+      (and (:high-fxx? scan) (>= song-length 8))
+      (let [threshold (- song-length 2)]
+        (if (some #(pos? (order-tempo %)) (range threshold))
+          [tracker false]
+          (loop [index (dec song-length)]
+            (if (< index threshold)
+              [tracker false]
+              (let [tempo (order-tempo index)]
+                (cond
+                  (zero? tempo) (recur (dec index))
+                  (= tempo 0x7d) [tracker false]
+                  :else [tracker true]))))))
+
+      :else [tracker false])))
+
+(defn- tracker-behaviour
+  "What the tracker `mod_load.c` settled on makes the player do.
+
+  The table is the loader's `switch`; the clauses after it are the surprising
+  part. An `EFx`-proven ProTracker and an OpenMPT are the only trackers whose
+  quirks are set there, Scream Tracker 3 is the only one played with S3M's, and
+  FastTracker's — an empty set — are given to *anything wider than four
+  channels* and to nothing else. That last clause is why a six-channel `6CHN`
+  whose details named no tracker at all is still played as FT2's, and why
+  `CD61`'s Octalyser is too; the flow modes are what the two Atari trackers keep
+  to themselves."
+  [tracker channels detected? out-of-range?]
+  (let [{:keys [name period flow-mode]} (get tracker-table tracker {:name "Unknown tracker"})
+        ft2? (or (contains? #{:fasttracker :fasttracker2 :taketracker :modsgrave} tracker)
+                 (> (long channels) 4))
+        ptk? (contains? #{:protracker :openmpt} tracker)
+        st3? (= :screamtracker3 tracker)
+        ;; A tracker the table does not mention keeps the period type every MOD
+        ;; starts with, and so do most of the ones it does.
+        period (cond
+                 ;; An out-of-range note demotes *every* Amiga tracker's period.
+                 out-of-range? :amiga
+                 ft2? :amiga
+                 :else (or period :modrng))]
+    {:name (or name "Unknown tracker")
+     :quirks (cond
+               ptk? #{:protracker}
+               st3? module/st3-quirks
+               ft2? module/ft2-quirks
+               :else #{})
+     :flags (if (= :modrng period) #{:amiga-mod-range} #{})
+     ;; A Scream Tracker 3 file is the one tracker the width clause does not
+     ;; override, because `mod_load.c` tests for it first.
+     :c4-rate (if (or st3? ft2?) module/ntsc-c4-rate module/pal-c4-rate)
+     :read-event-type (cond st3? :st3, ft2? :ft2, :else :mod)
+     ;; `FLOW_MODE_OCTALYSER` is chosen only when that magic named the writer.
+     :flow-mode (if (and (= :octalyser tracker) (not detected?))
+                  module/flow-generic
+                  (or flow-mode module/flow-generic))
+     :fullrep? ptk?}))
+
+(defn- flextrax-module?
+  "True when a module is longer than its own layout accounts for *and* carries
+  `FLEX` where the extra data would begin. FlexTrax is an Atari tracker that
+  writes plain MODs and appends its own effects there, and `mod_load.c` looks
+  for that trailer before it looks at any header detail."
+  [buffer pattern-count channels smp-size]
+  (let [offset (+ mod-header-size
+                  (* pattern-count channels rows-per-pattern bytes-per-event)
+                  smp-size)]
+    (and (< offset (bytes/byte-count buffer))
+         (= "FLEX" (bytes/string-at buffer offset 4)))))
+
+(defn- maybe-modsgrave?
+  "True when nothing in a MOD header rules out Mod's Grave, which writes an
+  `M.K.` signature over an eight-channel module. Only the size can tell (the
+  header says `M.K.`, which is four channels), so the check is written to be
+  wrong rarely: 669's `WOW` converter left every volume at 64 and every finetune
+  at 0, which a real ProTracker module's samples rarely all do, and it wrote a
+  zero restart byte."
+  [headers restart]
+  (and (zero? (long restart))
+       (every? (fn [header]
+                 (or (zero? (long (:words header)))
+                     (and (zero? (long (:finetune header)))
+                          (= 64 (long (:volume header))))))
+               headers)))
+
+(defn- pro-tracker-song?
+  "True when an `M.K.` file is exactly a header and its patterns, with no sample
+  data at all. That is ProTracker's own song mode: each instrument lives in a
+  file *beside* the module, and `mod_load.c` loads them from there. A parser
+  handed one buffer cannot go looking, so it keeps the headers — names, volumes,
+  finetunes — and reads no PCM, which is what the reference plays when the files
+  are missing too."
+  [buffer magic pattern-count channels]
+  (and (= "M.K." magic)
+       (= (bytes/byte-count buffer)
+          (+ mod-header-size
+             (* pattern-count channels rows-per-pattern bytes-per-event)))))
+
+(defn- mod-view
+  "`buffer` as this loader reads it.
+
+  A Software Visions DMF module stores its header — and its first pattern — with
+  every 16-bit word byte-swapped, which `mod_load.c` undoes in place. This
+  undoes it in a copy, because a parser's buffer belongs to its caller."
+  [buffer match]
+  (if (= ".M.K" (:magic match))
+    (let [flipped (bytes/flip-words! (bytes/copy buffer) 0 mod-header-size)
+          pattern-bytes (* rows-per-pattern bytes-per-event (:channels match))]
+      (when (<= (+ mod-header-size pattern-bytes) (bytes/byte-count flipped))
+        (bytes/flip-words! flipped mod-header-size
+                           (+ mod-header-size pattern-bytes)))
+      flipped)
+    buffer))
+
+(defn- identify
+  "The plan `parse-tracker` follows: the module's type, how each pattern's events
+  are decoded, and every loader fact the engine reads off the header.
+
+  `match` is what the magic announced; `header` is the header as a parser reads
+  it, with `:orders` the raw 128 bytes (the timing rule indexes patterns by
+  them). A Startrekker module is not `mod_load.c`'s to read at all — `flt_load`
+  chooses none of this — so it gets the fixed plan the DIARY records libxmp
+  being measured to use for `FLT8`."
+  [buffer {:keys [format magic tracker detected? channels]} header]
+  (if (= :flt format)
+    {:format :flt
+     :tracker :startrekker
+     :name (str "Startrekker " magic)
+     :magic magic
+     :channels channels
+     :quirks #{} :flags #{} :read-event-type :mod :c4-rate module/pal-c4-rate
+     :flow-mode module/flow-generic :fullrep? true :external-samples? false
+     :patterns (long (:patterns header))
+     :decodes (vec (repeat (long (:patterns header)) :noisetracker))}
+    (let [{:keys [headers restart patterns]} header
+          pattern-count (long patterns)
+          external-samples? (pro-tracker-song? buffer magic pattern-count channels)
+          smp-size (reduce + 0 (map (fn [header] (* 2 (long (:words header)))) headers))
+          openmpt? (boolean (some (fn [header] (>= (long (:words header)) 0x8000)) headers))
+          ;; Only a signature that claims ProTracker gets the timing rule, and
+          ;; an impossible sample takes it away again; `FLEX` does too.
+          timing? (and (= :protracker tracker) (not openmpt?))
+          tracker (if openmpt? :openmpt tracker)
+          detected? (or detected? openmpt?)
+          ;; ProTracker's song layout settles it outright, the way the loader's
+          ;; own size test does.
+          tracker (if external-samples? :protracker tracker)
+          detected? (or detected? external-samples?)
+          ;; The other two size tests, and only while nothing has settled it.
+          flextrax? (and (not detected?)
+                         (flextrax-module? buffer pattern-count channels smp-size))
+          wow? (and (not detected?)
+                    (not flextrax?)
+                    (= "M.K." magic)
+                    (maybe-modsgrave? headers restart)
+                    (= (+ mod-header-size
+                          (* pattern-count 8 rows-per-pattern bytes-per-event)
+                          smp-size)
+                       (bit-and (bytes/byte-count buffer) -2)))
+          tracker (cond flextrax? :flextrax, wow? :modsgrave, :else tracker)
+          detected? (or detected? flextrax? wow?)
+          channels (if wow? 8 channels)
+          timing? (if flextrax? false timing?)
+          ;; The header-detail search, only while nothing has settled it.
+          tracker (if detected?
+                    tracker
+                    (get-tracker-id headers channels restart pattern-count tracker))
+          scan (scan-patterns buffer (pattern-start tracker) pattern-count channels
+                              restart tracker detected?)
+          [tracker nobpm?] (settle-timing (assoc header :pattern-tempo (:pattern-tempo scan))
+                                          scan timing? (:tracker scan))
+          ;; An `EFx` and no out-of-range note is a ProTracker's, whatever the
+          ;; details said — but it is not what an OpenMPT is.
+          [tracker detected?] (if (and (:invert-loop? scan) (not detected?)
+                                       (not (:out-of-range? scan)))
+                                [(if (= :openmpt tracker) tracker :protracker) true]
+                                [tracker detected?])
+          behaviour (tracker-behaviour tracker channels detected? (:out-of-range? scan))
+          ;; `libxmp` applies its known-module table in the load epilogue, and a
+          ;; mode there *replaces* what the details decided (`XMP-T15`).
+          behaviour (if-let [mode (quirks/player-mode buffer)]
+                      (quirks/apply-mode
+                       behaviour
+                       (tracker-behaviour (quirks/mode-tracker mode) channels
+                                          detected? (:out-of-range? scan)))
+                      behaviour)]
+      {:format :mod
+       :tracker tracker
+       :name (str (:name behaviour)
+                  (if (contains? #{:modsgrave :software-visions} tracker)
+                    ""
+                    (str " " magic)))
+       :magic magic
+       :channels channels
+       :quirks (cond-> (:quirks behaviour) nobpm? (conj :no-bpm))
+       :flags (:flags behaviour)
+       :c4-rate (:c4-rate behaviour)
+       :read-event-type (:read-event-type behaviour)
+       :flow-mode (:flow-mode behaviour)
+       :fullrep? (:fullrep? behaviour)
+       :external-samples? external-samples?
+       :patterns pattern-count
+       ;; Which decoder each pattern uses: the id as of the end of its own scan.
+       :decodes (mapv (fn [tracker]
+                        (if (contains? #{:probably-noisetracker :noisetracker} tracker)
+                          :noisetracker
+                          :protracker))
+                      (:pattern-trackers scan))})))
+
+(defn- valid-pattern?
+  "`validate_pattern`: every event's first byte names a sample a MOD can hold,
+  which means its high nibble is 0 or 1. Only the four-channel layout is
+  checked, because that is what `mod_test` checks — it reads 1024 bytes per
+  pattern whatever the module claims to be."
+  [buffer pattern]
+  (let [base (+ mod-header-size (* pattern block-bytes))]
+    (every? (fn [event]
+              (<= (bit-shift-right
+                   (long (or (bytes/byte-at buffer (+ base (* event bytes-per-event))) 0))
+                   4)
+                  1))
+            (range (* rows-per-pattern 4)))))
+
+(defn- mod-recognized?
+  "`mod_test`: does this file claim to be a MOD, and is it a plausible one?
+
+  The claim is a magic from the table or a `##CH`/`#CHN` width signature. The
+  plausibility checks keep files that merely carry `M.K.` at 1080 from loading as
+  music — NoiseRunner and the other His Master's Noise formats do — and they are
+  refusals rather than repairs: an impossible finetune or volume in any sample
+  header, a size that is *exactly* the UNIC layout, or more than two patterns
+  whose first event byte names a sample above 31. A magic that names its writer
+  skips the last two."
+  [buffer context]
+  (when-let [match (magic-match buffer)]
+    (try
+      (let [view (mod-view buffer match)
+            headers (mapv (fn [index]
+                            (read-sample-header view (+ 20 (* index sample-header-size))
+                                                context))
+                          (range mod-sample-count))
+            smp-size (reduce + 0 (map (fn [header] (* 2 (long (:words header)))) headers))
+            sane? (every? (fn [header]
+                            (and (let [finetune (long (:finetune header))]
+                                   (or (zero? (bit-and 0xf0 finetune))
+                                       (= 0x20 finetune)))
+                                 (<= (long (:volume header)) 0x40)))
+                          headers)]
+        (and sane?
+             (or (:detected? match)
+                 (let [orders (vec (mapv (fn [index] (or (bytes/byte-at view (+ 952 index)) 0))
+                                         (range 128)))
+                       patterns (long (pattern-count orders match))
+                       size (bytes/byte-count view)
+                       pattern-bytes (* patterns block-bytes)]
+                   (and (not= (+ mod-header-size (* patterns 0x300) smp-size) size)
+                        (<= (+ mod-header-size pattern-bytes) size)
+                        (<= (count (remove (fn [pattern] (valid-pattern? view pattern))
+                                           (range patterns)))
+                            2))))))
+      (catch #?(:clj Exception :cljs :default) _ false))))
+
+(defn- flt-match
+  "What a Startrekker module's magic announces."
+  [buffer]
+  (when-let [magic (magic-at buffer)]
+    (when (contains? flt-magics magic)
+      {:format :flt
+       :magic magic
+       :tracker :startrekker
+       :detected? true
+       :channels (if (contains? #{"FLT8" "EXO8"} magic) 8 4)})))
+
+(defn- channel-pans
+  "The Amiga panning every MOD-family module is played with: channel `i` is hard
+  left or hard right in the pattern `L R R L`, repeating for wider modules.
+
+  This is `load_helpers.c`'s channel initialisation (`0x80 + (pan - 0x80) *
+  defpan / 100`, with the panning `(((i + 1) / 2) % 2) * 0xff` and the default
+  panning depth of 100), and no MOD loader ever overrides it — verified against
+  `libxmp` for the real modules with the `mode` probe in the DIARY, which is also
+  how the S3M and XM defaults were told apart from it (they are centre)."
+  [channels]
+  (mapv (fn [channel]
+          {:pan (* 0xff (mod (quot (+ channel 1) 2) 2)) :volume 64 :flags #{}})
+        (range channels)))
 
 (defn- parse-tracker
-  "The shared body of the MOD and Startrekker parsers."
-  [buffer descriptor context]
-  (let [title (bytes/string-at buffer 0 20)
+  "The body the MOD and Startrekker parsers share: read the header, let the
+  identification say what it means, then read the patterns and samples the way
+  it says."
+  [buffer match context]
+  (let [view (mod-view buffer match)
+        title (bytes/string-at view 0 20)
         headers (mapv (fn [index]
-                        (read-sample-header buffer (+ 20 (* index sample-header-size))
+                        (read-sample-header view (+ 20 (* index sample-header-size))
                                             context))
                       (range mod-sample-count))
-        song-length (bytes/byte! buffer 950 context)
-        restart (bytes/byte! buffer 951 context)
-        raw-orders (vec (mapv (fn [index] (bytes/byte! buffer (+ 952 index) context))
+        song-length (bytes/byte! view 950 context)
+        restart (bytes/byte! view 951 context)
+        raw-orders (vec (mapv (fn [index] (bytes/byte! view (+ 952 index) context))
                               (range 128)))
-        channels (:channels descriptor)
+        header {:headers headers
+                :orders raw-orders
+                :song-length (long song-length)
+                :restart (long restart)
+                :patterns (min max-patterns (pattern-count raw-orders match))}
+        descriptor (identify view match header)
+        channels (long (:channels descriptor))
         flt8? (and (= :flt (:format descriptor)) (> channels 4))
-        pattern-count (min max-patterns (pattern-count raw-orders descriptor))
         pattern-bytes (if flt8?
-                        (* pattern-count 2 block-bytes)
-                        (* pattern-count rows-per-pattern channels bytes-per-event))
-        _ (when (> (+ mod-header-size pattern-bytes) (bytes/byte-count buffer))
+                        (* (long (:patterns descriptor)) 2 block-bytes)
+                        (* (long (:patterns descriptor)) rows-per-pattern channels
+                           bytes-per-event))
+        start (pattern-start (:tracker match))
+        _ (when (> (+ start pattern-bytes) (bytes/byte-count view))
             (bytes/fail! context "pattern data ran past the end of the file"
                          {:xmp/error :truncated
-                          :patterns pattern-count
-                          :expected (+ mod-header-size pattern-bytes)
-                          :size (bytes/byte-count buffer)}))
-        decode (if (= :flt (:format descriptor))
-                 decode-noisetracker-event
-                 decode-protrakter-event)
-        patterns (read-patterns buffer mod-header-size pattern-count descriptor decode)
-        sample-offset (+ mod-header-size pattern-bytes)
+                          :patterns (:patterns descriptor)
+                          :expected (+ start pattern-bytes)
+                          :size (bytes/byte-count view)}))
+        decode (fn [kind]
+                 (if (= kind :noisetracker)
+                   decode-noisetracker-event
+                   decode-protrakter-event))
+        patterns (read-patterns view start (:patterns descriptor)
+                                descriptor (mapv decode (:decodes descriptor)))
+        sample-offset (+ start pattern-bytes)
         ;; The player walks `song-length` orders, so the table the model carries
         ;; is that prefix — an `FLT8` table first turned from blocks into
         ;; patterns, exactly as `libxmp` rewrites it (`flt_load.c`).
         orders (let [orders (if flt8? (mapv #(bit-shift-right % 1) raw-orders) raw-orders)]
                  (subvec orders 0 (min 128 (long song-length))))
-        [samples subinstruments] (read-samples
-                                  buffer sample-offset headers
-                                  (fn [_ header]
-                                    (let [length (* 2 (long (:words header)))
-                                          loop-start (* 2 (long (:loop-start header)))
-                                          loop-size (* 2 (long (:loop-size header)))
-                                          loop-end (min length (+ loop-start loop-size))
-                             ;; libxmp only calls a sample looped when the loop
-                             ;; is longer than one word and lies within the sample.
-                                          looped? (and (> (long (:loop-size header)) 1)
-                                                       (>= loop-end 4))]
-                                      {:length length
-                                       :loop-start loop-start
-                                       :loop-end (if looped? loop-end 0)
-                                       :volume (long (:volume header))
-                                       :finetune (finetune-value (:finetune header))
-                                       :flags (if looped? #{:loop} #{})})))]
+        [samples subinstruments]
+        (read-samples
+         view sample-offset headers
+         (fn [_ header]
+           (let [length (if (:external-samples? descriptor)
+                          0
+                          (* 2 (long (:words header))))
+                 loop-start (* 2 (long (:loop-start header)))
+                 loop-size (* 2 (long (:loop-size header)))
+                 loop-end (min length (+ loop-start loop-size))
+                 ;; libxmp only calls a sample looped when the loop is longer
+                 ;; than one word and lies within the sample.
+                 looped? (and (> (long (:loop-size header)) 1) (>= loop-end 4))
+                 ;; A ProTracker-origin sample whose loop starts at zero plays
+                 ;; its whole length once before it starts looping
+                 ;; (`SAMPLE_FLAG_FULLREP` becomes `XMP_SAMPLE_LOOP_FULL`).
+                 full? (and (:fullrep? descriptor) (zero? loop-start) (> length loop-end))]
+             {:length length
+              :loop-start loop-start
+              :loop-end (if looped? loop-end 0)
+              :volume (long (:volume header))
+              :finetune (finetune-value (:finetune header))
+              :flags (cond-> (if looped? #{:loop} #{})
+                       full? (conj :loop-full))})))]
     (module/module
      {:format (:format descriptor)
       :name title
-      :type (str (:tracker descriptor) " " (or (magic-at buffer) (name (:format descriptor))))
+      :type (:name descriptor)
       :channels channels
       :orders orders
-      ;; A restart byte is a position only when it is inside the song; 0x7f/0x78
-      ;; are sentinels, not positions.
+      ;; A restart byte is a position only when it is inside the song; 0x7f and
+      ;; 0x78 are sentinels, not positions.
       :restart (if (and (< (long restart) 0x7f)
+                        (not= 0x78 (long restart))
                         (< (long restart) (long song-length)))
-                 restart 0)
+                 restart
+                 0)
       :initial-speed 6
       :initial-bpm 125
       :global-volume 64
-      :flags (or (:flags descriptor) #{})
+      :flags (:flags descriptor)
       :quirks (:quirks descriptor)
-      ;; No MOD variant this parser reads selects a flow mode — the two that do
-      ;; upstream (Atari Octalyser and Digital Tracker) are formats it does not
-      ;; read — so every loop here is per-channel and no jump is delayed.
-      :flow-mode module/flow-generic
-      :read-event-type (read-event-type descriptor)
+      :flow-mode (:flow-mode descriptor)
+      :read-event-type (:read-event-type descriptor)
+      :c4-rate (:c4-rate descriptor)
+      :channel-defaults (channel-pans channels)
       :samples samples
       :instruments (module/instruments-for-samples samples subinstruments)
       :patterns patterns})))
 
 (defn parse-mod
-  "Parse a ProTracker/Noisetracker/FastTracker module whose magic announces it.
-  Throws when the magic is unknown or the body is truncated."
+  "Parse a MOD-family module whose magic announces it. Throws when the magic is
+  unknown or the body is truncated."
   [buffer]
-  (let [descriptor (magic-descriptor buffer)]
-    (when-not (and descriptor (= :mod (:format descriptor)))
+  (let [match (magic-match buffer)]
+    (when-not (and match (mod-recognized? buffer {:xmp/format :mod}))
       (bytes/fail! {:xmp/format :mod}
-                   "the file does not carry a MOD signature"
+                   "the file does not carry a MOD signature, or is not a module"
                    {:xmp/error :unsupported-format}))
-    (parse-tracker buffer descriptor {:xmp/format :mod})))
+    (parse-tracker buffer (assoc match :format :mod) {:xmp/format :mod})))
 
 (defn parse-flt
   "Parse a Startrekker `FLT4`/`FLT8` (or `EXO4`/`EXO8`) module."
   [buffer]
-  (let [descriptor (magic-descriptor buffer)]
-    (when-not (and descriptor (= :flt (:format descriptor)))
+  (let [match (flt-match buffer)]
+    (when-not match
       (bytes/fail! {:xmp/format :flt}
                    "the file does not carry a Startrekker signature"
                    {:xmp/error :unsupported-format}))
-    (parse-tracker buffer descriptor {:xmp/format :flt})))
+    (parse-tracker buffer match {:xmp/format :flt})))
 
 ;; ---------------------------------------------------------------------------
 ;; Ultimate Soundtracker (15 sample headers, no magic)
@@ -588,6 +1218,9 @@
       :quirks #{:no-bpm}
       :flow-mode module/flow-generic
       :read-event-type :mod
+      ;; Soundtracker is an Amiga tracker and `st_load.c` chooses no rate.
+      :c4-rate module/pal-c4-rate
+      :channel-defaults (channel-pans 4)
       :samples samples
       :instruments (module/instruments-for-samples samples subinstruments)
       :patterns patterns-models})))
@@ -599,11 +1232,14 @@
 (defn probe
   "The format `buffer` appears to be (`:mod`, `:flt` or `:st`), or nil.
 
-  A magic is conclusive; Soundtracker has none, so its heuristic header is tried
-  only after the magic fails."
+  A magic is conclusive for Startrekker; a MOD's is not — `mod_test` refuses
+  files that carry one at 1080 without being modules, so the header has to be
+  plausible too. Soundtracker has no magic at all, so its heuristic header is
+  tried last."
   [buffer]
   (cond
-    (magic-descriptor buffer) (:format (magic-descriptor buffer))
+    (flt-match buffer) :flt
+    (and (magic-match buffer) (mod-recognized? buffer {:xmp/format :mod})) :mod
     (st-module? buffer) :st
     :else nil))
 

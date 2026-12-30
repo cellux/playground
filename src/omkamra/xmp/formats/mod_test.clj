@@ -106,9 +106,10 @@
 
 (deftest a-module-wider-than-four-channels-reads-events-fasttrackers-way
   ;; `mod_load.c` gives FastTracker's own writers FT2's event reading, and so
-  ;; does any module wider than four channels whatever wrote it — which is what
-  ;; tells an eight-channel Startrekker `FLT8` from a four-channel `FLT4`, and a
-  ;; six-channel `M.K.` (Mod's Grave) from a four-channel one.
+  ;; does a `mod_load.c` module wider than four channels whatever wrote it —
+  ;; which is what tells a six-channel `M.K.` (Mod's Grave) from a four-channel
+  ;; one. It is *not* the channel count alone: Startrekker's `FLT8` is not
+  ;; `mod_load.c`'s to read at all, and `flt_load.c` chooses no reading for it.
   (let [parse-magic (fn [magic]
                       (mod/parse (fx/mod-file {:magic magic :orders [0] :len 1
                                                :patterns
@@ -116,7 +117,8 @@
                                                        0 [{:period 856 :ins 1}])]})))]
     (is (= :mod (:read-event-type (parse-magic "M.K."))))
     (is (= :mod (:read-event-type (parse-magic "FLT4"))))
-    (is (= :ft2 (:read-event-type (parse-magic "FLT8"))))
+    (is (= :mod (:read-event-type (parse-magic "FLT8")))
+        "eight Startrekker channels, still Amiga")
     (is (= :ft2 (:read-event-type (parse-magic "6CHN"))))
     (is (= :ft2 (:read-event-type (parse-magic "4CHN")))
         "a narrow magic of FastTracker's own is still FastTracker's reading")
@@ -189,6 +191,67 @@
   (is (= 61 (mod/period->note 428)))
   (is (= 84 (mod/period->note 113))))
 
+(deftest the-pitch-base-follows-the-tracker-not-the-channel-count
+  ;; `load_helpers.c` gives every module the Amiga PAL rate and `mod_load.c`
+  ;; overrides it for the trackers that came from the PC. Every value below is
+  ;; what `libxmp` reports for the same magic — the `mode` probe in the DIARY
+  ;; prints its own `c4rate` — and the Startrekker case is the one the channel
+  ;; count would get wrong, because `FLT8` has eight of them.
+  (let [rate-of (fn [magic]
+                  (:c4-rate (mod/parse (fx/mod-file {:magic magic :orders [0] :len 1
+                                                     :patterns [(empty-rows)]}))))]
+    (doseq [magic ["M.K." "M!K!" "N.T." "M&K!" "FLT4" "FLT8"]]
+      (testing magic
+        (is (= module/pal-c4-rate (rate-of magic)) "an Amiga tracker plays PAL")))
+    (is (= module/ntsc-c4-rate (rate-of "6CHN")))
+    (is (= module/ntsc-c4-rate (rate-of "12CH"))
+        "FastTracker's wide magics are the `mod_load.c` case that gets NTSC")
+    (testing "and a magic-less Soundtracker module is Amiga"
+      (is (= module/pal-c4-rate
+             (:c4-rate (mod/parse (fx/st-file {:len 1 :orders [0] :patterns [(empty-rows)]
+                                               :samples [{:data [1 2 3 4 5 6 7 8]}]}))))))))
+
+(deftest a-mod-family-sample-plays-at-the-rate-the-loader-had
+  ;; The module's `:c4-rate` is what the loader *reports*; what the mixer plays
+  ;; a sample at is the sample's own rate, and `mod_load.c` sets a MOD-family
+  ;; module's `m->c4rate` only at the very end of the load — so a wide `xCHN`
+  ;; module reports NTSC while every sample it holds plays PAL. Verified with
+  ;; the `mode` probe (DIARY), which prints the module's rate and the samples'.
+  (let [parse-of (fn [magic]
+                   (mod/parse (fx/mod-file {:magic magic :orders [0] :len 1
+                                            :patterns [(empty-rows)]
+                                            :samples [{:data (vec (repeat 16 1))}]})))]
+    (doseq [magic ["M.K." "FLT8" "6CHN" "12CH"]]
+      (testing magic
+        (let [module (parse-of magic)]
+          (is (seq (:samples module)) "the fixture has a sample")
+          (is (= [module/pal-c4-rate]
+                 (distinct (mapv :c2spd (:samples module))))
+              "whatever the module reports, its samples play at the PAL default"))))
+    (testing "and the two rates are not the same fact for a PC tracker"
+      (let [module (parse-of "6CHN")]
+        (is (= module/ntsc-c4-rate (:c4-rate module)))
+        (is (= module/pal-c4-rate (:c2spd (first (:samples module))))
+            "the module is NTSC while its sample is not")))))
+
+(deftest the-amiga-panning-is-the-module-s-own
+  ;; `load_helpers.c` initialises every channel to the pattern `L R R L` and no
+  ;; MOD loader overrides it, so it is a fact about the *file* — and one the
+  ;; engine cannot infer, since an S3M or an XM of the same width is centred.
+  ;; Verified channel for channel against `libxmp` with the `mode` probe.
+  (let [pans-of (fn [magic]
+                  (mapv :pan (:channel-defaults
+                              (mod/parse (fx/mod-file {:magic magic :orders [0] :len 1
+                                                       :patterns [(empty-rows)]})))))]
+    (is (= [0 255 255 0] (pans-of "M.K.")))
+    (is (= [0 255 255 0 0 255 255 0] (pans-of "FLT8")))
+    (testing "and a magic-less Soundtracker module has it too"
+      (is (= [0 255 255 0]
+             (mapv :pan (:channel-defaults
+                         (mod/parse (fx/st-file {:len 1 :orders [0]
+                                                 :patterns [(empty-rows)]
+                                                 :samples [{:data [1 2 3 4 5 6 7 8]}]})))))))))
+
 (deftest probe-identifies-the-family
   (is (= :mod (mod/probe (mod-fixture))))
   (is (= :flt (mod/probe (fx/mod-file {:magic "FLT4" :orders [0] :len 1
@@ -206,6 +269,12 @@
 
 (deftest a-truncated-module-is-refused
   ;; A valid magic, a valid header, and then no pattern data.
+  ;;
+  ;; It is refused as *unrecognized*, not as truncated: `mod_test` reads the
+  ;; first pattern to tell a module from a file that merely has `M.K.` at 1080,
+  ;; and a short read there means "not a MOD" (`/tmp/mode` reports `load -3` for
+  ;; exactly this file), so the load never reaches the reader that would have
+  ;; called the file truncated.
   (let [header (byte-array 1084)
         buffer (do (aset header 1080 (unchecked-byte (int \M)))
                    (aset header 1081 (unchecked-byte (int \.)))
@@ -216,7 +285,7 @@
                   (mod/parse buffer)
                   nil
                   (catch clojure.lang.ExceptionInfo e (ex-data e)))]
-    (is (= :truncated (:xmp/error failure)))))
+    (is (= :unsupported-format (:xmp/error failure)))))
 
 (deftest a-file-with-impossible-patterns-is-not-soundtracker
   ;; The header is plausible, but every event carries a period Soundtracker never
@@ -231,3 +300,234 @@
                   nil
                   (catch clojure.lang.ExceptionInfo e (ex-data e)))]
     (is (= :corrupt-pattern (:xmp/error failure)))))
+
+;; ---------------------------------------------------------------------------
+;; What wrote this file (D27, D28)
+;; ---------------------------------------------------------------------------
+
+(def ^:private detection-note-rows
+  "A row that triggers all four channels: a note in range, so nothing about it
+  counts against the file."
+  (assoc (empty-rows) 0 [{:period 428 :ins 1} {:period 428 :ins 1}
+                         {:period 428 :ins 1} {:period 428 :ins 1}]))
+
+(def ^:private detection-looped-sample
+  "One sample with a real loop, and thirty headers with empty ones — which is
+  what a real module's unused samples look like, and what several of the loader's
+  heuristics turn on."
+  {:name "s" :data (vec (repeat 32 1)) :volume 64 :loop-start 0 :loop-size 16})
+
+(defn- word-swapped
+  "Every 16-bit word's bytes exchanged, which is how a Software Visions DMF
+  module stores its header and first pattern."
+  [bytes]
+  (vec (mapcat (fn [index] [(nth bytes (inc index)) (nth bytes index)])
+               (range 0 (count bytes) 2))))
+
+(def ^:private detection-cases
+  "What `mod_load.c` makes of eighteen files that differ only in the details it
+  reads, with what `libxmp` reports for each — captured with
+  `.dev/xmp/ref/mode.c` (the DIARY records the command), so every number here is
+  the reference's, not this parser's.
+
+  `:quirks` and `:flow` are the masks the probe prints, and `:period` its
+  `period_type` (0 Amiga, 1 the MOD note range). The cases are chosen so that
+  each branch of the loader's search is reached at least once, including the
+  ones whose names are counter-intuitive: a `6CHN` is *Fast Tracker* to libxmp,
+  because the search falls through to a clause that asks only how wide the
+  module is, and an `M.K.` with an empty-loop sample is a ProTracker *clone*
+  unless an `EFx` outvotes it."
+  [{:name "an EFx-proven ProTracker"
+    :why "the invert loop is the strongest ProTracker signature there is"
+    :build #(fx/mod-file {:magic "M.K." :restart 0x7f :orders [0] :len 1
+                          :patterns [(assoc detection-note-rows 1
+                                            [{} {} {:fxt 0x0e :fxp 0xf0} {}])]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Protracker M.K." :c4-rate 8287 :period 1 :read-event 0 :channels 4
+               :quirks 0x04 :flow 0x00}}
+   {:name "a ProTracker clone"
+    :why "the restart byte says nothing and an instrument's loop is empty"
+    :build #(fx/mod-file {:magic "M.K." :restart 0x7f :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Protracker clone M.K." :c4-rate 8287 :period 0 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "a Noisetracker that said so"
+    :why "`N.T.` is a VBlank-only tracker, so its tempo parameter is a no-op"
+    :build #(fx/mod-file {:magic "N.T." :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Noisetracker N.T." :c4-rate 8287 :period 1 :read-event 0
+               :channels 4 :quirks 0x10000000 :flow 0x00}}
+   {:name "a probably-Noisetracker"
+    :why "0x78 is a restart only those two wrote, and ProTracker copies it"
+    :build #(fx/mod-file {:magic "M.K." :restart 0x78 :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Noisetracker M.K." :c4-rate 8287 :period 1 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "a restart byte under 0x7f"
+    :why "its samples' empty loops then fall through to the width clause"
+    :build #(fx/mod-file {:magic "M.K." :restart 0x10 :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Fast Tracker M.K." :c4-rate 8363 :period 0 :read-event 1
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "a restart that is a pattern number"
+    :why "Soundtracker's habit — and the same fall-through"
+    :build #(fx/mod-file {:magic "M.K." :restart 1 :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Fast Tracker M.K." :c4-rate 8363 :period 0 :read-event 1
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "a wide module looping where it began"
+    :why "0x7f with more than four channels is Scream Tracker 3's own habit"
+    :build #(fx/mod-file {:magic "8CHN" :restart 0x7f :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Scream Tracker 8CHN" :c4-rate 8363 :period 0 :read-event 2
+               :channels 8 :quirks 0x49000221 :flow 0x00}}
+   {:name "a TakeTracker"
+    :why "the signature names the writer, so the details are never asked"
+    :build #(fx/mod-file {:magic "TDZ4" :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Take Tracker TDZ4" :c4-rate 8363 :period 0 :read-event 1
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "an Octalyser"
+    :why "the one signature that also selects a flow mode"
+    :build #(fx/mod-file {:magic "CD81" :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Octalyser CD81" :c4-rate 8363 :period 0 :read-event 1
+               :channels 8 :quirks 0x00 :flow 0x1f0b}}
+   {:name "a Digital Tracker"
+    :why "the other one, and the only 4-channel file here that keeps the Amiga range"
+    :build #(fx/mod-file {:magic "FA04" :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Digital Tracker FA04" :c4-rate 8287 :period 1 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x1e43}}
+   {:name "a wide FastTracker signature"
+    :why "two digits and `CH` is the width and the writer both"
+    :build #(fx/mod-file {:magic "12CH" :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Fast Tracker 12CH" :c4-rate 8363 :period 0 :read-event 1
+               :channels 12 :quirks 0x00 :flow 0x00}}
+   {:name "a wide `6CHN`"
+    :why "the details name no tracker, and the width clause names one anyway"
+    :build #(fx/mod-file {:magic "6CHN" :orders [0] :len 1
+                          :patterns [detection-note-rows]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Fast Tracker 6CHN" :c4-rate 8363 :period 0 :read-event 1
+               :channels 6 :quirks 0x00 :flow 0x00}}
+   {:name "a note out of range"
+    :why "no Amiga tracker writes one, so every Amiga verdict is withdrawn"
+    :build #(fx/mod-file {:magic "M.K." :restart 0x7f :orders [0] :len 1
+                          :patterns [(assoc detection-note-rows 2 [{:period 1000 :ins 1}])]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Protracker clone M.K." :c4-rate 8287 :period 0 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "a tempo at the end of a long module"
+    :why "eight orders, a tempo in the second-to-last: the add-silence trick"
+    :build #(let [rows (assoc (empty-rows) 0 [{:period 428 :ins 1}])
+                  tempo (assoc (empty-rows) 0 [{:fxt 0x0f :fxp 0x40}])]
+              (fx/mod-file {:magic "M.K." :orders (vec (range 8)) :len 8
+                            :patterns (conj (vec (repeat 7 rows)) tempo)
+                            :samples [detection-looped-sample]}))
+    :expected {:type "Fast Tracker M.K." :c4-rate 8363 :period 0 :read-event 1
+               :channels 4 :quirks 0x10000000 :flow 0x00}}
+   {:name "a speed and a tempo on one row"
+    :why "that writer used both, so a suspected Noisetracker stops being one"
+    :build #(fx/mod-file {:magic "M.K." :restart 0x78 :orders [0] :len 1
+                          :patterns [(assoc detection-note-rows 3
+                                            [{:fxt 0x0f :fxp 0x03} {:fxt 0x0f :fxp 0x40}])]
+                          :samples [detection-looped-sample]})
+    :expected {:type "Unknown tracker M.K." :c4-rate 8287 :period 0 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "Mod's Grave"
+    :why "an eight-channel layout wearing an `M.K.` — only the size gives it away"
+    :build #(let [bytes (vec (fx/mod-file {:magic "8CHN" :orders [0] :len 1
+                                           :patterns [detection-note-rows]
+                                           :samples [detection-looped-sample]}))]
+              (byte-array (map unchecked-byte
+                               (assoc bytes 1080 (int \M) 1081 (int \.)
+                                      1082 (int \K) 1083 (int \.)))))
+    :expected {:type "Mod's Grave" :c4-rate 8363 :period 0 :read-event 1
+               :channels 8 :quirks 0x00 :flow 0x00}}
+   {:name "FlexTrax"
+    :why "a plain MOD with `FLEX` where its own effects begin"
+    :build #(byte-array (map unchecked-byte
+                             (into (vec (fx/mod-file {:magic "M.K." :orders [0] :len 1
+                                                      :patterns [detection-note-rows]
+                                                      :samples [detection-looped-sample]}))
+                                   (map int "FLEX"))))
+    :expected {:type "Flextrax M.K." :c4-rate 8287 :period 1 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x00}}
+   {:name "a Software Visions DMF"
+    :why "the whole header and first pattern are word-swapped, the magic is not"
+    :build #(let [bytes (vec (fx/mod-file {:magic "M.K." :orders [0] :len 1
+                                           :patterns [detection-note-rows]
+                                           :samples [detection-looped-sample]}))
+                  flipped (into (word-swapped (subvec bytes 0 1084))
+                                (into (word-swapped (subvec bytes 1084 2108))
+                                      (subvec bytes 2108)))]
+              (byte-array (map unchecked-byte
+                               (assoc flipped 1080 (int \.) 1081 (int \M)
+                                      1082 (int \.) 1083 (int \K)))))
+    :expected {:type "Software Visions DMF" :c4-rate 8287 :period 1 :read-event 0
+               :channels 4 :quirks 0x00 :flow 0x00}}])
+
+(defn- detection-facts
+  "The facts the reference probe prints, read out of a parsed module."
+  [module]
+  {:type (:type module)
+   :c4-rate (:c4-rate module)
+   :period (cond (contains? (:flags module) :linear-frequency) 2
+                 (contains? (:flags module) :amiga-mod-range) 1
+                 :else 0)
+   :read-event (case (:read-event-type module) :mod 0 :ft2 1 :st3 2 :it 3 :med 4)
+   :channels (:channels module)
+   :quirks (module/quirk-mask (:quirks module))
+   :flow (module/flow-mode-mask (:flow-mode module))})
+
+(deftest the-loader-reads-which-tracker-wrote-a-mod-out-of-its-header
+  ;; The magic alone is not the answer, and getting the answer wrong is audible:
+  ;; it decides the quirks, the C-4 rate, how events are read, whether an Amiga
+  ;; period is clamped to the MOD note range and two trackers' flow modes. Every
+  ;; expectation below is what `libxmp` reports for the same bytes.
+  (doseq [{:keys [name why build expected]} detection-cases]
+    (testing name
+      (let [buffer (build)
+            module (mod/parse buffer)
+            facts (detection-facts module)]
+        (is (= expected facts) (str name " — " why))))))
+
+(deftest a-protracker-sample-plays-out-its-tail-before-it-loops
+  ;; `mod_load.c` passes `SAMPLE_FLAG_FULLREP` for a ProTracker-origin sample
+  ;; whose loop starts at zero, and `sample.c` turns that into
+  ;; `XMP_SAMPLE_LOOP_FULL`: play to the sample's end once, *then* loop. This is
+  ;; the loader half — the flag — which is what a MOD's own bytes can decide; the
+  ;; mixer honouring it is P13c2's.
+  (let [sample {:name "s" :data (vec (repeat 64 1)) :volume 64 :loop-start 0 :loop-size 8}
+        rows (assoc (empty-rows) 0 [{:period 428 :ins 1}])
+        protracker (mod/parse
+                    (fx/mod-file {:magic "M.K." :restart 0x7f :orders [0] :len 1
+                                  :patterns [(assoc rows 1 [{} {} {:fxt 0x0e :fxp 0xf0} {}])]
+                                  :samples [sample]}))
+        clone (mod/parse
+               (fx/mod-file {:magic "M.K." :restart 0x7f :orders [0] :len 1
+                             :patterns [rows] :samples [sample]}))]
+    (is (contains? (:flags (first (:samples protracker))) :loop-full)
+        "a ProTracker sample whose loop is not the whole sample replays fully")
+    (is (not (contains? (:flags (first (:samples clone))) :loop-full))
+        "and a file the loader does not read as ProTracker's does not")))
+
+(deftest digital-tracker-has-four-extra-header-bytes
+  (doseq [magic ["FA04" "FA06" "FA08"]]
+    (let [m (mod/parse (fx/mod-file {:magic magic
+                                     :patterns [(assoc (empty-rows) 0 [{:period 428 :ins 1}])]
+                                     :samples [{:data [1 2 3 4] :volume 64}]}))]
+      (is (= [61 1] (take 2 (get-in m [:patterns 0 :tracks 0 0]))))
+      (is (= [256 512 768 1024] (vec (get-in m [:samples 0 :data])))))))

@@ -82,6 +82,8 @@
     (is (= 100 (:initial-bpm m)))
     (is (= 1 (:restart m)))
     (is (= 0x0104 (:tracker-version m)))
+    (is (= module/ntsc-c4-rate (:c4-rate m))
+        "FastTracker is a PC tracker: `xm_load.c` sets the NTSC rate")
     (is (module/valid? m)))
   (testing "a restart past the end of the song is not a restart"
     (is (= 0 (:restart (parse {:orders [0] :restart 9}))))))
@@ -259,11 +261,19 @@
                                               :data [0 0 0 0]}]}))
         pingpong (first (samples-of {:samples [{:length 4 :type 0x03
                                                 :loop-start 0 :loop-length 4
-                                                :data [0 0 0 0]}]}))]
+                                                :data [0 0 0 0]}]}))
+        ;; `libxmp` tests the forward and the ping-pong bit *independently*, so
+        ;; a ping-pong-only sample (type 2) is a loop — `bidi_sync.xm`'s second
+        ;; sample is one, and a test of the forward bit alone drops it.
+        pingpong-only (first (samples-of {:samples [{:length 4 :type 0x02
+                                                     :loop-start 0 :loop-length 4
+                                                     :data [0 0 0 0]}]}))]
     (is (= 1 (:loop-start looped)))
     (is (= 3 (:loop-end looped)))
     (is (= #{:loop} (:flags looped)))
-    (is (= #{:loop :loop-bidir} (:flags pingpong)))))
+    (is (= #{:loop :loop-bidir} (:flags pingpong)))
+    (is (= #{:loop :loop-bidir} (:flags pingpong-only)))
+    (is (= [0 4] [(:loop-start pingpong-only) (:loop-end pingpong-only)]))))
 
 (deftest a-loop-that-encloses-nothing-is-dropped
   (let [sample (first (samples-of {:samples [{:length 4 :type 0x01
@@ -423,3 +433,11 @@
   (is (= :xm (xm/probe (fx/xm-file {:orders [0] :patterns [nil]}))))
   (is (nil? (xm/probe (fx/s3m-file {:orders [0] :patterns [[]] :instruments []}))))
   (is (nil? (xm/probe (fx/->bytes (repeat 4 0))))))
+
+(deftest modplug-extensions-override-a-fasttracker-claim
+  (let [file (fx/xm-file {:orders [0] :tracker "FastTracker v2.00" :channels 8})
+        m (xm/parse (byte-array (concat file (map int "PNAM") [0 0 0 0])))]
+    (is (= "ModPlug Tracker 1.16 XM 1.04" (:type m)))
+    (is (= module/flow-mpt-116 (:flow-mode m)))
+    (is (= #{:ft2-env} (:quirks m)))
+    (is (= 36 (:master-volume m)))))
