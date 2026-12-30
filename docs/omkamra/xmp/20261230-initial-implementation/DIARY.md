@@ -393,22 +393,62 @@ never put them in the result. Each is now covered by an assertion.
 warnings (verified by adding the two requires temporarily and building the page,
 then reverting). `clj-kondo` and `cljfmt` are clean over `src/omkamra/xmp`.
 
+## 2026-12-30T19:30Z — P8 done (MOD / FLT / ST parser)
+
+The first real parser. `omkamra.xmp.bytes` (buffer reads, endianness, the
+`:xmp/error` envelope), `omkamra.xmp.formats.mod` (ProTracker/Noisetracker,
+Startrekker `FLT4`/`FLT8`, 15-sample Soundtracker), and
+`omkamra.xmp.tests.fixtures` (synthetic files assembled byte by byte).
+Conventions are `D14`.
+
+**The tests found the layout bugs, the real modules found the semantic one.**
+Writing the synthetic fixtures caught an off-by-one in `FLT8`'s second-block
+offset and a wrong Soundtracker period expectation. Then, with real modules from
+modland, every MOD/FLT file failed with “sample data ran past the end of the
+file”: **the MOD family keeps its 16-bit sample-header fields big-endian**
+(`libxmp`'s `readmem16b`), and I had read them little-endian — a 1700-word sample
+became 41990 words. After the fix, all seven real modules parse and their
+offsets account for the file size exactly (e.g. `pt-gandalf-grace.mod`: 1084 +
+13×1024 + 375302 = 389698 bytes). The same pass changed sample handling to
+**truncate** a sample that runs past EOF (libxmp does), while still refusing a
+file whose *pattern* data is missing.
+
+**What landed.** ProTracker/Noisetracker (`M.K.`, `M!K!`, `N.T.`, `M&K!`), the
+wide signatures (`xCHN`, `xxCH`, and `6CHN`/`8CHN`), Startrekker `FLT4`/`FLT8`
+(and `EXO4`/`EXO8`) with `FLT8`'s paired 4+4 blocks and halved order table, and
+Soundtracker's magic-less 600-byte heuristic header with pattern validation. The
+model's order table is the *played* prefix; a period becomes a note through one
+function; PCM is signed 8-bit scaled into the pool's `:i16`.
+
+**Real modules.** Seven from modland, kept in the gitignored `test-modules/`
+(ProTracker ×2, FastTracker/6CHN ×2, Startrekker FLT8, Soundtracker ×2);
+`omkamra.xmp.formats.real-modules-test` parses whatever is present and asserts a
+well-formed module, and reports (without failing) when the directory is absent.
+To refetch: `curl` from `https://modland.com/pub/modules/<Format>/<Author>/`.
+
+**Gate.** `(omkamra.xmp.tests/run-jvm)` → `33 tests, 210 assertions, 0 failures,
+0 errors` (including the seven real modules). The `.cljc` compiles into the
+`:omkamra.xmp` page build with 0 warnings (verified by temporarily requiring it
+and reading the served `omkamra.xmp.formats.mod.js`; it used `u16be`, so it was
+the current code). `clj-kondo` and `cljfmt` clean over `src/omkamra/xmp`.
+
 ## HANDOFF
 
-P0–P7 are complete: every `omkamra.dsp` extension (Ext 1–6) and the module model
-and packager. Next is **P8 — the MOD / FLT / ST parser**:
+P0–P8 are complete (all `omkamra.dsp` extensions, the module model and packager,
+and the MOD-family parser). Next is **P9 — the S3M parser**:
 
-1. `omkamra.xmp.formats.mod` (`.cljc`): Protracker `M.K.`/`M!K!`/`xCHN`/`xxCH`,
-   the `FLT4`/`FLT8` variant (`FLT8` interleaves two 4-channel patterns, so
-   `order[i] >> 1` picks the half), and 15-sample Soundtracker (no magic — apply
-   strict header/length/sample-size/period heuristics so a corrupt or random
-   file is refused, not misparsed). Produce `omkamra.xmp.module` maps; put PCM in
-   `short-array` (not a boxed vector).
-2. Committed synthetic fixtures plus clean rejections of corrupt/truncated files.
-   Verify `FLT8`'s order mapping explicitly.
-3. Add the namespace to `omkamra.xmp.tests/test-namespaces`; the gate is
-   `(omkamra.xmp.tests/run-jvm)` green.
+1. `omkamra.xmp.formats.s3m` (`.cljc`), following `libxmp/src/loaders/s3m_load.c`.
+   `SCRM` magic at offset 44; little-endian header (`ordnum`, `insnum`, `patnum`,
+   `flags`, `cwtv`, `ffi`, `is`, `it`); 32-byte sample headers and 80-byte
+   instrument headers; the packed pattern layout (a length word, then `row: u8`,
+   `channel: u8`, `note/ins/vol/cmd/inf: u8`, terminated by `0`); AdLib channels
+   (flags bit 7) skipped; the shared effect memory and volume column; default pan
+   and `C2SPD` tuning.
+2. Note that S3M sample data is **unsigned** 8-bit (`SAMPLE_FLAG_UNS` in
+   libxmp); convert it, unlike MOD. 16-bit samples are signed little-endian.
+3. Fixtures in `omkamra.xmp.tests.fixtures`, a synthetic test namespace, the
+   namespace added to `omkamra.xmp.tests/test-namespaces`, and a few real
+   modules dropped into `test-modules/`; the gate is `(omkamra.xmp.tests/run-jvm)`.
 
-Read `libxmp/src/loaders/{mod,flt,st}_load.c` for the exact period table and
-sample heuristics. Then P9–P19 (S3M, XM, IT parsers, scanner, engine, worklet
-host, UI). The rest of `PHASES.md` is unstarted.
+Then P10–P19 (XM, IT, scanner, engine, worklet host, UI). The rest of `PHASES.md`
+is unstarted.

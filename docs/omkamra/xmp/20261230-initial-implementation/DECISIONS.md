@@ -325,3 +325,65 @@ exactly its pattern's `rows` events (padded with `no-event`), a pattern always
 has exactly `channels` tracks, and a sample's `:length` is always its frame
 count. A parser may leave any of those short; `omkamra.xmp.module` completes
 them.
+
+## D14 — the MOD-family parser's conventions (P8)
+
+`omkamra.xmp.formats.mod` is the first parser. Its conventions become the family's,
+so they are fixed here.
+
+**Input and failure.** A parser takes one flat buffer of unsigned bytes (a
+`byte-array` on the JVM, a `Uint8Array` in a browser) and returns a
+`omkamra.xmp.module` map or throws — never a half-built module. The throw is an
+`ex-info` carrying `:xmp/error` (`:unsupported-format`, `:truncated`,
+`:corrupt-header`, `:corrupt-pattern`, `:corrupt-sample`) and `:xmp/format`.
+`omkamra.xmp.bytes` is the only place that reaches into the buffer.
+
+**Endianness is the format's, not the host's.** The MOD family keeps its 16-bit
+sample-header fields (`words`, `loop-start`, `loop-size`) **big-endian**, the way
+the Amiga wrote them (`libxmp`'s `readmem16b`); everything else in those files is
+byte-sized. Little-endian formats (S3M, XM, IT) will read their own fields
+little-endian. Getting this wrong does not fail loudly — it turns a 1700-word
+sample into a 41990-word one and a real module into a "truncated" error.
+
+**One event decode per tracker flavour.** An event is four bytes:
+`period = (b0 & 0x0f) << 8 | b1`, `sample = (b0 & 0xf0) | (b2 >> 4)`,
+`fxt = b2 & 0x0f`, `fxp = b3`. ProTracker drops effect `8x` (not a ProTracker
+effect); Noisetracker accepts only `0–6` and `A–D`/`F`. Both then resolve
+“effect with parameter 0 continues the last” (`libxmp_disable_continue_fx`) at
+load time, so the engine sees one spelling.
+
+**Notes are libxmp's.** `period->note(p) = round(12·log2(13696/p)) + 1`, and 0
+for no note; note 1 is C-0. It is the only place a period becomes a note, so a
+file's period and the engine's numbering cannot drift.
+
+**PCM is signed 16-bit.** MOD, FLT and ST sample data is signed 8-bit (unlike
+S3M's unsigned data), read up to the file's end and scaled by 256 into the pool's
+one element type. A sample that runs past EOF is **truncated**, not an error
+(libxmp does the same; the last sample of a real module is often short), and its
+loop shrinks with it — a loop that no longer encloses anything is dropped.
+Missing **pattern** data is still `:truncated`: that is structural damage.
+
+**An order table becomes the played sequence.** The model's `:orders` is the
+prefix the player walks, with `0xfe`/`0xff` markers kept where a format has them
+(S3M/IT). A MOD/ST table has no marker, so only the first `song-length` bytes are
+kept. An `FLT8` table counts 4-channel *blocks*, so each entry is halved before it
+is kept (`libxmp` rewrites the table the same way).
+
+**`FLT8` is paired, not wide.** A real 8-channel pattern is two 4-channel,
+64-row, row-major blocks — the first four channels, then the second four — and a
+pattern is `2 × 1024` bytes. This is the one place a MOD-family pattern is not
+`64 × channels × 4` bytes.
+
+**Soundtracker has no magic, so its numbers must add up.** Recognition is the
+heuristic header (`st_test`): a 600-byte header of 15 sample headers whose
+volume, finetune, size and loop bounds are in range, an order table of values
+below `0x80`, a song length of 1–128, and a file at least as long as the declared
+patterns and samples. The pattern contents are then checked too — every event's
+sample number must be 1–15 and its period one Soundtracker writes — with
+`st_test`'s small error budget, so a corrupt or unrelated file is refused rather
+than mis-parsed as music. Soundtracker sample data skips the bytes before the
+loop and keeps only the looped part.
+
+**Deliberately out of scope:** the Soundtracker subtype and its effect
+conversions, and Startrekker's AM-synth extras (a companion file the player has
+no concept of).

@@ -222,7 +222,7 @@ independent of any parser, plus the guard-frame padding rules.
 
 ---
 
-## P8 — MOD / FLT / ST parser
+## P8 — MOD / FLT / ST parser (done)
 
 **Goal.** Pure CLJS parsing of `M.K.`/`M!K!`/`xCHN`/`xxCH`, `FLT4`/`FLT8`
 (interleaved 4+4 pairs, `order[i] >> 1`), and 15-sample Soundtracker (strict

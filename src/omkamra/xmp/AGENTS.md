@@ -36,8 +36,18 @@ namespaces when necessary.
 - `omkamra.xmp.pack` — the flat `:i32`/`:i16` regions the playback kernel reads,
   with their field order, strides and the PCM pool's guard frames; also the
   accessors the pre-scanner and the tests read those regions back with.
-- `omkamra.xmp.tests` — the JVM test entrypoint (`run-jvm`).
+- `omkamra.xmp.bytes` — reading a file's bytes: unsigned reads, big/little
+  endian, name fields, and the `:xmp/error` failure envelope every parser throws.
+- `omkamra.xmp.formats.mod` — the MOD family (ProTracker/Noisetracker, Startrekker
+  `FLT4`/`FLT8`, 15-sample Soundtracker): `parse`, `probe`, and one function per
+  variant.
+- `omkamra.xmp.tests` — the JVM test entrypoint (`run-jvm`);
+  `omkamra.xmp.tests.fixtures` assembles synthetic files byte by byte for it.
 - `omkamra.xmp` — the browser page (ClojureScript), served at `/omkamra/xmp`.
+
+Real modules for a smoke check live in a gitignored `test-modules/` directory;
+`omkamra.xmp.formats.real-modules-test` parses whatever is there (see the DIARY
+for how to fetch some).
 
 ## Working here
 
@@ -46,4 +56,10 @@ namespaces when necessary.
   gate is that call.
 - `.cljc` namespaces are also compiled into the browser page build (`:omkamra.xmp`
   in `shadow-cljs.edn`); a ClojureScript-side change is only verified once the
-  page build compiles it (`R8`).
+  page build compiles it (`R8`). Since nothing requires the parsers yet, that
+  means temporarily requiring the namespace from `omkamra.xmp`, requesting
+  `/omkamra/xmp`, and checking the served `cljs-runtime` file, then reverting.
+- Parser conventions (big-endian 16-bit fields, period→note, how an order table
+  becomes the played sequence, sample truncation) are recorded in
+  `docs/omkamra/xmp/20261230-initial-implementation/DECISIONS.md` — read `D14`
+  before adding a parser.

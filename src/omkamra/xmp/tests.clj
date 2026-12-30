@@ -19,7 +19,10 @@
 (def test-namespaces
   "The JVM test namespaces, in the order they are run."
   '[omkamra.xmp.module-test
-    omkamra.xmp.pack-test])
+    omkamra.xmp.pack-test
+    omkamra.xmp.formats.mod-test
+    ;; Optional: asserts only when the gitignored `test-modules/` is present.
+    omkamra.xmp.formats.real-modules-test])
 
 (defn run-jvm
   "Run every JVM test namespace. Returns the `clojure.test` summary."
