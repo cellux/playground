@@ -21,6 +21,7 @@
   the linker only ever asks whether a symbol is one of them; a caller that needs
   the operators alone takes the difference against its own list of forms."
   (into '#{if let do set! while break continue buffer-load buffer-store
+           data-load data-store data-length
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
            get-field set-field! int->float float->int

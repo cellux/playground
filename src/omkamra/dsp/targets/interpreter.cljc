@@ -66,6 +66,9 @@
 
 #?(:clj (def ^:private float-array-class (Class/forName "[F")))
 #?(:clj (def ^:private double-array-class (Class/forName "[D")))
+#?(:clj (def ^:private int-array-class (Class/forName "[I")))
+#?(:clj (def ^:private short-array-class (Class/forName "[S")))
+#?(:clj (def ^:private byte-array-class (Class/forName "[B")))
 #?(:clj (def ^:private float-2d-array-class (Class/forName "[[F")))
 #?(:clj (def ^:private double-2d-array-class (Class/forName "[[D")))
 #?(:clj (def ^:private object-array-class (Class/forName "[Ljava.lang.Object;")))
@@ -129,6 +132,50 @@
             (alength ^doubles buffer)
             (alength ^floats buffer))
      :cljs (alength buffer)))
+
+(defn- data-array-length
+  [array]
+  #?(:clj (alength array)
+     :cljs (.-length array)))
+
+(defn- context-data
+  [context data-id]
+  (let [array (get (:data context) data-id)]
+    (when-not array
+      (throw (ex-info "unknown DSP data buffer"
+                      {:data-id data-id
+                       :data (vec (keys (:data context)))})))
+    array))
+
+(defn- data-element
+  "Read a data element as an exact number, masking the unsigned widths.
+
+  A `:u8`/`:u16` region may be backed by a signed array, so the read is masked
+  rather than trusted; the signed widths and the floats read as they are."
+  [array index element-type]
+  (let [raw (aget array (int index))]
+    (case element-type
+      :u8 (bit-and 0xff (long raw))
+      :u16 (bit-and 0xffff (long raw))
+      (:i8 :i16 :i32) (long raw)
+      (:f32 :f64) (double raw))))
+
+(defn- set-data-array!
+  "Store a value into a host-typed data array, dispatching on its JVM class."
+  [array index value element-type]
+  #?(:clj
+     (cond
+       (instance? byte-array-class array) (aset ^bytes array (int index) (byte value))
+       (instance? short-array-class array) (aset ^shorts array (int index) (short value))
+       (instance? int-array-class array) (aset ^ints array (int index) (int value))
+       (instance? float-array-class array) (aset ^floats array (int index) (float value))
+       (instance? double-array-class array) (aset ^doubles array (int index) (double value))
+       :else (throw (ex-info "unsupported DSP data array type"
+                             {:element-type element-type})))
+     :cljs
+     (aset array index (if (contains? #{:f32 :f64} element-type)
+                         value
+                         (bit-or value 0)))))
 
 ;; `(float x)` range-checks and throws on infinity, while the f32 contract is
 ;; IEEE-754, so narrowing uses `unchecked-float` on the JVM.
@@ -704,6 +751,17 @@
     :channel (:channel context)
     :buffer-load (let [[buffer index] (checked-buffer-index expression locals context)]
                    (buffer-value buffer index))
+    :data-length (logical-int
+                  (data-array-length (context-data context (:data-id expression))))
+    :data-load (let [array (context-data context (:data-id expression))
+                     index (logical-int
+                            (evaluate-expression (:index expression) locals context))
+                     length (data-array-length array)]
+                 (when (or (neg? index) (>= index length))
+                   (throw (ex-info "DSP data index is out of bounds"
+                                   {:data-id (:data-id expression)
+                                    :index index :length length})))
+                 (data-element array index (:element-type expression)))
     :call (evaluate-call expression locals context)
     ;; A record value (multi-output) is a map from leaf path to value, held in an
     ;; ordinary local; a projection reads one leaf.
@@ -813,6 +871,19 @@
                                                     locals context))]
                     (set-real! buffer index value)
                     nil)
+    :data-store (let [array (context-data context (:data-id statement))
+                      index (logical-int
+                             (evaluate-expression (:index statement) locals context))
+                      length (data-array-length array)]
+                  (when (or (neg? index) (>= index length))
+                    (throw (ex-info "DSP data index is out of bounds"
+                                    {:data-id (:data-id statement)
+                                     :index index :length length})))
+                  (set-data-array! array index
+                                   (evaluate-expression (:value statement)
+                                                        locals context)
+                                   (:element-type statement))
+                  nil)
     :state-store (do
                    (set-state-value! (:state context)
                                      (indexed-element-index statement locals context)
@@ -853,7 +924,7 @@
   callable does not pass it. `:controls` is a vector in process-signature
   order. This function is the reference implementation used by richer host
   adapters and by the browser conformance runner."
-  [ir {:keys [input output lanes shared frames controls state sample-rate]
+  [ir {:keys [input output lanes shared frames controls state sample-rate data]
        :or {controls [] sample-rate 0.0}}]
   (with-dsp-precision (precision! ir)
     (fn []
@@ -885,6 +956,7 @@
                       :frames frames
                       :sample-rate sample-rate
                       :state state
+                      :data data
                       :definitions (:definitions ir)}
                ;; Buffers resolve by id, so the lane and shared regions need
                ;; only to be present under their own names.
@@ -919,15 +991,23 @@
     :process
     (let [create-instance
           (fn []
-            (let [state (create-state ir)]
+            (let [state (create-state ir)
+                  ;; Host-uploaded external data (Ext 1). It is not instance
+                  ;; state, so `reset` never touches it; a per-call `:data`
+                  ;; context overrides the instance's own uploads.
+                  data (atom {})]
               {:state state
+               :data data
+               :set-data (fn [data-id array] (swap! data assoc data-id array))
                :reset #(reset-state! ir state)
                :destroy #(reset-state! ir state)
                :invoke (fn [input output frames & controls]
                          (process ir input output frames controls state))
                :invoke-context
                (fn [context]
-                 (process-context ir (assoc context :state state)))}))
+                 (process-context ir (assoc context
+                                            :state state
+                                            :data (or (:data context) @data))))}))
           instance (create-instance)]
       (merge base
              instance

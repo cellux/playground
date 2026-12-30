@@ -66,6 +66,7 @@
                   (update :element-index
                           rebase-expression renames substitutions base))
     :buffer-load (update expr :index rebase-expression renames substitutions base)
+    :data-load (update expr :index rebase-expression renames substitutions base)
     :call (cond-> (update expr :args
                           #(mapv (fn [a] (rebase-expression a renames substitutions base)) %))
             (some? (:state-base expr)) (update :state-base + base))
@@ -85,6 +86,9 @@
       :expression (update statement :value expr)
       :return (update statement :value expr)
       :buffer-store (update statement :value expr)
+      :data-store (-> statement
+                      (update :index expr)
+                      (update :value expr))
       :state-store (-> statement
                        (update :index + base)
                        (cond-> (:element-index statement)
@@ -156,6 +160,9 @@
     :buffer-load (let [index (inline-value (:index expr) definitions state)]
                    {:statements (:statements index)
                     :value (assoc expr :index (:value index))})
+    :data-load (let [index (inline-value (:index expr) definitions state)]
+                 {:statements (:statements index)
+                  :value (assoc expr :index (:value index))})
     {:statements [] :value expr}))
 
 (defn- inline-call
@@ -256,6 +263,11 @@
                 (conj (:statements value) (assoc statement :value (:value value))))
       :buffer-store (let [value (expr (:value statement))]
                       (conj (:statements value) (assoc statement :value (:value value))))
+      :data-store (let [index (expr (:index statement))
+                        value (expr (:value statement))]
+                    (conj (into (:statements index) (:statements value))
+                          (assoc statement :index (:value index)
+                                 :value (:value value))))
       :state-store (let [value (expr (:value statement))]
                      (conj (:statements value) (assoc statement :value (:value value))))
       :if (let [condition (expr (:condition statement))]

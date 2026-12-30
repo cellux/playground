@@ -1,0 +1,103 @@
+# Decisions
+
+This file records the design decisions that shape the implementation of
+milestones in [`PLAN.md`](PLAN.md).
+
+It is deliberately separate from [`PHASES.md`](PHASES.md) (ordered work) and
+[`DIARY.md`](DIARY.md) (append-only progress log):
+
+- A **phase** is finished and then never changes.
+- A **decision** stays in force and is referenced by several phases until it is
+  explicitly superseded.
+- `DIARY.md` records *that* a decision was resolved, not the decision itself.
+
+## Rules
+
+- Decisions are never deleted.
+- When a decision changes, mark the old one `superseded by Dn` and add a new
+  decision entry.
+
+## D1 — External data buffers are declared under `:process {:data …}`
+
+`omkamra.dsp` Ext 1 (P1) adds a fourth host-supplied region kind beside `:input`,
+`:output`, `:lanes`, and `:shared`: an **external typed data buffer**. It is
+declared per process:
+
+```clojure
+{:process {:data [{:name :pattern :type :u8}
+                  {:name :pcm     :type :i16 :access :read-write}]}}
+```
+
+Each entry is `{:name keyword, :type element-type, :access :read|:read-write}`
+(`:access` defaults to `:read`). Element types are `:i8 :u8 :i16 :u16 :i32 :f32
+:f64`. Length is supplied by the host at upload time and is **not** part of the
+descriptor or of `:state`, so it survives `reset!`.
+
+Rationale: data buffers are element-indexed and typed, unlike the frame-indexed
+float `:buffers`; keeping them a separate declaration keeps the audio-buffer
+machinery (channel strides, `:direction`, `memory.fill`) untouched.
+
+## D2 — The language forms are `data-load`, `data-store`, `data-length`
+
+They lower to the portable IR `:data-load`, `:data-store`, and `:data-length`.
+`data-load` yields `:int` for integer storage and `:float` for float storage;
+`data-store` requires the same; `data-length` yields `:int`. Writes require
+`:access :read-write`; reads require any access. Access and type are checked
+during lowering, where the declaration is known (as `state-load` is).
+
+`(data-length :id)` is a two-element list whose head is a symbol and whose
+argument is a keyword — the exact shape record field access uses — so it is
+recognized **before** field access in `lower-value`.
+
+## D3 — Bounds semantics: host-correct upload, body-visible length, interpreter checks
+
+A code-generating target emits no per-access bounds check: the hot loop pays
+nothing, and the host is responsible for uploading a region the definition's
+indices fit. A definition that cannot assume that guards itself with
+`data-length`. The **interpreter checks every access** and throws on an
+out-of-range index, because it is the oracle and a silent out-of-range read is
+the worst kind of green test. `:strict-safety?` additionally treats a
+non-constant data index as a dynamic-index warning, like a dynamic state index.
+
+## D4 — Ext 1 lands target by target; `:jvm` is deferred behind a capability
+
+P1a serves `:interpreter` only. `targets/capability.cljc` declares
+`{:interpreter {:data true} :jvm {:data false} :js {:data false} :wasm {:data
+false}}`, so a definition that declares data is refused on a target that cannot
+yet serve it (`:dsp/error :unsupported-capability`) rather than failing deep in a
+backend. P1b flips `:js`, P1c flips `:wasm`; `:jvm` stays gated until a JVM host
+is asked for (Ext 7 permits deferral only when gated cleanly).
+
+## D5 — The interpreter's upload API is `dsp/set-data!`; the JS shape is `setBuffer`
+
+`omkamra.dsp/set-data!` takes a process artifact or instance, a data id, and the
+host's typed array (a primitive array on the JVM, a typed array in a browser).
+It is instance-scoped, so two instances of one artifact play different modules,
+and `reset!` never touches it. A target that cannot serve data refuses
+`set-data!` rather than accepting it silently. The JavaScript kernel exposes the
+same operation as `kernel.setBuffer(id, typedArray)`, which is the name the plan
+uses; the Wasm runner copies the bytes into linear memory and writes the length.
+
+## D6 — data buffers declare a static `:capacity` until Ext 6
+
+Ext 1's regions are **statically sized**: `:process {:data …}` entries declare
+`:capacity` (element count), and the Wasm backend reserves a region of exactly
+that many elements. The length a body reads with `data-length` is *not* the
+descriptor capacity but the count the host actually uploaded, kept in a small
+i32 length table the host writes on upload — so `data-length` agrees with the
+interpreter's array length and with the JS kernel's array length, and the three
+targets stay comparable.
+
+Two consequences worth stating:
+
+- A host uploads at most `:capacity` elements; the length table records what it
+  uploaded, and the interpreter/JS see that same count. This is what makes a
+  shared fixture pass unchanged on all three targets.
+- The Wasm region sits **above** the static regions, starting at an 8-byte
+  aligned `:data-base` exposed in the ABI's `:memory`, and is **never touched by
+  `init`/`reset`'s `memory.fill`** — uploaded data survives a reset (`D1`).
+
+Ext 6 (P6) replaces the static bound with `memory.grow`: `:capacity` may then
+become optional, the host grows linear memory for a larger upload, and every
+typed-array view is refreshed when `memory.buffer` changes. Until then a
+`memory.grow` is not attempted and the region is sized once at compile time.

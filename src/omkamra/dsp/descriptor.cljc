@@ -168,6 +168,18 @@
    [:channels {:optional true} int?]
    [:type {:optional true} ValueType]])
 
+;; An external typed data region (Ext 1): host-uploaded, element-indexed, and
+;; separate from the frame-indexed audio buffers above. `:type` is the storage
+;; element type; `:access` says whether the body may store into it. `:capacity`
+;; is the element count the host uploads: a static bound until Ext 6 makes the
+;; Wasm region growable (D6).
+(def ^:private DataSource
+  [:map {:closed true}
+   [:name keyword?]
+   [:type [:enum :i8 :u8 :i16 :u16 :i32 :f32 :f64]]
+   [:capacity pos-int?]
+   [:access {:optional true} [:enum :read :read-write]]])
+
 (def ^:private Lifecycle
   [:map {:closed true}
    [:init {:optional true} boolean?]
@@ -184,6 +196,7 @@
    [:input-channels {:optional true} pos-int?]
    [:output-channels {:optional true} pos-int?]
    [:buffers {:optional true} [:vector BufferSource]]
+   [:data {:optional true} [:vector DataSource]]
    [:lifecycle {:optional true} Lifecycle]])
 
 ;; How a control is *bound* is a compile-time decision (N5/N7), not a DSP fact:
@@ -645,6 +658,11 @@
         (= op 'while) :void
         (= op 'buffer-load) :float
         (= op 'buffer-store) :void
+        ;; Indexed external data access is fully type-checked during portable IR
+        ;; lowering, where the declared element type and access mode are known.
+        (= op 'data-load) nil
+        (= op 'data-store) :void
+        (= op 'data-length) :int
         ;; Indexed aggregate-state operations are fully type-checked during
         ;; portable IR lowering, where the state size is available.
         (= op 'state-load) nil
@@ -766,6 +784,15 @@
                (normalize-initializer (:default control) type source
                                       (conj path :default)))))))
 
+(defn data-value-type
+  "The DSP value type an external data buffer's element reads and writes as.
+
+  Integer storage (`:i8`, `:u8`, `:i16`, `:u16`, `:i32`) is a DSP `:int`; float
+  storage (`:f32`, `:f64`) is a DSP `:float`. The storage *width* is the host's
+  business; the language has only the two numeric value types."
+  [element-type]
+  (if (contains? #{:f32 :f64} element-type) :float :int))
+
 (defn- normalize-buffer-name
   [name source path]
   (when (or (not (keyword? name))
@@ -773,6 +800,20 @@
     (fail "DSP process buffer names must be non-blank keywords"
           source path {:name name}))
   name)
+
+(defn- normalize-data
+  [data source]
+  (let [data (mapv (fn [entry index]
+                     {:name (normalize-buffer-name (:name entry) source
+                                                   [:process :data index :name])
+                      :type (:type entry)
+                      :capacity (:capacity entry)
+                      :access (or (:access entry) :read)})
+                   (or data []) (range))]
+    (when-not (= (count data) (count (set (map :name data))))
+      (fail "DSP process data buffer names must be unique"
+            source [:process :data] {:data data}))
+    data))
 
 (defn- normalize-buffers
   [buffers input-channels output-channels source input?]
@@ -873,7 +914,8 @@
                      (mapv :name (rest params))
                      (mapv :name params)))
         buffers (normalize-buffers (:buffers process) input-channels output-channels
-                                   source input?)]
+                                   source input?)
+        data (normalize-data (:data process) source)]
     (doseq [[key value] [[:channels channels]
                          [:input-channels input-channels]
                          [:output-channels output-channels]]]
@@ -932,6 +974,7 @@
                                (contains? process :output-channels)
                                (some? sample-width))
        :buffers buffers
+       :data data
        :lifecycle lifecycle})))
 
 (defn validate-options

@@ -35,16 +35,20 @@
   `:native`."
   {:interpreter {:entries #{:function :process}
                  :calls? false
-                 :float->int #{:saturating}}
+                 :float->int #{:saturating}
+                 :data true}
    :jvm {:entries #{:function :process}
          :calls? true
-         :float->int #{:saturating :native}}
+         :float->int #{:saturating :native}
+         :data false}
    :js {:entries #{:function :process}
         :calls? true
-        :float->int #{:saturating :native}}
+        :float->int #{:saturating :native}
+        :data true}
    :wasm {:entries #{:process}
           :calls? true
           :float->int #{:saturating :native}
+          :data true
           :wasm-math {:f32 #{:polynomial :table}
                       :f64 #{:polynomial}}}})
 
@@ -84,18 +88,21 @@
          ", not " requested)
 
     :float->int
-    (str "it serves :float->int " (served-names supported) ", not " requested)))
+    (str "it serves :float->int " (served-names supported) ", not " requested)
+
+    :data
+    "it does not yet serve external typed data buffers"))
 
 (defn problems
   "Unsupported requests for `target`, as data.
 
   Takes effective options, and returns one map per unsupported capability so a
   caller can report all of them at once rather than one compile at a time."
-  [{:keys [target entry precision] :as options}]
+  [{:keys [target entry precision data?] :as options}]
   ;; The target's declarations and the caller's requests need distinct names.
   ;; Binding both to `checks` would compare the table against itself and make
   ;; the check quietly unreachable.
-  (let [{:keys [entries wasm-math float->int]} (targets target)
+  (let [{:keys [entries wasm-math float->int data]} (targets target)
         requested-wasm-math (:wasm-math options)
         requested-float->int (:float->int options)
         wasm-math-at (get wasm-math precision)]
@@ -117,7 +124,13 @@
       (and requested-float->int
            (not (contains? (or float->int #{}) requested-float->int)))
       (conj {:capability :float->int :requested requested-float->int
-             :supported (or float->int #{})}))))
+             :supported (or float->int #{})})
+
+      ;; A definition that declares external data buffers (Ext 1) needs a target
+      ;; that can serve them; requesting one on a target that cannot is refused
+      ;; here rather than deep inside a backend.
+      (and data? (not data))
+      (conj {:capability :data :requested true :supported false}))))
 
 (defn describe
   "One sentence naming every unsupported request and what the target serves."

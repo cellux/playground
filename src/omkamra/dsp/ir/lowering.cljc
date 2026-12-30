@@ -961,6 +961,73 @@
                    :value (:value value)
                    :effects #{:write-memory}}]))))))
 
+(defn- data-descriptor
+  "The declared external data buffer `data-id` names, or fail."
+  [form env data-id]
+  (let [data (get-in env [:data data-id])]
+    (when-not data
+      (fail "DSP data access refers to an unknown data buffer"
+            {:form form :data-id data-id
+             :data (vec (sort (keys (:data env))))}))
+    data))
+
+(defn- lower-data-index
+  "Lower a data buffer's element index to a checked `:int` expression."
+  [form index-form env]
+  (let [index (lower-value index-form env)]
+    (expect-type! :int (:value index) form)
+    index))
+
+(defn- lower-data-load
+  "`(data-load <id> <index>)`: an element of a host-uploaded typed region."
+  [form env]
+  (let [[_ data-id index-form] form
+        data (data-descriptor form env data-id)]
+    (when-not (contains? #{:read :read-write} (:access data))
+      (fail "DSP data buffer is not readable"
+            {:form form :data-id data-id :access (:access data)}))
+    (let [index (lower-data-index form index-form env)]
+      (combine-fragments
+       [index]
+       {:op :data-load
+        :data-id data-id
+        :element-type (:type data)
+        :type (descriptor/data-value-type (:type data))
+        :index (:value index)
+        :effects #{:read-memory}}))))
+
+(defn- lower-data-store
+  "`(data-store <id> <index> <value>)`: write an element of a read-write region."
+  [form env]
+  (let [[_ data-id index-form value-form] form
+        data (data-descriptor form env data-id)]
+    (when-not (= :read-write (:access data))
+      (fail "DSP data buffer is not writable"
+            {:form form :data-id data-id :access (:access data)}))
+    (let [index (lower-data-index form index-form env)
+          value (lower-value value-form env)]
+      (expect-type! (descriptor/data-value-type (:type data)) (:value value) form)
+      (void-fragment
+       (concat (:statements index)
+               (:statements value)
+               [{:op :data-store
+                 :data-id data-id
+                 :element-type (:type data)
+                 :type (descriptor/data-value-type (:type data))
+                 :index (:value index)
+                 :value (:value value)
+                 :effects #{:write-memory}}])))))
+
+(defn- lower-data-length
+  "`(data-length <id>)`: the host-supplied element count, as an `:int`."
+  [form env]
+  (let [[_ data-id] form]
+    (data-descriptor form env data-id)
+    (fragment {:op :data-length
+               :data-id data-id
+               :type :int
+               :effects #{:read-memory}})))
+
 (defn- resolve-with-buffers
   "Resolve a `with-buffers` form against the linked modules.
 
@@ -1817,6 +1884,10 @@
     (seq? form)
     (let [op (first form)]
       (cond
+        ;; `(data-length :id)` is a two-element list whose head is a symbol and
+        ;; whose argument is a keyword, exactly the shape `field-access` reads
+        ;; as `(<record> :field)`. The language form wins over record access.
+        (= 'data-length op) (lower-data-length form env)
         (field-access form)
         (let [[record-name path] (field-access form)]
           (lower-field-read form env record-name path))
@@ -1831,6 +1902,8 @@
         (= 'buffer-load op) (lower-buffer-load form env)
         (= 'with-buffers op) (lower-with-buffers form env)
         (= 'buffer-store op) (lower-buffer-store form env)
+        (= 'data-load op) (lower-data-load form env)
+        (= 'data-store op) (lower-data-store form env)
         (= 'state-load op) (lower-state-load form env)
         (= 'state-store op) (lower-state-store form env)
         (= 'store-special op) (lower-store-special form env)
@@ -3137,6 +3210,7 @@
                      (update :control-bindings
                              descriptor/normalize-control-bindings)))
          process (:process definition)
+         data (vec (:data process))
          _ (normalized-definition! definition)
          ;; Count each audio width from the body when the caller did not declare
          ;; it: one more than the highest channel that direction's accesses name,
@@ -3204,9 +3278,10 @@
          ;; then local-array scratch. Partition sizes are static, so scratch
          ;; starts after the whole state region.
          total-state (get (module-state-sizes definitions order true) entry-id)
-         env (environment bindings (signatures definitions) (or options {})
-                          (into {} (map (juxt :id identity) buffers))
-                          modules)
+         env (assoc (environment bindings (signatures definitions) (or options {})
+                                 (into {} (map (juxt :id identity) buffers))
+                                 modules)
+                    :data (into {} (map (juxt :name identity)) data))
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
          _ (reset! (:scratch env) {:next total-state :entries []})
@@ -3308,6 +3383,7 @@
              :input-channels input-channels
              :output-channels channels
              :buffers buffers
+             :data data
              :memory memory
              :diagnostics diagnostics
              :frames frames

@@ -364,7 +364,8 @@
      (defalias invoke instance/invoke)
      (defalias process! instance/process!)
      (defalias initialize! instance/initialize!)
-     (defalias reset! instance/reset!))
+     (defalias reset! instance/reset!)
+     (defalias set-data! instance/set-data!))
    :cljs
    (do
      (def dump debug/dump)
@@ -374,4 +375,5 @@
      (def invoke instance/invoke)
      (def process! instance/process!)
      (def initialize! instance/initialize!)
-     (def reset! instance/reset!)))
+     (def reset! instance/reset!)
+     (def set-data! instance/set-data!)))

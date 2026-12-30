@@ -101,4 +101,15 @@
    :asset-path "/omkamra/piano_trainer"
    :modules
    {:main
-    {:init-fn omkamra.piano-trainer/init}}}}}
+    {:init-fn omkamra.piano-trainer/init}}}
+
+  ;; The tracker module player page, served by omkamra.dev.on-demand-http at
+  ;; /omkamra/xmp. The build ID must equal the page namespace so
+  ;; on-demand-http resolves the route to `omkamra.xmp/init`.
+  :omkamra.xmp
+  {:target :browser
+   :output-dir ".dev/cljs/omkamra/xmp"
+   :asset-path "/omkamra/xmp"
+   :modules
+   {:main
+    {:init-fn omkamra.xmp/init}}}}}

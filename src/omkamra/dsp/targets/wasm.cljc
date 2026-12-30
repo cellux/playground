@@ -11,6 +11,10 @@
 (def ^:private table-stride-bytes 4)
 (def ^:dynamic *precision* nil)
 (def ^:dynamic *state-layout* nil)
+(def ^:dynamic *data-layout*
+  "The module's external typed data regions (Ext 1): id to
+  `{:offset :element-bytes :capacity :type :length-offset}`."
+  nil)
 (def ^:dynamic *wasm-math* :polynomial)
 (def ^:dynamic *float->int*
   "The narrowing policy: `:saturating` (default) emits the non-trapping
@@ -147,6 +151,37 @@
           {:next start :entries {}}
           states))
 
+(defn- data-element-bytes
+  [element-type]
+  (case element-type
+    (:i8 :u8) 1
+    (:i16 :u16) 2
+    (:i32 :f32) 4
+    :f64 8))
+
+(defn- data-memory-layout
+  "Lay out the external typed data regions (Ext 1, D6), each at its own element
+  alignment, each with an i32 length slot in the table at `lengths-offset`.
+
+  A static region until Ext 6 makes it growable: `:capacity` is the element
+  count the descriptor declares, and the region is exactly that many elements."
+  [data start lengths-offset]
+  (reduce (fn [{:keys [next entries]} entry]
+            (let [element-bytes (data-element-bytes (:type entry))
+                  offset (align next element-bytes)
+                  capacity (long (:capacity entry))
+                  index (count entries)]
+              {:next (+ offset (* capacity element-bytes))
+               :entries (assoc entries (:name entry)
+                               {:offset offset
+                                :element-bytes element-bytes
+                                :bytes (* capacity element-bytes)
+                                :capacity capacity
+                                :type (:type entry)
+                                :length-offset (+ lengths-offset (* 4 index))})}))
+          {:next start :entries {}}
+          data))
+
 (defn- definition-layout
   "The layout of one definition's own state, addressed from its partition base.
 
@@ -279,7 +314,19 @@
         table? (table-active?)
         table-offset (align (:next scratch-layout) table-stride-bytes)
         table-bytes (if table? (* (inc table-entry-count) table-stride-bytes) 0)
-        required-bytes (+ table-offset table-bytes)
+        static-bytes (+ table-offset table-bytes)
+        ;; External typed data regions (Ext 1, D6). The i32 length table comes
+        ;; first -- one slot per region, written by the host on upload so that a
+        ;; `data-length` read matches the interpreter's array length -- then each
+        ;; region at its own element alignment. Static until Ext 6 grows it.
+        data-count (count (:data ir))
+        data-start (align static-bytes 8)
+        lengths-offset data-start
+        lengths-bytes (* 4 data-count)
+        data-entries-start (align (+ lengths-offset lengths-bytes) 8)
+        data-layout (data-memory-layout (:data ir) data-entries-start lengths-offset)
+        data-end (:next data-layout)
+        required-bytes (if (pos? data-count) data-end static-bytes)
         ;; Every region states what it is and what a host may do with it. The
         ;; alignment is a promise the layout has to keep, which is why the assembled
         ;; layout is validated below rather than trusted.
@@ -301,6 +348,8 @@
          :initial-pages (max 1 (long (numbers/ceil-div required-bytes
                                                        page-size)))
          :state-layout (merge (:entries state-layout) (:entries scratch-layout))
+         :data-layout (:entries data-layout)
+         :data-base (when (pos? data-count) data-start)
          :regions
          {:input (region :input {:offset 0
                                  :channels input-channels
@@ -329,6 +378,12 @@
                                  :read-only true
                                  :bytes table-bytes
                                  :entry-count table-entry-count})
+          ;; The data region is byte-packed and host-written, so its alignment
+          ;; promise is one byte rather than the block's float width.
+          :data (assoc (region :data {:offset data-start
+                                      :bytes (- data-end data-start)
+                                      :count data-count})
+                       :alignment 1)
           :controls {:storage :parameters
                      :count (count (:controls ir))}}}]
     (validate-memory-layout! layout)))
@@ -369,6 +424,60 @@
                       (wat-form "i32.mul" (emit-channel (:channel operation))
                                 (wat-form "i32.const" (channel-stride-bytes))))
             (emit-index (:index operation))))
+
+(defn- data-entry
+  [operation]
+  (or (get *data-layout* (:data-id operation))
+      (throw (ex-info "Wasm data operation refers to an unknown data buffer"
+                      {:data-id (:data-id operation)
+                       :data (vec (keys *data-layout*))}))))
+
+(defn- emit-data-address
+  [operation]
+  (let [entry (data-entry operation)]
+    (wat-form "i32.add"
+              (wat-form "i32.const" (:offset entry))
+              (wat-form "i32.mul" (emit-expression (:index operation))
+                        (wat-form "i32.const" (:element-bytes entry))))))
+
+(defn- emit-data-load
+  "Load one external data element, converting between its storage float width
+  and the kernel's when they differ (an `:f64` region in an `:f32` kernel)."
+  [expression]
+  (let [address (emit-data-address expression)]
+    (case (:element-type expression)
+      :f32 (if (f64?)
+             (wat-form "f64.promote_f32" (wat-form "f32.load" address))
+             (wat-form "f32.load" address))
+      :f64 (if (f64?)
+             (wat-form "f64.load" address)
+             (wat-form "f32.demote_f64" (wat-form "f64.load" address)))
+      :i8 (wat-form "i32.load8_s" address)
+      :u8 (wat-form "i32.load8_u" address)
+      :i16 (wat-form "i32.load16_s" address)
+      :u16 (wat-form "i32.load16_u" address)
+      :i32 (wat-form "i32.load" address))))
+
+(defn- emit-data-store
+  [statement]
+  (let [address (emit-data-address statement)
+        value (emit-expression (:value statement))]
+    (case (:element-type statement)
+      :f32 (if (f64?)
+             (wat-form "f32.store" address (wat-form "f32.demote_f64" value))
+             (wat-form "f32.store" address value))
+      :f64 (if (f64?)
+             (wat-form "f64.store" address value)
+             (wat-form "f64.store" address (wat-form "f64.promote_f32" value)))
+      (:i8 :u8) (wat-form "i32.store8" address value)
+      (:i16 :u16) (wat-form "i32.store16" address value)
+      :i32 (wat-form "i32.store" address value))))
+
+(defn- emit-data-length
+  [expression]
+  (wat-form "i32.load"
+            (wat-form "i32.const"
+                      (:length-offset (data-entry expression)))))
 
 (defn- wasm-type
   [type]
@@ -468,6 +577,8 @@
                           (emit-expression (:offset expression)))
     :buffer-load (wat-form (str (float-type) ".load")
                            (emit-buffer-address expression))
+    :data-load (emit-data-load expression)
+    :data-length (emit-data-length expression)
     :binary (if (and (= :int (:type expression)) (= :/ (:operator expression)))
               (emit-guarded-int-div (emit-expression (:left expression))
                                     (emit-expression (:right expression)))
@@ -1297,6 +1408,7 @@
      :buffer-store (wat-form (str (float-type) ".store")
                              (emit-buffer-address statement)
                              (emit-expression (:value statement)))
+     :data-store (emit-data-store statement)
      (:state-store :array-store) (wat-form (str (wasm-type (:type statement)) ".store")
                                            (emit-state-address statement)
                                            (emit-expression (:value statement)))
@@ -1621,6 +1733,7 @@
         definitions (:definitions ir)
         table (callee-table definitions)]
     (binding [*state-layout* (:state-layout memory)
+              *data-layout* (:data-layout memory)
               ;; The layout's capacity, so a buffer access and the region it
               ;; addresses cannot disagree (P12).
               *frame-capacity* (:frame-capacity memory)

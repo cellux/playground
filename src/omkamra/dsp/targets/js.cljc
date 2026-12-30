@@ -140,6 +140,13 @@
                              (:channel expression))
                   :per-channel? (:per-channel? expression)
                   :index (lower-expression (:index expression))}
+    :data-load {:op :data-load
+                :data-id (name (:data-id expression))
+                :type (:type expression)
+                :index (lower-expression (:index expression))}
+    :data-length {:op :data-length
+                  :data-id (name (:data-id expression))
+                  :type :int}
     :binary {:op :binary :operator (:operator expression) :type (:type expression)
              :left (lower-expression (:left expression))
              :right (lower-expression (:right expression))}
@@ -189,6 +196,11 @@
                    :per-channel? (:per-channel? statement)
                    :index (lower-expression (:index statement))
                    :value (lower-expression (:value statement))}
+    :data-store {:op :data-store
+                 :data-id (name (:data-id statement))
+                 :type (:type statement)
+                 :index (lower-expression (:index statement))
+                 :value (lower-expression (:value statement))}
     (:state-store :array-store)
     (cond-> {:op (if (= :array-store (:op statement)) :array-store :state-store)
              :index (:index statement)
@@ -251,6 +263,8 @@
 ;; `process` are the ABI's, and are the one place Squint's mangling is invisible
 ;; to the host.
 (def ^:private state-arena '__dsp_state)
+(def ^:private data-name '__dsp_data)
+(def ^:private set-buffer-name '__dsp_set_buffer)
 (def ^:private frame-counter 'frame)
 (def ^:private init-name '__dsp_init)
 (def ^:private reset-name '__dsp_reset)
@@ -450,6 +464,15 @@
     :buffer-load (coerce-form :float
                               (list 'aget (buffer-form expression)
                                     (expression-form (:index expression))))
+    ;; An external data region is a host-uploaded typed array in the kernel's
+    ;; `data` object, keyed by the region's name; the element type is the array's
+    ;; own, so a `:u8` region is a `Uint8Array` and needs no mask here.
+    :data-load (coerce-form (:type expression)
+                            (list 'aget (list 'aget data-name (:data-id expression))
+                                  (expression-form (:index expression))))
+    :data-length (coerce-form :int
+                              (list 'js* "(~{}).length"
+                                    (list 'aget data-name (:data-id expression))))
     :binary (let [left (expression-form (:left expression))
                   right (expression-form (:right expression))
                   operator (:operator expression)]
@@ -553,6 +576,9 @@
      :buffer-store (list 'aset (buffer-form statement)
                          (expression-form (:index statement))
                          (coerce-form :float (expression-form (:value statement))))
+     :data-store (list 'aset (list 'aget data-name (:data-id statement))
+                       (expression-form (:index statement))
+                       (coerce-form (:type statement) (expression-form (:value statement))))
      (:state-store :array-store)
      (list 'aset state-arena (index-form statement)
            (coerce-form (:type statement) (expression-form (:value statement))))
@@ -732,7 +758,11 @@
                                           (list i32-helper
                                                 (list '+ frame-counter 1)))]))))))]
     (list 'defn (with-meta 'createKernel {:export true}) []
-          (list 'let [state-arena (arena-form js-ir)]
+          (list 'let [state-arena (arena-form js-ir)
+                      ;; External typed data regions (Ext 1), host-uploaded through
+                      ;; `setBuffer` after creation: a plain object keyed by the
+                      ;; region name, each value the host's typed array.
+                      data-name (list 'js* "({})")]
                 (list 'letfn (into [(list init-name [] (cons 'do (init-forms js-ir)))
                                     (list reset-name [] (list init-name))
                                     ;; `destroy` is the release half of the lifecycle
@@ -741,15 +771,19 @@
                                     ;; collected.
                                     (list destroy-name [] (list '.fill state-arena 0))]
                                    (conj callees
+                                         (list set-buffer-name ['id 'array]
+                                               (list 'aset data-name 'id 'array))
                                          (list process-name params body)))
                       (list init-name)
                       ;; The kernel object exposes its arena as well as the
                       ;; lifecycle, so a host can read a voice's special slots
-                      ;; (D39) without a second entry point.
+                      ;; (D39) without a second entry point; its data regions are
+                      ;; uploaded through `setBuffer` (Ext 1).
                       (list 'js* (str "({process: ~{}, init: ~{}, reset: ~{},"
-                                      " destroy: ~{}, state: ~{}})")
+                                      " destroy: ~{}, state: ~{}, data: ~{},"
+                                      " setBuffer: ~{}})")
                             process-name init-name reset-name destroy-name
-                            state-arena))))))
+                            state-arena data-name set-buffer-name))))))
 
 (defn- function-form
   [js-ir]

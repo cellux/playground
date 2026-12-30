@@ -571,7 +571,7 @@
   fails until it is either vector-ed or named here. `tests/vectors.clj` is that
   check."
   '#{if let do set! while break continue
-     buffer-load buffer-store with-buffers nth
+     buffer-load buffer-store data-load data-store data-length with-buffers nth
      state-load state-store store-special
      array array-load array-store aget aset get-field set-field!
      int->float dsp/call})

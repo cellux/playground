@@ -1750,6 +1750,20 @@
   (do (buffer-store :output 0 0 (* (buffer-load :input 0 0) amount gain))
       (buffer-store :output 1 0 (* (buffer-load :input 1 0) amount gain))))
 
+(dsp/defn data-buffer-fixture
+  "Ext 1 (P1b): sum a `u8` external region, report its length, and write an
+  `i32` read-write region, echoing the result."
+  {:process {:input false
+             :data [{:name :tbl :type :u8 :capacity 4}
+                    {:name :work :type :i32 :capacity 4 :access :read-write}]}}
+  []
+  (let [a (data-load :tbl 0)
+        b (data-load :tbl 1)
+        c (data-load :tbl 2)
+        n (data-length :tbl)]
+    (data-store :work 0 (+ a b c n))
+    (int->float (data-load :work 0))))
+
 (defn- offline-input
   ([precision frames] (offline-input precision frames Math/sin))
   ([precision frames f]
@@ -1923,6 +1937,60 @@
   (-> (js/Promise.all #js [(offline-runner-target-test :js)
                            (offline-runner-target-test :wasm)])
       (.then (clojure.core/fn [results] (vec results)))))
+
+;; ---------------------------------------------------------------------------
+;; External typed data buffers on the JavaScript target (Ext 1, P1b)
+;; ---------------------------------------------------------------------------
+
+(defn- data-buffer-loaded
+  "The already-loaded module for a data-buffer artifact, as a Promise."
+  [artifact target]
+  (case target
+    :js (-> (browser-host/import-module! (:source artifact))
+            (.then (clojure.core/fn [module] (gobj/get module "createKernel"))))
+    :wasm (-> (browser-host/assemble-wasm! (:wat artifact))
+              (.then (clojure.core/fn [bytes] (js/WebAssembly.Module. bytes))))))
+
+(defn- data-buffer-target-test
+  "Compile the data-using fixture for one target in the page, upload typed regions
+  through the runner's `set-data!` (the JavaScript kernel's `setBuffer`, the Wasm
+  memory copy), run one frame, and compare against the interpreter oracle."
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        row-name (str label " external data buffers")
+        tbl (js/Uint8Array. #js [1 2 3])
+        interpreter-art (dsp/compile data-buffer-fixture
+                                     {:target :interpreter :entry :process
+                                      :precision :f32})
+        _ (dsp/set-data! interpreter-art :tbl tbl)
+        _ (dsp/set-data! interpreter-art :work (js/Int32Array. 4))
+        iout (js/Float32Array. 1)
+        _ (dsp/process! interpreter-art {:output iout :frames 1
+                                         :sample-rate 48000.0})
+        expected (real->vector iout)
+        artifact (dsp/compile data-buffer-fixture
+                              {:target target :entry :process :precision :f32})]
+    (-> (data-buffer-loaded artifact target)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 work (js/Int32Array. 4)
+                 out (js/Float32Array. 1)]
+             (dsp/set-data! runner :tbl tbl)
+             (dsp/set-data! runner :work work)
+             (dsp/process! runner {:output out :frames 1 :sample-rate 48000.0})
+             ;; The fixture's output is `(data-load :work 0)` after the store, so
+             ;; it proves the read-write region round-tripped inside the engine.
+             ;; The uploaded `work` array stays a JS copy on Wasm (the store goes
+             ;; to linear memory), so it is not read back here.
+             (let [actual (real->vector out)]
+               (require! (= actual expected)
+                         (str "the " label " data-buffer check drifted: "
+                              (pr-str actual) " vs " (pr-str expected)))
+               {:name row-name
+                :passed? true
+                :detail (str "summed a Uint8Array region, read its length, and"
+                             " round-tripped an Int32Array region from the page")})))))))
 
 (defn- check-lane-pool
   "Compare a pool's lane delivery on a browser kernel against the interpreter
@@ -6176,6 +6244,10 @@
                      (fn [] (-> (wasm-table-cos-accuracy-test) (.then (fn [r] [r])))))
                    (when (selected? selection "offline process runner")
                      (fn [] (offline-runner-tests)))
+                   (when (selected? selection "JavaScript external data buffers")
+                     (fn [] (-> (data-buffer-target-test :js) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm external data buffers")
+                     (fn [] (-> (data-buffer-target-test :wasm) (.then (fn [r] [r])))))
                    (when (selected? selection "instance independence")
                      (fn [] (instance-independence-tests)))
                    (when (selected? selection "sample-accurate scheduling")

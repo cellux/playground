@@ -7,6 +7,7 @@
 /.shadow-cljs/
 /.dev/
 /node_modules/
+/test-modules/
 *.log
 *.class
 *.java

@@ -143,6 +143,12 @@
      :inputs inputs
      :outputs outputs
      :buffers buffers
+     ;; External typed data regions (Ext 1): host-uploaded, element-indexed, and
+     ;; not part of `:state`. The element type and access mode are the host's
+     ;; whole contract; the length is supplied at upload time.
+     :data (mapv (fn [entry]
+                   (assoc entry :value-type (descriptor/data-value-type (:type entry))))
+                 (:data ir))
      :memory (:memory ir)
      :memory-layout {:physical-type physical-type
                      :element-type element-type
@@ -276,20 +282,23 @@
   This runs before any lowering, so a target that cannot honour a request fails
   with one legible error instead of emitting code that silently ignores it or
   substitutes something else."
-  [target entry precision options]
-  (let [problems (capability/problems {:target target
-                                       :entry entry
-                                       :precision precision
-                                       :wasm-math (:wasm-math options)
-                                       :float->int (:float->int options)})]
-    (when (seq problems)
-      (throw (ex-info (capability/describe problems target)
-                      {:dsp/error :unsupported-capability
-                       :target target
-                       :entry entry
-                       :precision precision
-                       :capabilities problems}))))
-  options)
+  ([target entry precision options]
+   (check-capabilities! target entry precision options nil))
+  ([target entry precision options definition]
+   (let [problems (capability/problems {:target target
+                                        :entry entry
+                                        :precision precision
+                                        :data? (boolean (seq (get-in definition [:process :data])))
+                                        :wasm-math (:wasm-math options)
+                                        :float->int (:float->int options)})]
+     (when (seq problems)
+       (throw (ex-info (capability/describe problems target)
+                       {:dsp/error :unsupported-capability
+                        :target target
+                        :entry entry
+                        :precision precision
+                        :capabilities problems}))))
+   options))
 
 (defn resolve-options
   "The effective options for a definition, and the channel decision they carry.
@@ -446,7 +455,7 @@
                    :target target
                    :expected #{:f32 :f64}
                    :actual (:precision options)}))
-    (check-capabilities! target entry (:precision options) options)
+    (check-capabilities! target entry (:precision options) options entry-definition)
     (let [lowered (case entry
                     :function (ir/lower-unit unit {:options lowering-options})
                     :process (ir/lower-process unit {:channels channels

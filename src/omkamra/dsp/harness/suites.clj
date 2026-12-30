@@ -56,7 +56,8 @@
   `omkamra.dsp.tests.wasm` are here rather than in their target's suite: they test
   what the *compilers* emit, on the JVM, which is a JVM-side claim about a target
   — the target's own runtime behaviour is the page's business."
-  '[omkamra.dsp.tests.descriptor
+  '[omkamra.dsp.tests.data
+    omkamra.dsp.tests.descriptor
     omkamra.dsp.tests.debug
     omkamra.dsp.tests.error
     omkamra.dsp.tests.equivalence

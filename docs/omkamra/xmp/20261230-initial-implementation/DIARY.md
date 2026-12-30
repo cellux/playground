@@ -1,0 +1,156 @@
+# Diary — `omkamra.xmp` initial implementation (2026-12-30)
+
+Append-only log of completed work for [`PLAN.md`](PLAN.md).
+
+## Rules
+
+- Every entry must include a timestamp.
+- Earlier entries must never be edited.
+- Pending work is tracked in a single `HANDOFF` section at the end of the file, updated before every context flush so the agent can pick up where it left off.
+
+## 2026-12-30T10:50Z — phase plan, baseline, and P0 scaffolding
+
+**Plan.** [`PHASES.md`](PHASES.md) now breaks `PLAN.md` into 20 ordered,
+independently testable phases (P0–P19). Ordering rationale: the `omkamra.dsp`
+extensions (Ext 1–7) come first because the engine is authored in `omkamra.dsp`;
+parsers/packager/scanner are host-side `.cljc` and can be developed and tested on
+the JVM before the engine consumes them; the host, UI, benchmark, and
+verification close the milestone. The suggested early vertical slice is
+P0 → P1 → P4 → P7 → P8 → P12 → P13a.
+
+**Baseline.** `(omkamra.dsp.tests.suite/run-jvm)` is green at commit `29d0f8d`
+(the working tree already carried this plan directory):
+`421 tests, 3654 assertions, 0 failures, 0 errors, 6 budgets met`.
+
+**P0 — repository hygiene and page scaffolding.** Done:
+
+- `/test-modules/` added to the root `.gitignore`.
+- `src/omkamra/xmp.cljs` — the page shell: the four `goog-define` asset URLs
+  (JS kernel, worklet JS, Wasm, ABI, worklet module), the classic
+  elevated/beveled 2D styles, a recessed LCD placeholder, and an `init` that is
+  safe under a Shadow hot reload.
+- `:omkamra.xmp` registered in `shadow-cljs.edn` (`:target :browser`,
+  `:output-dir ".dev/cljs/omkamra/xmp"`, `:asset-path "/omkamra/xmp"`,
+  `:init-fn omkamra.xmp/init`), with the build ID equal to the page namespace so
+  `omkamra.dev.on-demand-http` resolves `/omkamra/xmp`.
+- The dev JVM was restarted after the `shadow-cljs.edn` edit (`R6`).
+  `clj-kondo` and `cljfmt` are clean over `src/omkamra/xmp.cljs`.
+
+**P0 gate.** `GET /omkamra/xmp` serves the page; `main.js` compiles and contains
+`Omkamra XMP` and `xmp-styles`; a headless Playwright run renders
+`title: Omkamra XMP`, `state: EMPTY`, four buttons, and **zero page errors**
+(only Shadow's `#3 ready!` console line).
+
+## 2026-12-30T11:30Z — P1a done (Ext 1: declaration, IR, interpreter, ABI)
+
+`omkamra.dsp` Ext 1 now exists end to end on the **interpreter oracle**, with
+the code targets refused until their own upload paths land. Design is recorded
+in [`DECISIONS.md`](DECISIONS.md) as `D1`–`D5`.
+
+- **Descriptor** — `:process {:data [{:name :type :access}]}` (`D1`);
+  `DataSource` schema, `normalize-data`, and `data-value-type`.
+- **Language/IR** — `data-load` / `data-store` / `data-length` in
+  `linker/language-symbols` and `vectors/structural-forms`, lowered to
+  `:data-load` / `:data-store` / `:data-length`; access and element/value types
+  checked at lowering (`D2`). `(data-length :id)` is dispatched before record
+  field access, which its two-element shape otherwise imitates.
+- **Interpreter** — typed storage in the instance context, unsigned `:u8`/`:u16`
+  reads masked, bounds checked (`D3`), `:data` threaded through
+  `process-context`, and a per-instance `:set-data` that `reset!` leaves alone.
+- **Host API** — `omkamra.dsp/set-data!` (re-exported through the facade; `D5`).
+- **ABI** — `process-abi` publishes `:data` with each entry's `:value-type`.
+- **Capability gate** — `{:interpreter {:data true} :jvm/:js/:wasm {:data
+  false}}`; a definition that declares data is refused on a non-serving target
+  with `:dsp/error :unsupported-capability` (`D4`). Proved the gate reports for
+  `:js`/`:wasm` and stays empty for `:interpreter` and when no data is declared.
+- **Inlining/policy** — `rebase-expression`/`rebase-statement`/`inline-value`/
+  `inline-statement` carry the data ops; `validate-runtime-policy!` treats a
+  dynamic data index as a dynamic index.
+- **Tests** — new `omkamra.dsp.tests.data` (8 tests, 12 assertions):
+  round-trip, `reset!` persistence, unsigned `:u8`, the written value in a
+  read-write region, per-instance data, out-of-bounds refusal, unknown-id and
+  read-only-store refusals, and the code-target gate. Registered in
+  `harness/suites/jvm-namespaces` and `tests/suite`.
+
+**P1a gate.** `(omkamra.dsp.tests.suite/run-jvm)` is green:
+`429 tests, 3666 assertions, 0 failures, 0 errors, 6 budgets met (~85s)`.
+`clj-kondo` (with `--cache false`, after a stale-cache false positive, `T14`) and
+`cljfmt` are clean over `src/omkamra/dsp` and `src/omkamra/dsp.cljc`.
+
+## 2026-12-30T12:10Z — P1b done (Ext 1 on `:js`)
+
+The JavaScript target now serves external data buffers, and the whole
+three-target gate is green.
+
+- **Emitter** (`targets/js.cljc`) — `lower-expression`/`lower-statement` carry
+  `:data-load`/`:data-store`/`:data-length`; `expression-form`/`statement-form`
+  emit `__dsp_data[id][index]`, `(…).length`, and the store. `createKernel` binds
+  a `data` object, defines `setBuffer(id, array)` into it, and exposes both as
+  `data`/`setBuffer` properties. A `:u8` region is a `Uint8Array`, so no mask is
+  needed on the JS side.
+- **Browser runner** (`hosts/browser.cljs`) — the synchronous process runner's
+  JS branch exposes `:set-data`, calling the kernel's `setBuffer`.
+- **Capability** — `:js :data` flipped to `true`; `:wasm` and `:jvm` stay gated.
+- **Tests** — the JVM refusal test now covers only `:wasm`/`:jvm`, and a new
+  `js-compiles-a-data-process` asserts the emitted module carries `setBuffer`.
+  A new page check, `JavaScript external data buffers`, compiles the fixture in
+  the browser, uploads through the runner, runs one frame, and compares against
+  the interpreter.
+
+**P1b gate.** `(omkamra.dsp.tests.suite/run-all!)` is green:
+- JVM: `430 tests, 3667 assertions, 0 failures, 6 budgets met (~104s)`;
+- page: `80/80 checks`; `js 57/57`, `wasm 56/56`, shared `1/1`, 3 budgets each;
+- parity `353 cases, 0 gaps`; coverage `0 unowned`; all three targets green.
+
+`clj-kondo` (project config) and `cljfmt` are clean over the touched paths.
+
+## 2026-12-30T12:45Z — P1c done (Ext 1 on `:wasm`); P1 complete
+
+The Wasm target now serves external data buffers, so Ext 1 is complete on
+`:interpreter`, `:js`, and `:wasm` (`:jvm` stays gated, `D4`). Design is `D6`.
+
+- **Descriptor** — `:capacity` (required element count) added to `DataSource`
+  and normalized into the description and the ABI (`D6`).
+- **Memory layout** (`targets/wasm.cljc`) — a `:data` region above the static
+  regions at an 8-byte aligned `:data-base`, preceded by an i32 length table
+  (one slot per region). `:data-layout` maps each id to
+  `{:offset :element-bytes :bytes :capacity :type :length-offset}`. The region is
+  excluded from `init`/`reset` fill, so an upload survives a reset.
+- **Emission** — `:data-load`/`:data-store` emit the width-matched
+  `i32.load8_u`/`i32.load16_s`/`i32.load`/`f32.load`/… (converting an `:f32`/`:f64`
+  region against the kernel width), and `:data-length` loads the length table.
+- **Host** (`hosts/browser.cljs`) — the Wasm runner's `:set-data` copies the
+  source bytes into linear memory and writes the element count into the length
+  table.
+- **Capability** — `:wasm :data` flipped to `true`; only `:jvm` remains gated.
+- **Tests** — fixtures carry `:capacity`; `wasm-compiles-a-data-process` asserts
+  the region and emitted instructions; the page check is now the
+  target-parameterized `data-buffer-target-test`, registered as both
+  `JavaScript external data buffers` and `Wasm external data buffers`.
+
+**P1c gate.** `(omkamra.dsp.tests.suite/run-all!)` is green:
+- JVM: `431 tests, 3671 assertions, 0 failures, 6 budgets met (~94s)`;
+- page: `81/81 checks`; `js 57/57`, `wasm 57/57`, shared `1/1`, 3 budgets each;
+- parity `353 cases, 0 gaps`; coverage `0 unowned`; all three targets green.
+
+`clj-kondo` (project config) and `cljfmt` are clean over the touched paths.
+
+## HANDOFF
+
+P0 and P1 (Ext 1, all three serving targets) are complete. Next is **P2**
+(`omkamra.dsp` Ext 2: typed state backing stores):
+
+1. `targets/js.cljc` `arena-form`/`init-forms`/`arena-slots`: split the arena by
+   physical type (`Float32Array`/`Float64Array` for floats, `Int32Array` for
+   ints and booleans) instead of downgrading the whole arena to a boxed
+   `Array(n).fill(0)` when a single non-float slot is present. Keep ABI
+   compatibility where a host inspects a single-type arena.
+2. `targets/wasm.cljc` `state-memory-layout`: align each slot by its own element
+   alignment (4 bytes for `i32`/`f32`, 8 for `f64`) rather than over-aligning
+   ints to the float width, and update `validate-memory-layout!` accordingly.
+3. A JVM test with mixed int/float/boolean state asserting unboxed backing on JS
+   and compact layout on Wasm; keep `run-all!` green.
+
+Then P3 (Ext 5, telemetry slots), P4 (Ext 4, block mode), P5 (Ext 3, shared
+state from callees), P6 (Ext 6, `data-base` + `memory.grow`, which supersedes the
+static `:capacity` of `D6`). The rest of `PHASES.md` (P7–P19) is unstarted.

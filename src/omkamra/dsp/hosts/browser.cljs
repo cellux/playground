@@ -511,6 +511,28 @@
                    :output-view output-view
                    :lanes-view lanes-view
                    :shared-view shared-view
+                   ;; Upload an external typed data region (Ext 1): copy its bytes
+                   ;; into linear memory and write its element count into the
+                   ;; length table. The static region is in the ABI's layout, so
+                   ;; no `memory.grow` is needed until Ext 6.
+                   :set-data
+                   (fn [data-id array]
+                     (let [entry (get (:data-layout memory-layout) (keyword data-id))]
+                       (when-not entry
+                         (throw (ex-info "unknown Wasm data buffer"
+                                         {:data-id data-id
+                                          :data (vec (keys (:data-layout memory-layout)))})))
+                       (let [target (js/Uint8Array. (.-buffer memory)
+                                                    (long (:offset entry))
+                                                    (long (:bytes entry)))
+                             source (js/Uint8Array. (.-buffer array)
+                                                    (.-byteOffset array)
+                                                    (.-byteLength array))
+                             count (min (.-length source) (.-length target))]
+                         (.set target (.subarray source 0 count))
+                         (let [lengths (js/Int32Array. (.-buffer memory)
+                                                       (long (:length-offset entry)) 4)]
+                           (aset lengths 0 (.-length array))))))
                    :invoke-context
                    (fn [context]
                      (let [{:keys [frames sample-rate controls output lanes shared]}
@@ -541,6 +563,11 @@
               (fn []
                 (let [object (loaded)]
                   {:object object
+                   ;; An external typed data region (Ext 1) is uploaded into the
+                   ;; kernel's `data` object through its `setBuffer` export.
+                   :set-data
+                   (fn [data-id array]
+                     (.call (.-setBuffer object) object (name data-id) array))
                    :invoke-context
                    (fn [context]
                      (let [{:keys [frames sample-rate controls input output lanes shared]}

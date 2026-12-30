@@ -37,6 +37,11 @@
                               (:op node))
                    (some? index)
                    (not= :const (:op index)))))
+          dynamic-data?
+          (fn [node]
+            (and (contains? #{:data-load :data-store} (:op node))
+                 (some? (:index node))
+                 (not= :const (:op (:index node)))))
           dynamic-buffer?
           (fn [entry]
             (and (map? entry) (boolean (:dynamic-index? entry))))]
@@ -47,5 +52,6 @@
        :unbounded-loops? (boolean (some #(and (= :while (:op %)) (nil? (:bound %)))
                                         maps))
        :dynamic-indices? (boolean (or (some dynamic-node? maps)
+                                      (some dynamic-data? maps)
                                       (some dynamic-buffer? (vals (:memory ir)))))
        :effects (:effects ir)})))

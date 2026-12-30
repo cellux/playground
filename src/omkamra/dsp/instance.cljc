@@ -266,3 +266,22 @@
       (reset)
       (throw (ex-info "this DSP target does not expose reset"
                       {:target (:target artifact)})))))
+
+(defn set-data!
+  "Upload a typed external data buffer to a process artifact or instance.
+
+  `data-id` names a `:process {:data …}` entry (Ext 1) and `array` is the host's
+  typed array — a primitive array on the JVM, a `Uint8Array`/`Int16Array`/… in a
+  browser. The buffer is host-owned, element-indexed, and is never touched by
+  `reset!`: it holds a loaded module's data, not the player's state. A target
+  whose host cannot serve one says so rather than silently accepting it."
+  [holder data-id array]
+  (let [artifact (or (:artifact holder) holder)]
+    (when-not (= :process (:entry artifact))
+      (throw (ex-info "only process artifacts have data buffers"
+                      {:entry (:entry artifact)}))))
+  (check-live! holder)
+  (if-let [set-data (:set-data holder)]
+    (do (set-data data-id array) nil)
+    (throw (ex-info "this DSP target does not expose data buffers"
+                    {:target (:target holder)}))))
