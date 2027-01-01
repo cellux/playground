@@ -149,15 +149,47 @@
 ;; The gate
 ;; ---------------------------------------------------------------------------
 
+(defn- definition-label
+  "The name to report a compiled definition by, whether it is a Var or an
+  anonymous descriptor."
+  [definition]
+  (if (var? definition)
+    (:name (meta definition))
+    (:name definition)))
+
+(defn- compile-every-target
+  "Compile both kernel variants for every backend, in parallel.
+
+  The eight compilations are independent and dominate this suite's wall clock:
+  measured here they are ~6–9 s each, ~59 s one at a time and ~18 s together on
+  eight cores. `dsp/compile` is a pure pipeline over a descriptor — its one
+  shared piece, the generated-name counter, is bound per lowering
+  (`omkamra.dsp.names`) — so the artifacts are identical whether they run one at
+  a time or at once.
+
+  Only the compile runs off-thread: `clojure.test`'s report counters are
+  thread-local, so an `is` on a `pmap` worker would be counted nowhere. A compile
+  that throws is returned as the throwable rather than propagated, so every
+  target is still reported."
+  []
+  (->> (for [target [:interpreter :jvm :js :wasm]
+             definition [#'kernel/kernel #'kernel/kernel-faithful]]
+         [target definition])
+       (pmap (fn [[target definition]]
+               (try [target definition (dsp/compile definition {:target target :entry :process})]
+                    (catch Throwable error [target definition error]))))
+       doall))
+
 (deftest the-kernel-compiles-for-every-target
   ;; The kernel's data regions are struct-typed (`§3.9`): every target lowers a
   ;; `data-field` to the same constant `:data-load`, so a read by field name is
   ;; not a JVM-only feature. Running the artifact on JavaScript/Wasm is the
   ;; player page's own check; that it is produced is this suite's.
-  (doseq [target [:interpreter :jvm :js :wasm]
-          definition [#'kernel/kernel #'kernel/kernel-faithful]]
-    (is (some? (dsp/compile definition {:target target :entry :process}))
-        (str (name target) " compiled " (:name definition)))))
+  (doseq [[target definition artifact] (compile-every-target)]
+    (is (and (some? artifact) (not (instance? Throwable artifact)))
+        (str (name target) " compiled " (definition-label definition)
+             (when (instance? Throwable artifact)
+               (str " — " (ex-message artifact)))))))
 
 (deftest the-kernel-walks-the-program-the-scan-wrote
   (let [{:keys [walk scan]} @played
