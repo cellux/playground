@@ -16,6 +16,7 @@
   expansion is Clojure."
   (:require [clojure.string :as str]
             [omkamra.dsp.error :as error]
+            [omkamra.dsp.literals :as literals]
             [omkamra.dsp.source-reader :as source-reader]))
 
 (defn valid-definition-name?
@@ -72,6 +73,127 @@
               (coll? form) (mapcat walk form)
               :else []))]
     (set (mapcat walk forms))))
+
+(defn- binding-names
+  "The names a `let`/`dotimes` binding pattern binds, destructuring included."
+  [pattern]
+  (cond
+    (symbol? pattern) (if (= '& pattern) [] [pattern])
+    (vector? pattern) (mapcat binding-names (remove #{'&} pattern))
+    (map? pattern) (mapcat (fn [[key value]]
+                             (if (= :or key) [] (binding-names value)))
+                           pattern)
+    :else []))
+
+(defn value-symbols
+  "Symbols `forms` name in a *value* position, outside lexical bindings.
+
+  A call head is a function name, not a constant, so it is not collected; a
+  `let`, `dotimes`, or `with-buffers` binding is scoped to its body, and
+  `update-field!`'s callable `f` is left for the linker's callable-head handling.
+  `seeds` are the names bound everywhere a definition runs (its parameters and
+  the names of its state).
+
+  This is the set a front end resolves against the caller's namespace to find
+  the ordinary `def` constants a body may read (`§3.5`): a name that resolves is
+  a constant dependency, and one that does not is left a bare symbol so lowering
+  still reports an unknown local (DSP-T8)."
+  [seeds forms]
+  (let [seeds (set (map (fn [s] (if (symbol? s) s (:name s))) seeds))]
+    (letfn [(walk [form scope]
+              (cond
+                (symbol? form) (if (contains? scope form) #{} #{form})
+
+                (seq? form)
+                (let [head (first form)]
+                  (cond
+                    (and (= 'let head) (vector? (second form)))
+                    (let [[_ bindings & body] form
+                          [out scope]
+                          (reduce (fn [[out scope] [pattern init]]
+                                    [(into out (walk init scope))
+                                     (into scope (binding-names pattern))])
+                                  [#{} scope]
+                                  (partition 2 bindings))]
+                      (reduce (fn [out form] (into out (walk form scope)))
+                              out body))
+
+                    (and (= 'dotimes head)
+                         (vector? (second form))
+                         (= 2 (count (second form))))
+                    (let [[_ [index count] & body] form
+                          scope (into scope (binding-names index))]
+                      (into (walk count scope)
+                            (mapcat (fn [form] (walk form scope)) body)))
+
+                    (and (= 'with-buffers head) (symbol? (second form)))
+                    (let [scope (conj scope (second form))]
+                      (reduce (fn [out child] (into out (walk child scope)))
+                              #{} form))
+
+                    ;; `update-field!`'s 4th element is its callable `f`, not a
+                    ;; value; everything else is a value position.
+                    (and (= 'update-field! head) (>= (count form) 4))
+                    (reduce (fn [out [index child]]
+                              (if (or (zero? index) (= 3 index))
+                                out
+                                (into out (walk child scope))))
+                            #{}
+                            (map-indexed vector form))
+
+                    ;; Every other seq: the head is a call, the rest is values.
+                    :else
+                    (reduce (fn [out [index child]]
+                              (if (and (zero? index) (symbol? child))
+                                out
+                                (into out (walk child scope))))
+                            #{}
+                            (map-indexed vector form))))
+
+                (vector? form)
+                (reduce (fn [out child] (into out (walk child scope))) #{} form)
+
+                (map? form)
+                (reduce (fn [out [key value]]
+                          (-> out (into (walk key scope)) (into (walk value scope))))
+                        #{} form)
+
+                (set? form)
+                (reduce (fn [out child] (into out (walk child scope))) #{} form)
+
+                :else #{}))]
+      (reduce (fn [out form] (into out (walk form seeds))) #{} forms))))
+
+(defn constant-entry
+  "Box an ordinary `def` value as the constant dependency a descriptor carries.
+
+  A scalar becomes `{:dsp/kind :constant :type :int|:float|:boolean :value v}`,
+  which the linker validates and substitutes as a typed literal. A non-scalar
+  keeps its value with no `:type`, so the linker can refuse it by the reference's
+  own name rather than the capture doing so without one."
+  [value-or-var]
+  (let [value #?(:clj (if (var? value-or-var) (deref value-or-var) value-or-var)
+                 :cljs value-or-var)]
+    (cond
+      ;; `#dsp/float 0.5` reads to its box, and a `def` of one holds the box.
+      (literals/float-literal? value)
+      {:dsp/kind :constant :type :float
+       :value (double (literals/float-literal-value value))}
+
+      ;; Any integer is an intended `:int`; the linker range-checks it, so an
+      ;; out-of-range `def` is refused by name and range rather than sliding
+      ;; into the "not a scalar" case.
+      (integer? value)
+      {:dsp/kind :constant :type :int :value value}
+
+      (and (number? value) (not (integer? value)))
+      {:dsp/kind :constant :type :float :value (double value)}
+
+      (boolean? value)
+      {:dsp/kind :constant :type :boolean :value value}
+
+      :else
+      {:dsp/kind :constant :value value})))
 
 (defn reference-candidates
   "Every symbol appearing anywhere in `forms`, head position or not.
@@ -140,6 +262,18 @@
   [param]
   (or (symbol? param) (and (map? param) (symbol? (:name param)))))
 
+(defn- constant-candidates
+  "The value-position symbols a `:state`/`:body` declaration may read as ordinary
+  `def` constants: the body, every `:next`, and the `:init`/`:size` fields."
+  [params states body]
+  (let [seeds (concat (map param-name params) (map :name states))]
+    (into (value-symbols seeds body)
+          (mapcat (fn [state]
+                    (concat (value-symbols seeds [(:init state)])
+                            (value-symbols seeds [(:size state)])
+                            (value-symbols seeds [(:next state)]))))
+          states)))
+
 (defn capture-function
   "Build a `:function` descriptor from `dsp/defn`/`dsp/fn` arguments.
 
@@ -192,11 +326,16 @@
       (fail (str label " infers dependencies from ordinary DSP calls")
             source form [:dependencies] {:name name}))
     (let [state (:state spec)
+          ;; The ordinary `def` values this definition reads in value position
+          ;; (`§3.5`); the front end resolves them against the caller's
+          ;; namespace into `:dsp/dependencies` constant entries.
+          value-symbols (constant-candidates params state body)
           struct-references (concat (keep :struct state)
                                     [(when-not (contains? #{:float :int :boolean :void}
                                                           (:return-type spec))
                                        (:return-type spec))])
-          references (into (reference-symbols (concat body (keep :next state)))
+          references (into (into (reference-symbols (concat body (keep :next state)))
+                                 value-symbols)
                            (reference-candidates struct-references))]
       (cond-> {:dsp/kind :function
                :name name
@@ -209,6 +348,7 @@
                :body (let [boxed (source-reader/box-body form body)]
                        (if (= 1 (count body)) boxed [(cons 'do boxed)]))
                :source source
+               :dsp/value-symbols value-symbols
                :resolution (resolution references aliases refers)}
         (some? doc) (assoc :doc doc)
         inline? (assoc :inline true)
@@ -250,7 +390,11 @@
       (merge (cond-> {:dsp/kind :struct
                       :name name
                       :fields fields
-                      :source source}
+                      :source source
+                      ;; A struct field's `:init`/`:size` may name a constant;
+                      ;; the linker substitutes it once a struct carries a
+                      ;; `:resolution` snapshot (P6).
+                      :dsp/value-symbols (constant-candidates [] fields [])}
                doc (assoc :doc doc))
              options))))
 

@@ -1085,9 +1085,11 @@
               loop-body (list* 'let [index next-name]
                                (list 'set! next-name (list '+ next-name 1))
                                body)
+              ;; `while` takes its options map *last* (`lower-while`), so the
+              ;; loop body precedes the explicit bound.
               while-form (apply list 'while (list '< next-name count-name)
-                                (concat (when bound [(array-map :max-iterations bound)])
-                                        [loop-body]))]
+                                (concat [loop-body]
+                                        (when bound [(array-map :max-iterations bound)])))]
           (lower-value (list 'let [next-name 0 count-name count-form] while-form)
                        env))))))
 

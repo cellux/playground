@@ -251,24 +251,77 @@ so a `def` constant is never captured there.
 
 ---
 
+## 2027-01-01T19:04Z — P1b: ordinary `def` scalar constants (§3.5)
+
+After this entry: `run-all!` green — JVM **498 tests / 3,943 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **367 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on
+every touched path.
+
+- `capture` gains `value-symbols` (a scope-aware walk of value positions) and
+  `constant-entry` (a scalar `def` value boxed as
+  `{:dsp/kind :constant :type :int|:float|:boolean :value v}`, a `#dsp/float`
+  box unwrapped). `capture-function`/`capture-struct` record
+  `:dsp/value-symbols` and add them to the `:resolution` snapshot; a call head,
+  an `update-field!` `f`, and a `let`/`dotimes`/`with-buffers` binding are not
+  value positions.
+- `dsp.cljc`'s JVM macro resolves each value symbol with `ns-resolve` (excluding
+  `clojure.core` and `linker/language-symbols`) and emits the box as a
+  `:dsp/dependencies` entry; a symbol that does not resolve is left bare, so a
+  typo is still DSP's unknown-local (DSP-T8) rather than a host reader error.
+- `linker` indexes constant entries apart from definitions, validates them
+  (`:int` in int32 range, `:float`, `:boolean`; otherwise `:invalid-definition`
+  naming the reference and value type), and substitutes the typed literal across
+  expressions, `:next`, and `:state :init`/`:size` (bare values in a typed slot,
+  a box in an expression), respecting lexical scope. A constant used as a call
+  head, a `set!` target, or `update-field!`'s `f` is refused.
+- `descriptor`'s closed `DefinitionSource` admits the new `:dsp/value-symbols`
+  key (dropped by `normalize`). `sci/evaluate-source` reads the source's scalar
+  `def`s back off the SCI namespaces (via a portable probe) and merges them into
+  its `:definitions`.
+- **Latent P2 bug fixed.** `lower-dotimes` placed the `:max-iterations` options
+  map *before* the loop body, but `lower-while` reads the options map *last*.
+  Only a positive constant `dotimes` count emits the map, and that path was
+  untested, so `(dotimes [i 4] …)` failed with "DSP record values may only be
+  returned from a module". The map now follows the body.
+- New `tests/constants.clj` (plus `tests/constant_support.clj` for an aliased
+  constant) covers every scalar position, the four refusals, the SCI source
+  path, and JS/Wasm lowering; registered in `harness/suites` and `tests/suite`.
+
+**Failure shown (R5).** Removing `validate-constant!`'s int32 range check made
+`an-out-of-range-int-constant-is-refused` fail, and restoring it made it pass.
+Earlier, the dotimes options bug and a `#dsp/float`-boxed `def` mis-read as
+non-scalar were both observed failing before their fixes.
+
+**Not done in P1b.** ClojureScript definition-site resolution:
+`resolved-constant` returns nil when `(:ns &env)` is present, so a `.cljc`
+`dsp/defn`/`dsp/fn` that reads an ordinary `def` constant does not carry it into
+the browser build yet. The browser SCI path and integral-float `def` spellings
+(`source-reader` annotation of top-level `def`s) are also unverified, and
+`dsp/defstruct` field `:init`/`:size` constants wait for P6's struct
+`:resolution`. See `DECISIONS.md` D1 for why a constant is a captured value.
+
+---
+
 ## HANDOFF
 
-**Next:** P1b — ordinary `def` scalar constants (§3.5). It needs the multi-world
-value-position walk, and its constant walker must skip `update-field!`'s
-callable `f` (P4b just taught the capture and linker about that position).
+**Next:** finish P1b's ClojureScript half — resolve a `.cljc` value symbol
+through `(:ns &env)` (`:defs`/`:requires`/`:uses`) and emit the constant, and
+annotate top-level SCI `def` float spellings — or move to P5 (user macro
+expansion, §3.7), which shares the multi-world capture plumbing.
 
-**Then:** P5 — user macro expansion (§3.7), which also needs the multi-world
-capture plumbing.
+**Then:** P6 — recursive `dsp/defstruct` composition (§3.1), which also unlocks
+constant `:init`/`:size` in struct fields.
 
 **Also owed:** browser (JavaScript/Wasm) runtime *checks* for every phase so far
 — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
-derived builtins, and P4b's `update-field!`. The JVM tests for those phases only
-compile the IR for JavaScript and Wasm; the page run is green, but it carries no
-case that exercises these forms on the two browser targets.
+derived builtins, P4b's `update-field!`, and P1b's `def` constants. The JVM tests
+for those phases only compile the IR for JavaScript and Wasm; the page run is
+green, but it carries no case that exercises these forms on the two browser
+targets.
 
-**Verified state.** `run-all!` green at **484/3,910** (JVM), **94/94** (page),
+**Verified state.** `run-all!` green at **498/3,943** (JVM), **94/94** (page),
 **62/62** (js), **65/65** (wasm), **367 cases, 0 gaps** (parity), coverage
-total; `clj-kondo` and `cljfmt` clean on the touched paths. The browser run
-confirms the shared `.cljc` changes (linker, capture, lowering) still compile and
-behave for JavaScript and Wasm — it does not add a `update-field!` *case* to the
-page (that is the coverage still owed above).
+**94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths. The
+browser run confirms the shared `.cljc` changes (capture, linker, descriptor,
+sci, lowering) still compile and behave for JavaScript and Wasm.

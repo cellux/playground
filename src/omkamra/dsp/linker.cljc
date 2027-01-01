@@ -9,6 +9,8 @@
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]
+            [omkamra.dsp.literals :as literals]
+            [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.registry :as registry]))
 
 (def language-symbols
@@ -48,6 +50,12 @@
      (symbol (str (-> v meta :ns ns-name)) (str (-> v meta :name)))))
 
 (declare resolve-structs)
+(declare substitute-definition)
+
+(defn- constant-entry?
+  "True when a dependency value is an ordinary-`def` scalar constant box."
+  [value]
+  (and (map? value) (= :constant (:dsp/kind value))))
 
 #?(:clj
    (defn- var-value
@@ -76,25 +84,33 @@
   ClojureScript they are live references, and neither passes the descriptor
   schema. The source layer has already collected them
   (`capture/carried-definitions`), so by this point they have done their job.
-  `runtime` is the failure data, so a caller can say what it resolved."
-  [structs resolve-id value runtime]
+  `runtime` is the failure data, so a caller can say what it resolved.
+
+  Ordinary `def` constant references are replaced by their typed literals
+  before normalization (`§3.5`), so a `:state :size`/`:init` may name one."
+  [structs resolve-id constants value runtime]
   (when-not (and (map? value) (= :function (:dsp/kind value)))
     (fail "DSP reference must resolve to a value defined with dsp/defn" runtime))
   (descriptor/normalize (resolve-structs structs resolve-id
-                                         (dissoc value :dsp/dependencies))))
+                                         (substitute-definition
+                                          constants
+                                          (dissoc value :dsp/dependencies)))))
 
 (defn- as-definition
-  [entry structs resolve-id]
+  [entry structs resolve-id constants]
   (cond
     #?@(:clj
         [(var? entry)
          (let [value (var-value entry)]
            [(var-id entry)
-            (definition-value structs resolve-id value {:var entry :value value})])]
+            (definition-value structs resolve-id constants value
+              {:var entry :value value})])]
         :cljs [])
     (map? entry) (let [definition (descriptor/normalize
                                    (resolve-structs structs resolve-id
-                                                    (dissoc entry :dsp/dependencies)))]
+                                                    (substitute-definition
+                                                     constants
+                                                     (dissoc entry :dsp/dependencies))))]
                    [(definition-id definition) definition])
     :else (fail "DSP linking expects a descriptor map or Var"
                 {:entry entry})))
@@ -149,11 +165,11 @@
   rather than linked as a unit, and `descriptor/normalize` would refuse one. They
   may arrive through `:definitions`, `:namespaces`, or a carried
   `:dsp/dependencies` (N1/R6b)."
-  [definitions]
+  [definitions constants]
   (reduce-kv
    (fn [index supplied-id entry]
      (if (struct-entry? entry)
-       (let [raw (entry-value entry)
+       (let [raw (substitute-definition constants (entry-value entry))
              definition (descriptor/normalize-struct raw)
              id (check-definition-id index supplied-id (definition-id raw)
                                      definition)]
@@ -163,7 +179,7 @@
    (or definitions {})))
 
 (defn- normalize-definitions
-  [definitions structs resolve-id]
+  [definitions structs resolve-id constants]
   (when-not (or (nil? definitions) (map? definitions))
     (fail "DSP linker :definitions must be a map" {:definitions definitions}))
   (reduce-kv
@@ -171,9 +187,9 @@
      (when-not (symbol? supplied-id)
        (fail "DSP linker definition keys must be symbols"
              {:definition-id supplied-id :definition entry}))
-     (if (struct-entry? entry)
+     (if (or (struct-entry? entry) (constant-entry? (entry-value entry)))
        index
-       (let [[actual-id definition] (as-definition entry structs resolve-id)
+       (let [[actual-id definition] (as-definition entry structs resolve-id constants)
              id (check-definition-id index supplied-id actual-id definition)]
          (assoc index id definition))))
    {}
@@ -332,6 +348,205 @@
                                (binding-pattern-names value)))
                            pattern)
     :else []))
+
+;; ---------------------------------------------------------------------------
+;; Ordinary `def` scalar constants (§3.5)
+;; ---------------------------------------------------------------------------
+
+(defn- validate-constant!
+  "Validate one constant entry, returning it with its value normalized."
+  [id entry]
+  (let [value (:value entry)]
+    (case (:type entry)
+      :int (if (numbers/int32-in-range? value)
+             (assoc entry :value (numbers/int32 value))
+             (fail "DSP constant is not a signed 32-bit :int"
+                   {:reference id :value value}))
+      :float (if (number? value)
+               (assoc entry :value (double value))
+               (fail "DSP constant is not a :float" {:reference id :value value}))
+      :boolean (if (boolean? value)
+                 entry
+                 (fail "DSP constant is not a :boolean" {:reference id :value value}))
+      (fail "DSP constant is not a scalar value"
+            {:reference id :value value :value-type (str (type value))}))))
+
+(defn- constant-index
+  "The `{id entry}` index of the scalar constants among `definitions`.
+
+  A carried constant is a `{:dsp/kind :constant …}` map; a Var derefs to one.
+  A non-constant entry is left for the definitions index."
+  [definitions]
+  (reduce-kv (fn [index id entry]
+               (let [value (entry-value entry)]
+                 (if (constant-entry? value)
+                   (assoc index id (validate-constant! id value))
+                   index)))
+             {} (or definitions {})))
+
+(defn- constant-literal
+  "The typed source literal a validated constant stands for in an *expression*.
+  A float travels in its box, because only the box carries the type into
+  lowering (`literals/float-literal`)."
+  [entry]
+  (case (:type entry)
+    :int (:value entry)
+    :float (literals/float-literal (:value entry))
+    :boolean (:value entry)))
+
+(defn- constant-value
+  "The plain value a validated constant stands for in a *typed slot*.
+
+  A `:state` `:init`/`:size` is typed by its own declaration, so it takes the
+  bare number; a box there would be a map where the schema wants a number."
+  [entry]
+  (:value entry))
+
+(defn- constant-reference
+  "The constant id `symbol` names, or nil. A lexically bound name never does."
+  [descriptor constants scope symbol]
+  (when (and (symbol? symbol) (not (contains? scope symbol)))
+    (let [id (resolve-symbol-id descriptor symbol)]
+      (when (contains? constants id) id))))
+
+(defn- substitute-form
+  "Replace every constant reference in `form` with the value `literal-fn` gives.
+
+  A constant in a position that cannot take one — a call head, a `set!` target,
+  or `update-field!`'s callable `f` — is refused rather than substituted, because
+  each of those names a function or a place, not a value."
+  [descriptor constants scope literal-fn form]
+  (cond
+    (symbol? form)
+    (if-let [id (constant-reference descriptor constants scope form)]
+      (literal-fn (get constants id))
+      form)
+
+    (seq? form)
+    (let [head (first form)]
+      (cond
+        (and (= 'set! head) (= 3 (count form)))
+        (let [[_ target value] form]
+          (when (constant-reference descriptor constants scope target)
+            (fail "DSP constant cannot be assigned with set!"
+                  {:reference target :form form}))
+          (list 'set! target
+                (substitute-form descriptor constants scope literal-fn value)))
+
+        (and (symbol? head) (constant-reference descriptor constants scope head))
+        (fail "DSP constant cannot be used as a call"
+              {:reference head :form form})
+
+        (and (= 'update-field! head) (>= (count form) 4))
+        (let [[op & args] form]
+          (when (constant-reference descriptor constants scope (nth form 3))
+            (fail "DSP constant cannot be an update-field! function"
+                  {:reference (nth form 3) :form form}))
+          (list* op
+                 (map-indexed (fn [index child]
+                                (if (= 2 (inc index))
+                                  child
+                                  (substitute-form descriptor constants scope
+                                                   literal-fn child)))
+                              args)))
+
+        (and (= 'let head) (vector? (second form)))
+        (let [[_ bindings & body] form
+              [bindings scope]
+              (reduce (fn [[out scope] [pattern init]]
+                        [(conj out pattern
+                               (substitute-form descriptor constants scope
+                                                literal-fn init))
+                         (into scope (binding-pattern-names pattern))])
+                      [[] scope]
+                      (partition 2 bindings))]
+          (list* 'let bindings
+                 (map #(substitute-form descriptor constants scope literal-fn %) body)))
+
+        (and (= 'dotimes head) (vector? (second form)) (= 2 (count (second form))))
+        (let [[_ [index count] & body] form
+              count (substitute-form descriptor constants scope literal-fn count)
+              scope (into scope (binding-pattern-names index))]
+          (list* 'dotimes [index count]
+                 (map #(substitute-form descriptor constants scope literal-fn %) body)))
+
+        (and (= 'with-buffers head) (symbol? (second form)))
+        (let [scope (conj scope (second form))]
+          (apply list (map #(substitute-form descriptor constants scope literal-fn %)
+                           form)))
+
+        :else
+        (apply list (map #(substitute-form descriptor constants scope literal-fn %)
+                         form))))
+
+    (vector? form)
+    (mapv #(substitute-form descriptor constants scope literal-fn %) form)
+
+    (map? form)
+    (into (empty form)
+          (map (fn [[key value]]
+                 [(substitute-form descriptor constants scope literal-fn key)
+                  (substitute-form descriptor constants scope literal-fn value)]))
+          form)
+
+    (set? form)
+    (into #{} (map #(substitute-form descriptor constants scope literal-fn %)) form)
+
+    :else form))
+
+(defn- substitute-state
+  "A state or struct-field declaration with its constant-valued slots replaced.
+
+  `:init` and `:size` are typed by the slot, so they take the bare value; a
+  `:next` is an expression, so a float keeps its box."
+  [descriptor constants scope state]
+  (cond-> state
+    (contains? state :init)
+    (update :init #(substitute-form descriptor constants scope constant-value %))
+
+    (contains? state :size)
+    (update :size #(substitute-form descriptor constants scope constant-value %))
+
+    (contains? state :next)
+    (update :next #(substitute-form descriptor constants scope constant-literal %))
+
+    (contains? state :fields)
+    (update :fields #(mapv (fn [field] (substitute-state descriptor constants scope field))
+                           %))))
+
+(defn- substitute-definition
+  "A raw function or struct descriptor with every constant reference replaced.
+
+  The names a definition binds everywhere — its parameters and state — are the
+  scope; a `let`/`dotimes`/`with-buffers` binding is scoped inside `substitute-form`."
+  [constants descriptor]
+  (if (map? descriptor)
+    (let [scope (set (concat (map #(if (symbol? %) % (:name %)) (:params descriptor))
+                             (map :name (:state descriptor))))]
+      (cond-> descriptor
+        (contains? descriptor :body)
+        (update :body #(mapv (fn [form]
+                               (substitute-form descriptor constants scope
+                                                constant-literal form))
+                             %))
+
+        (contains? descriptor :state)
+        (update :state #(mapv (fn [state] (substitute-state descriptor constants scope state))
+                              %))
+
+        (contains? descriptor :fields)
+        (update :fields #(mapv (fn [field] (substitute-state descriptor constants scope field))
+                               %))))
+    descriptor))
+
+(defn qualified-reference
+  "The fully-qualified id a captured descriptor's reference symbol resolves to.
+
+  Public because the definition-site front ends (`dsp.cljc` on the JVM and the
+  ClojureScript analyzer) use the descriptor's `:resolution` snapshot to key the
+  constant dependencies they emit, exactly as the linker resolves a call."
+  [descriptor reference]
+  (resolve-symbol-id descriptor reference))
 
 (defn- scoped-call-sites
   "The call heads in `forms` that are *not* lexically bound where they appear.
@@ -512,9 +727,9 @@
 
 (defn- resolve-var-definition
   "Resolve a fully-qualified id to `[canonical-id definition]`, or nil."
-  [structs resolve-id id]
+  [structs resolve-id id constants]
   (when-let [[resolved-id value] (resolve-id id)]
-    [resolved-id (definition-value structs resolve-id value
+    [resolved-id (definition-value structs resolve-id constants value
                    {:reference id :value value})]))
 
 (defn- definition-buffer-access?
@@ -523,10 +738,10 @@
       (some #(some forms/buffer-access-form? [(:next %)]) (:state definition))))
 
 (defn- resolve-definition
-  [definitions structs definition call resolve-id]
+  [definitions structs definition call resolve-id constants]
   (let [id (resolve-symbol-id definition (:symbol call))
         resolved (or (when-let [candidate (get definitions id)] [id candidate])
-                     (resolve-var-definition structs resolve-id id)
+                     (resolve-var-definition structs resolve-id id constants)
                      (fail "DSP call refers to a missing definition"
                            (merge (source-data definition (:path call) (:form call))
                                   {:reference (:symbol call)
@@ -605,9 +820,14 @@
    (when-not (every? #{:definitions :resolve} (keys options))
      (fail "DSP linker received unsupported options" {:options options}))
    (let [resolve-id (id-resolver options)
-         structs (normalize-structs definitions)
-         [entry-id entry-definition] (as-definition entry structs resolve-id)
-         supplied (normalize-definitions definitions structs resolve-id)
+         ;; The ordinary `def` constants the definitions and the entry itself
+         ;; carry (`§3.5`); a constant is not a definition, so it is indexed
+         ;; apart and substituted as a typed literal.
+         constants (constant-index
+                    (merge (:dsp/dependencies (entry-value entry)) definitions))
+         structs (normalize-structs definitions constants)
+         [entry-id entry-definition] (as-definition entry structs resolve-id constants)
+         supplied (normalize-definitions definitions structs resolve-id constants)
          supplied (if-let [existing (get supplied entry-id)]
                     (if (= existing entry-definition)
                       supplied
@@ -623,7 +843,7 @@
          visited (atom #{})]
      (letfn [(resolve-call [definition call]
                (let [[id resolved] (resolve-definition @definitions structs definition call
-                                                       resolve-id)]
+                                                       resolve-id constants)]
                  (when-let [existing (get @definitions id)]
                    (when-not (= existing resolved)
                      (fail "DSP linker found duplicate fully-qualified names"

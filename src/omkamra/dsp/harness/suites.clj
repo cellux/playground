@@ -68,6 +68,7 @@
     omkamra.dsp.tests.control
     omkamra.dsp.tests.void
     omkamra.dsp.tests.update-field
+    omkamra.dsp.tests.constants
     omkamra.dsp.tests.jvm
     omkamra.dsp.tests.js
     omkamra.dsp.tests.wasm

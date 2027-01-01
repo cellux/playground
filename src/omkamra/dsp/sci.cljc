@@ -116,6 +116,41 @@
   (binding [*print-meta* true]
     (str/join "\n" (map pr-str (source-reader/annotate source)))))
 
+(def ^:private constant-probe
+  "A SCI form that dumps every namespace's interns as plain data.
+
+  A source's ordinary `(def name literal)` constants are not captured DSP
+  definitions, so they are read back off the namespace after evaluation. The
+  values are SCI values, not Vars, so the form derefs each Var's value into a
+  map."
+  "(into {} (for [n (all-ns) :when (not= 'clojure.core (ns-name n))]
+              [(ns-name n)
+               (into {} (map (fn [v] [(-> v meta :name) (if (var? v) @v v)])
+                             (vals (ns-interns n))))]))")
+
+(defn- scalar-constant?
+  "A value an ordinary `def` may contribute as a DSP constant."
+  [value]
+  (or (integer? value)
+      (boolean? value)
+      (and (number? value) (not (integer? value)))
+      (and (map? value) (number? (:dsp/float value)))))
+
+(defn- source-constants
+  "The scalar `def`s the evaluated source left behind, as `{id constant-entry}`.
+
+  A `(def c 42)` is evaluated by SCI, not captured; the linker reads it back
+  here so a body that names `c` in value position can substitute its value
+  (`§3.5`). Only scalars are collected; a source function or a captured
+  descriptor is left to the linker's definition resolution."
+  [context]
+  (let [dump (sci/eval-string* context constant-probe)]
+    (into {}
+          (for [[ns-sym vars] dump
+                [name value] vars
+                :when (scalar-constant? value)]
+            [(symbol (str ns-sym) (str name)) (capture/constant-entry value)]))))
+
 (defn evaluate-source
   "Evaluate `source` (a string of forms) and return the definition it names.
 
@@ -179,4 +214,5 @@
                                                          :captured (mapv registry/definition-id definitions)})
                                         error)))))]
       {:definition value
-       :definitions (into {} (map (juxt registry/definition-id identity)) definitions)})))
+       :definitions (into (into {} (map (juxt registry/definition-id identity)) definitions)
+                          (source-constants context))})))

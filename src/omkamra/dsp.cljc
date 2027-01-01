@@ -95,25 +95,59 @@
          (cljs-capture-site ns-map)
          [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)]))
 
+     (clojure.core/defn- resolved-constant
+       "The Var an ordinary `def` value-position symbol names at the definition
+  site, or nil.
+
+  A symbol that does not resolve is left a bare reference, so lowering still
+  reports DSP's unknown-local diagnostic rather than the host reader reporting
+  an unbound symbol (DSP-T8). A language symbol is the language's own and never
+  a constant. A ClojureScript definition site is not resolved here yet: its
+  values live in the analyzer's `&env`, not in a JVM Var."
+       [env sym]
+       (when (and (not (:ns env))
+                  (not (contains? linker/language-symbols sym)))
+         (let [v (ns-resolve *ns* sym)]
+           (when (and (var? v)
+                      (not= 'clojure.core (some-> v meta :ns ns-name)))
+             v))))
+
+     (clojure.core/defn- constant-dependencies
+       "The `{id entry}` ordinary-`def` constants a captured definition reads."
+       [env descriptor]
+       (into (array-map)
+             (keep (clojure.core/fn [sym]
+                     (when-let [v (resolved-constant env sym)]
+                       [(linker/qualified-reference descriptor sym)
+                        (capture/constant-entry v)])))
+             (sort-by str (:dsp/value-symbols descriptor))))
+
      (clojure.core/defn- capture-definition-form
        "The macro's expansion for a captured definition: its quoted descriptor, or —
-  when it references external definitions — one that names them in
-  `:dsp/dependencies`.
+  when it references external definitions or `def` constants — one that names
+  them in `:dsp/dependencies`.
 
-  On the JVM each reference is a Var (`#'sym`), so redefining a callee is seen
-  live. In ClojureScript it is the namespace-qualified variable itself, which is
-  also what makes the compiler include the namespace and report a missing
-  require or a misspelling."
+  On the JVM each function reference is a Var (`#'sym`), so redefining a callee
+  is seen live. In ClojureScript it is the namespace-qualified variable itself,
+  which is also what makes the compiler include the namespace and report a
+  missing require or a misspelling. A constant is a `{:dsp/kind :constant …}`
+  map, which is plain data and survives `capture/carried-definitions` in either
+  world (§3.5)."
        [env descriptor]
-       (let [dependencies (linker/external-dependencies descriptor)]
-         (if (empty? dependencies)
+       (let [dependencies (linker/external-dependencies descriptor)
+             constants (constant-dependencies env descriptor)]
+         (if (and (empty? dependencies) (empty? constants))
            (list 'quote descriptor)
            (let [cljs? (boolean (:ns env))
                  entries (into (array-map)
                                (map (clojure.core/fn [[id reference]]
                                       [(list 'quote id)
                                        (if cljs? reference (list 'var reference))]))
-                               dependencies)]
+                               dependencies)
+                 entries (into entries
+                               (map (clojure.core/fn [[id entry]]
+                                      [(list 'quote id) entry]))
+                               constants)]
              (list 'assoc
                    (list 'quote descriptor)
                    :dsp/dependencies

@@ -302,7 +302,11 @@
    ;; fully-qualified id. They are validated on arrival by the linker, so a
    ;; shallow shape is enough here. `normalize` drops the key; `link` reads it
    ;; from the raw value before normalizing.
-   [:dsp/dependencies {:optional true} [:or nil? [:map-of symbol? [:map]]]]])
+   [:dsp/dependencies {:optional true} [:or nil? [:map-of symbol? [:map]]]]
+   ;; Value-position symbols the capture found (`§3.5`); the front end resolves
+   ;; them into `:dsp/dependencies` constant entries before the linker
+   ;; normalizes, and `normalize` drops the key.
+   [:dsp/value-symbols {:optional true} [:or nil? [:set symbol?]]]])
 
 (def ^:private SourceForm
   [:schema {:registry {::source-form
