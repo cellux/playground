@@ -87,6 +87,11 @@ does not invalidate the consuming files.
 **Remedy:** clear the build's cache (`.shadow-cljs/builds/<build-id>/`) and
 recompile when a macro's helper changes, or touch the consuming file.
 
+**Note (2027-01-01):** `omkamra.dev.frontend/clean-build!` now stops the build's
+watcher and deletes its `.shadow-cljs/builds/<build-id>/` cache and its `.dev/`
+output in one call, without stopping `:on-demand-http` or restarting the JVM. It
+validates the build id and refuses paths outside those roots.
+
 ## T7 — ClojureScript has no runtime namespace resolution
 
 **Symptom:** code that resolves a namespace at run time works on the JVM and
@@ -243,6 +248,11 @@ a large `:would-reload` beside a short `:changed` is not a refusal (that was T9)
 **Remedy:** reload the affected namespaces by name (`(tools/reload 'the.ns)`) in
 dependency order, or restart the JVM for a fresh baseline. Do not reach for
 `require :reload-all`; `RULES.md` `R3` has the full procedure.
+
+**Note (2027-01-01):** `(tools/reload)` now **throws** an `ex-info` whose
+`ex-data` is this whole report, so a `:refused` (or a `:errors` reload) cannot be
+returned as a map an agent reads past. The refusal itself is unchanged, and so is
+the remedy above.
 
 ## T17 — a facade var whose name is a child namespace breaks ClojureScript only
 
@@ -412,29 +422,12 @@ stale var, not a failing test.
 
 ## T27 — a failed Shadow build keeps serving the previous bundle
 
-**Symptom:** a page in the browser behaves like the code from *before* your edit —
-then, partway through a run, an exported function stops existing (`TypeError:
-window.… is not a function`), or a check fails with an error only the old code could
-have thrown.
-
-**Cause:** Shadow compiles on save and, when a build fails, keeps serving the last
-bundle that compiled. The watcher's failure is in its log, not in anything the page
-or the driver sees, so a browser run against a broken edit is a run against old
-code. The commonest way to break the build is `js*`: Squint wants a *literal* string
-with `~{}` holes, so `(js* (str "…" x "…"))` is rejected outright, which is what
-happened here.
-
-**Remedy:** after editing a `.cljs` page, compile it and read the result before
-running anything in a browser:
-
-```clojure
-(require '[shadow.cljs.devtools.api :as shadow])
-(shadow/compile :omkamra.dsp.harness.testbed)   ; throws on a failed build
-```
-
-`Build completed. … 0 compiled` means the watcher already had it; a `Build failure:`
-line names the file and line. Sleeping is not a substitute — the failure never
-resolves itself.
+resolved: `omkamra.dev.on-demand-http` now waits for an in-flight compile and
+answers HTTP **500** with the compiler error instead of the previous bundle
+(**504** on a compile-wait timeout), while `omkamra.dev.frontend/recompile!`
+throws on failure and `build-status` reports `:state :failed` with a concise
+`:error`, so a failed build can no longer be served unnoticed; raw `shadow/compile`
+still keeps the last good bundle, so read its output when calling it directly.
 
 ## T28 — a failed page call arrives as an anomaly, not an exception
 
@@ -511,6 +504,24 @@ page stops requiring it, and its old `cljs-runtime/<ns>.js` stays on disk lookin
 like evidence. `:omkamra.xmp` served a stale `omkamra.xmp.formats.mod.js` for
 several phases because nothing required `omkamra.xmp.formats.mod` any more.
 
+**Note (2027-01-01):** the *serving* half no longer hides a failure:
+`omkamra.dev.frontend/build-status` reports `:state :failed`, `recompile!` throws,
+and the on-demand server answers 500 rather than serving a stale bundle;
+`recompile!` also reports `:up-to-date? true` explicitly instead of an ambiguous
+`0 compiled`.
+
+The script-written-edit half was re-tested against Shadow 3.7.1 on `:omkamra.xmp`
+and does **not** reproduce as a permanent skip while autobuild is on: rewriting a
+source file with its mtime restored made the watcher recompile it (`compiled 9`,
+with the new marker in the emitted `.js`). What does reproduce is a narrower
+*race* — calling `recompile!` immediately after the write, before the watcher
+delivers the event, returns `{:state :ok :up-to-date? true :compiled 0}`, and the
+change is compiled moments later. No content invalidation was added for that; a
+status that looks up-to-date while the served output is stale means the watcher
+build was still in flight. Stale `cljs-runtime/*.js` left behind by a namespace
+that fell out of the graph *is* still unpruned (PLAN §1b deferred), so
+`clean-build!` when that matters.
+
 ## T31 — `OfflineAudioContext.suspend` is the only way to reach a worklet mid-render, and it counts seconds
 
 **Symptom:** a check that wants the scope to *answer* something at an exact frame
@@ -553,6 +564,11 @@ current.
 it calls. When a script and the REPL disagree about a change, suspect this before
 suspecting the code — the REPL's freshly required alias is the one telling the
 truth.
+
+**Note (2027-01-01):** `tools/reload` now adds a note to its report when a reload
+unloaded and reloaded namespaces while `user` holds definitions or an alias was
+repaired, naming this stale-`Var` hazard. It still does not re-evaluate
+a hand-loaded caller, so the remedy above stands.
 
 ## T33 — a path-limited `git stash push` rewinds the index for those paths
 

@@ -62,6 +62,13 @@ deliberately no option to reload everything: once the baseline no longer
 describes the tree, a wholesale unload/reload would be a guess and could stop
 half-complete.
 
+`reload` **throws** `ex-info` for a `:refused` or `:errors` reload, with the full
+report as `ex-data`, so a failure cannot be read past — do not wrap it in
+try/catch just to keep going. A namespace whose dependency failed is not unloaded
+and re-broken: it is left loaded and reported under `:skipped` (with the root
+failure to fix in `:blocked-by`), and fixing that root recovers it on the next
+reload. `:reloaded` and `:unchanged` return the report map normally.
+
 The refusal keys on how much of the tree **changed** at once, never on how many
 namespaces depend on what changed, so a one-file edit to a widely used namespace
 still reloads its dependents normally.
@@ -87,9 +94,14 @@ check itself: a check that cannot fail looks exactly like one that passes.
 
 Restart the development JVM after changing:
 
-- `shadow-cljs.edn`, because the build registry is created at startup;
 - `data_readers.cljc`, because data readers are loaded once per process;
 - dependency versions, because the running classpath is already fixed.
+
+`shadow-cljs.edn` is an exception: the embedded Shadow server records the
+file's content digest and restarts itself when it changes, so a build added or
+removed there is visible without a JVM restart. If the Shadow server was not
+started by this component (`:shadow-owned? false`), the frontend refuses to kill
+it and throws instead; restart that server yourself.
 
 ## R7 — Clear Shadow's cache after a dependency bump
 
@@ -97,6 +109,12 @@ After changing a dependency used by ClojureScript, remove `.shadow-cljs` before
 rebuilding. Shadow's per-namespace cache is not invalidated reliably by a
 dependency version change, so an apparently successful build can still run old
 dependency code.
+
+For one build's cache and output without touching the rest of `.shadow-cljs` or
+restarting the JVM, use `omkamra.dev.frontend/clean-build!`: it stops that
+build's watcher, deletes its `.shadow-cljs/builds/<build-id>/` and `.dev/`
+output, and does not rebuild. A dependency version still needs the full
+`.shadow-cljs` wipe and a JVM restart (`R6`), because it changes the classpath.
 
 ## R8 — Verify ClojureScript changes in the target runtime
 

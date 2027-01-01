@@ -8,7 +8,7 @@
   `omkamra.dev.frontend-test` reaches into `omkamra.dev.frontend.shadow`."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is use-fixtures]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [omkamra.dev.tools :as tools]
             [omkamra.dev.tools.reload :as reload]))
 
@@ -19,6 +19,7 @@
 (def ^:private failed-namespace! #'reload/failed-namespace!)
 (def ^:private initial-digest #'reload/initial-digest)
 (def ^:private wholesale-reload? #'reload/wholesale-reload?)
+(def ^:private advance-baseline? #'reload/advance-baseline?)
 ;; A threshold read as a value, so a test about it does not restate it.
 (def ^:private wholesale-reload-floor @#'reload/wholesale-reload-floor)
 ;; The tool's memory of what this session has loaded, so a test can forget.
@@ -54,6 +55,10 @@
   (doseq [namespace namespaces]
     (when (find-ns namespace)
       (remove-ns namespace))
+    ;; `remove-ns` clears the registry but not `require`'s own memory of what it
+    ;; has loaded, so a fixture left in `*loaded-libs*` would make a later
+    ;; `require` of the same name a silent no-op.
+    (dosync (alter @#'clojure.core/*loaded-libs* disj namespace))
     (swap! session-namespaces disj namespace)))
 
 (defn- load-fixture!
@@ -72,13 +77,22 @@
   [namespace name]
   (var-get (ns-resolve namespace name)))
 
-;; The reload scope persists across calls by design, so a test that scopes it to
-;; a temp directory would leave the tool pointed at a directory it then deletes.
-;; Put the classpath scope back once, after the last test.
+;; The reloader's state is process-global (`defonce`) because a live session
+;; depends on it, so the suite must not leave its own scope, baseline, aliases,
+;; or forgotten namespaces behind. Snapshot the atoms and put them back rather
+;; than reloading anything on teardown: the latter would run real classpath code
+;; and could break a session whose state the suite had mutated.
 (use-fixtures :once
   (fn [run]
-    (try (run)
-         (finally (tools/reload {})))))
+    (let [state-value @@#'reload/state
+          session-value @@#'reload/session-namespaces
+          alias-value @@#'reload/alias-registry]
+      (try
+        (run)
+        (finally
+          (reset! @#'reload/state state-value)
+          (reset! @#'reload/session-namespaces session-value)
+          (reset! @#'reload/alias-registry alias-value))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Reload
@@ -119,7 +133,9 @@
         (let [result (tools/reload)]
           (is (= :reloaded (:status result)))
           (is (some #(= {:in-ns owner :alias 't :target 'fixture.alias-target} %)
-                    (:aliases-repaired result))))
+                    (:aliases-repaired result)))
+          (is (re-find #"old Var" (str (:note result)))
+              "a repaired alias is itself a stale-Var hazard worth a reminder"))
         (is (identical? (get (ns-aliases object) 't)
                         (find-ns 'fixture.alias-target))
             "the alias follows the live namespace object, not the dead one")
@@ -235,13 +251,13 @@
         (forget! 'fixture.dep 'fixture.base)
         (delete-tree! directory)))))
 
-(deftest reload-pulls-in-an-unloaded-dependent-from-source
-  ;; Dependencies are declared in a namespace's `ns` form, so the reload graph
-  ;; must be built from source as well as from the live image. A namespace left
-  ;; unloaded — say, because its dependency failed to load — has no live image
-  ;; to ask, and must still come back when the dependency is fixed. Reading the
-  ;; graph from the live image alone loses exactly that case, and the namespace
-  ;; then stays missing while `reload` reports success.
+(deftest a-failed-dependency-skips-its-dependents
+  ;; Unloading a dependent whose dependency failed would re-run its `ns` form,
+  ;; re-`require` the broken namespace, fail again, and cascade the unload
+  ;; through everything downstream — leaving namespaces out of `*loaded-libs*`
+  ;; yet still required. The dependent is instead left loaded and reported under
+  ;; `:skipped` with the root failure to fix, and the whole subtree recovers on
+  ;; the next reload once that root is fixed.
   (let [directory (temp-directory)
         base (io/file directory "fixture_base.clj")
         dep (io/file directory "fixture_dep.clj")]
@@ -252,23 +268,90 @@
       (load-fixture! 'fixture.dep dep)
       (tools/reload {:dirs [directory]})
       (is (= 11 (fixture-var 'fixture.dep 'y)))
-      ;; Break the dependency: both fail, and the dependent is left unloaded.
+      ;; Break the dependency.
       (write-file! base "(ns fixture.base)\n(defn broken [\n")
-      (let [broken (tools/reload)]
-        (is (= :errors (:status broken)))
-        (is (= #{'fixture.base 'fixture.dep}
-               (set (map :namespace (:failed broken))))
-            "the dependent fails too, because its dependency did not load"))
-      (is (nil? (find-ns 'fixture.dep))
-          "and it is left unloaded")
-      ;; Fix the dependency. The unloaded dependent must come back from source.
+      (let [error (try (tools/reload) nil (catch clojure.lang.ExceptionInfo e e))
+            report (ex-data error)]
+        (is (= :errors (:status report)))
+        (is (= ['fixture.base] (mapv :namespace (:failed report))))
+        (is (= [{:namespace 'fixture.dep :blocked-by ['fixture.base]}]
+               (:skipped report))
+            "the dependent is skipped, not unloaded and re-broken")
+        (is (not (some #(= 'fixture.dep %) (:unloaded report)))
+            "and it was not unloaded"))
+      (is (some? (find-ns 'fixture.dep))
+          "the dependent stays loaded with its last good code")
+      (is (= 11 (fixture-var 'fixture.dep 'y)))
+      ;; Fix the dependency. The dependent must come back cleanly.
       (write-file! base "(ns fixture.base)\n(def x 2)\n")
       (let [fixed (tools/reload)]
-        (is (= '[fixture.base] (:changed fixed)))
+        (is (= '[fixture.base fixture.dep] (:reloaded fixed)))
+        (is (nil? (:skipped fixed))))
+      (is (= 12 (fixture-var 'fixture.dep 'y))
+          "and it recomputed against the new value")
+      (finally
+        (forget! 'fixture.dep 'fixture.base)
+        (delete-tree! directory)))))
+
+(deftest a-failed-dependency-skips-transitively
+  (let [directory (temp-directory)
+        a (io/file directory "fixture_chain_a.clj")
+        b (io/file directory "fixture_chain_b.clj")
+        d (io/file directory "fixture_chain_d.clj")]
+    (try
+      (write-file! a "(ns fixture.chain-a)\n(def x 1)\n")
+      (write-file! b (str "(ns fixture.chain-b (:require [fixture.chain-a :as a]))\n"
+                          "(def y (+ a/x 1))\n"))
+      (write-file! d (str "(ns fixture.chain-d (:require [fixture.chain-b :as b]))\n"
+                          "(def z (+ b/y 1))\n"))
+      (load-fixture! 'fixture.chain-a a)
+      (load-fixture! 'fixture.chain-b b)
+      (load-fixture! 'fixture.chain-d d)
+      (tools/reload {:dirs [directory]})
+      (is (= [2 3] [@(ns-resolve 'fixture.chain-b 'y)
+                    @(ns-resolve 'fixture.chain-d 'z)]))
+      ;; Break the root: both dependents must be skipped, and neither unloaded.
+      (write-file! a "(ns fixture.chain-a)\n(defn broken [\n")
+      (let [error (try (tools/reload) nil (catch clojure.lang.ExceptionInfo e e))
+            report (ex-data error)]
+        (is (= ['fixture.chain-a] (mapv :namespace (:failed report))))
+        (is (= [{:namespace 'fixture.chain-b :blocked-by ['fixture.chain-a]}
+                {:namespace 'fixture.chain-d :blocked-by ['fixture.chain-a]}]
+               (:skipped report))
+            "the root failure propagates through the intermediate")
+        (is (not (some #(contains? #{'fixture.chain-b 'fixture.chain-d} %)
+                       (:unloaded report)))
+            "neither dependent was unloaded"))
+      (is (some? (find-ns 'fixture.chain-b)))
+      (is (some? (find-ns 'fixture.chain-d)))
+      (finally
+        (forget! 'fixture.chain-a 'fixture.chain-b 'fixture.chain-d)
+        (delete-tree! directory)))))
+
+(deftest reload-recovers-an-unloaded-dependent-from-source
+  ;; The skip guard keeps a dependent loaded while its dependency is broken, so
+  ;; this exercises the recovery path directly: a namespace this session has run
+  ;; but the image no longer holds must be brought back from its own `ns` form.
+  (let [directory (temp-directory)
+        base (io/file directory "fixture_base.clj")
+        dep (io/file directory "fixture_dep.clj")]
+    (try
+      (write-file! base "(ns fixture.base)\n(def x 1)\n")
+      (write-file! dep "(ns fixture.dep (:require [fixture.base :as b]))\n(def y (+ b/x 10))\n")
+      (load-fixture! 'fixture.base base)
+      (load-fixture! 'fixture.dep dep)
+      (tools/reload {:dirs [directory]})
+      (is (= 11 (fixture-var 'fixture.dep 'y)))
+      ;; Simulate a failed reload having taken the dependent out of the image,
+      ;; while the session still remembers having run it.
+      (remove-ns 'fixture.dep)
+      (dosync (alter @#'clojure.core/*loaded-libs* disj 'fixture.dep))
+      (is (nil? (find-ns 'fixture.dep)))
+      (write-file! base "(ns fixture.base)\n(def x 2)\n")
+      (let [fixed (tools/reload)]
         (is (= '[fixture.base fixture.dep] (:reloaded fixed))
             "the unloaded dependent is pulled back in from its source require"))
-      (is (= 12 (when (find-ns 'fixture.dep) (fixture-var 'fixture.dep 'y)))
-          "and it recomputed against the new value")
+      (is (= 12 (fixture-var 'fixture.dep 'y)))
       (finally
         (forget! 'fixture.dep 'fixture.base)
         (delete-tree! directory)))))
@@ -320,7 +403,11 @@
       (write-file! good "(ns fixture.good)\n(def x 2)\n")
       (write-file! bad-a "(ns fixture.bad-a)\n(defn broken [x]\n")
       (write-file! bad-b "(ns fixture.bad-b)\n(defn broken [x]\n")
-      (let [result (tools/reload)]
+      (let [error (try (tools/reload) nil (catch clojure.lang.ExceptionInfo e e))
+            result (ex-data error)]
+        (is (instance? clojure.lang.ExceptionInfo error)
+            "a failed reload throws rather than returning a map to ignore")
+        (is (re-find #"reload failed" (ex-message error)))
         (is (= :errors (:status result)))
         (is (= #{'fixture.bad-a 'fixture.bad-b}
                (set (map :namespace (:failed result))))
@@ -331,6 +418,53 @@
         (is (= 2 (fixture-var 'fixture.good 'x))))
       (finally
         (forget! 'fixture.good 'fixture.bad-a 'fixture.bad-b)
+        (delete-tree! directory)))))
+
+(deftest a-file-with-a-skipped-namespace-does-not-advance-its-baseline
+  ;; The baseline guard lives in one place so it can be checked directly: a file
+  ;; may advance only when it has a reloaded namespace and no failed or skipped
+  ;; one. A file declaring both a reloaded and a skipped namespace must keep its
+  ;; digest, or the edit that recovers the skipped namespace goes undetected.
+  (let [failed #{'fixture.fail}
+        skipped #{'fixture.b}
+        reloaded #{'fixture.a}]
+    (is (advance-baseline? #{'fixture.a} failed skipped reloaded))
+    (is (not (advance-baseline? #{'fixture.b} failed skipped reloaded)))
+    (is (not (advance-baseline? #{'fixture.a 'fixture.b} failed skipped reloaded))
+        "a reloaded namespace does not save a file that also holds a skipped one")
+    (is (not (advance-baseline? #{'fixture.a 'fixture.fail} failed skipped reloaded))
+        "nor a file that also holds a failed one")
+    (is (not (advance-baseline? #{} failed skipped reloaded)))))
+
+(deftest reload-reminds-about-stale-user-vars
+  ;; `remove-ns` plus `load-file` is what makes `user` helpers hold old var
+  ;; objects, so a reload that replaced namespaces says so. The `user` namespace
+  ;; is never mutated here: the seam is rebound instead (`R1`).
+  (let [directory (temp-directory)
+        file (io/file directory "fixture_stale_var.clj")]
+    (try
+      (write-file! file "(ns fixture.stale-var)\n(def x 1)\n")
+      (load-file (.getPath file))
+      (tools/reload {:dirs [directory]})
+      (testing "a reload with `user` definitions carries the reminder"
+        (write-file! file "(ns fixture.stale-var)\n(def x 2)\n")
+        (let [result (with-redefs-fn {#'reload/user-has-interns? (fn [] true)}
+                       #(tools/reload))]
+          (is (= :reloaded (:status result)))
+          (is (re-find #"old Var" (str (:note result))))))
+      (testing "no reminder when `user` is empty and no alias was repaired"
+        (write-file! file "(ns fixture.stale-var)\n(def x 3)\n")
+        (let [result (with-redefs-fn {#'reload/user-has-interns? (fn [] false)}
+                       #(tools/reload))]
+          (is (= :reloaded (:status result)))
+          (is (not (re-find #"old Var" (str (:note result)))))))
+      (testing "no reminder on an unchanged reload"
+        (let [result (with-redefs-fn {#'reload/user-has-interns? (fn [] true)}
+                       #(tools/reload))]
+          (is (= :unchanged (:status result)))
+          (is (not (re-find #"old Var" (str (:note result)))))))
+      (finally
+        (forget! 'fixture.stale-var)
         (delete-tree! directory)))))
 
 (deftest reload-explicit-target-forces-without-a-baseline
@@ -464,8 +598,10 @@
       (tools/create-persistent-alias!
        {:in-ns 'user :alias 'stub-fixture :target namespace-symbol})
       (write-file! file "(ns fixture.stub)\n(defn broken [x]\n")
-      (let [result (tools/reload)
+      (let [error (try (tools/reload) nil (catch clojure.lang.ExceptionInfo e e))
+            result (ex-data error)
             alias-target (get (ns-aliases (find-ns 'user)) 'stub-fixture)]
+        (is (instance? clojure.lang.ExceptionInfo error))
         (is (= :errors (:status result)))
         (is (some #(= namespace-symbol (:namespace %)) (:failed result)))
         (is (not= namespace-symbol (ns-name alias-target))
@@ -587,7 +723,9 @@
       ;; Every file changes at once: a replaced or corrupted baseline, and the
       ;; one situation detection cannot tell from a real edit.
       (write-all! 100)
-      (let [result (tools/reload)]
+      (let [error (try (tools/reload) nil (catch clojure.lang.ExceptionInfo e e))
+            result (ex-data error)]
+        (is (instance? clojure.lang.ExceptionInfo error))
         (is (= :refused (:status result)))
         (is (= [] (:reloaded result)))
         (is (= wholesale-reload-floor (:would-reload result)))

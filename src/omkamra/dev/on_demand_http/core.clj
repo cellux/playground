@@ -80,18 +80,135 @@
   ;; is the browser app's page namespace.
   (some-> (endpoint-symbols uri) second first))
 
+;; ---------------------------------------------------------------------------
+;; Failure reporting
+;; ---------------------------------------------------------------------------
+
+(def ^:private fatal-error-types
+  "JVM `Error`s a request must not swallow into an HTTP 500.
+
+  These say the JVM itself is in trouble; continuing to serve the request loop
+  would hide the failure rather than report it, so they are rethrown."
+  [OutOfMemoryError ThreadDeath])
+
+(defn- fatal-error?
+  [throwable]
+  (boolean (some #(instance? % throwable) fatal-error-types)))
+
+(def ^:private max-message-length 2000)
+(def ^:private max-data-length 800)
+(def ^:private max-frame-count 12)
+(def ^:private max-frame-length 240)
+
+(defn- bounded
+  [text limit]
+  (let [text (str text)]
+    (if (> (count text) limit) (str (subs text 0 limit) "…") text)))
+
+(defn- root-throwable
+  [throwable]
+  (if-let [cause (ex-cause throwable)] (recur cause) throwable))
+
+(defn- throwable-location
+  "The `file:line:column` a `Throwable` names, from `ex-data` or a
+  `CompilerException`'s own source and line fields, or nil."
+  [throwable]
+  (let [data (try (ex-data throwable) (catch Throwable _ nil))
+        compiler? (instance? clojure.lang.Compiler$CompilerException throwable)
+        field (fn [name]
+                (when compiler?
+                  (try
+                    (.getField clojure.lang.Compiler$CompilerException name)
+                    (catch Throwable _ nil))))
+        file (or (:file data) (:clojure.error/source data)
+                 (when-let [f (field "source")]
+                   (let [value (.get f throwable)]
+                     (when (and value (not= value "NO_SOURCE_PATH")) value))))
+        line (or (:line data) (:clojure.error/line data)
+                 (when-let [f (field "line")]
+                   (let [value (.get f throwable)]
+                     (when (and (integer? value) (pos? value)) value))))
+        column (or (:column data) (:clojure.error/column data))]
+    (when (or file line column)
+      (str (or file "?")
+           (when line (str ":" line))
+           (when column (str ":" column))))))
+
+(defn- format-stack-frames
+  [throwable]
+  (let [frames (->> (.getStackTrace ^Throwable throwable)
+                    (take max-frame-count)
+                    (map #(str "  " (bounded % max-frame-length))))]
+    (when (seq frames)
+      (str "stack:\n" (str/join "\n" (concat frames
+                                             (when (> (alength (.getStackTrace ^Throwable throwable))
+                                                      max-frame-count)
+                                               ["  …"])))))))
+
+(defn- error-body
+  "A concise, plain-text description of a failed request.
+
+  Bounded in every dimension — message, `ex-data`, and stack frames — so a
+  pathological failure still produces a response rather than a second error."
+  [uri throwable]
+  (let [root (root-throwable throwable)
+        location (throwable-location throwable)
+        data (try (ex-data throwable) (catch Throwable _ nil))
+        lines (cond-> [(str "Request failed: " uri)
+                       ""
+                       (bounded (str (.getName (class throwable))
+                                     (when-let [message (ex-message throwable)]
+                                       (str ": " message)))
+                                max-message-length)]
+                location (conj (str "  at " location))
+                (not (identical? root throwable))
+                (conj "" (bounded (str "caused by " (.getName (class root))
+                                       (when-let [message (ex-message root)]
+                                         (str ": " message)))
+                                  max-message-length))
+                (seq data)
+                (conj "" (str "ex-data: "
+                              (try (bounded (pr-str data) max-data-length)
+                                   (catch Throwable _ "<unprintable>")))))]
+    (str (str/join "\n" lines)
+         (when-let [frames (format-stack-frames throwable)]
+           (str "\n\n" frames))
+         "\n")))
+
+(defn- error-response
+  "A Ring HTTP 500 whose body names the failure; never itself throws."
+  [request throwable]
+  {:status 500
+   :headers {"content-type" "text/plain; charset=utf-8"
+             "cache-control" "no-store"}
+   :body (try
+           (error-body (:uri request) throwable)
+           (catch Throwable _
+             (str "Request failed: " (:uri request) "\n\n"
+                  "error while formatting the failure: " (class throwable) "\n")))})
+
 (defn- handler
   "Serve staged deploy previews, generated CLJS assets, Ring handlers, then
-  registered CLJS pages."
+  registered CLJS pages.
+
+  An unexpected failure in any branch becomes an informative plain-text HTTP
+  500 rather than an empty body, because `http-kit`'s default hides the cause
+  an agent needs. Fatal JVM `Error`s are rethrown instead. `resolve-handler`
+  keeps throwing when called directly: only dispatch catches."
   [compiler request]
-  (or (deploy-preview/response request)
-      (frontend/asset-response compiler (:uri request))
-      (when-let [descriptor (resolve-handler (:uri request))]
-        (let [handler-var (:handler-var descriptor)]
-          (@handler-var request)))
-      (when-let [namespace-name (page-namespace (:uri request))]
-        (frontend/page-response compiler namespace-name))
-      (not-found request)))
+  (try
+    (or (deploy-preview/response request)
+        (frontend/asset-response compiler (:uri request))
+        (when-let [descriptor (resolve-handler (:uri request))]
+          (let [handler-var (:handler-var descriptor)]
+            (@handler-var request)))
+        (when-let [namespace-name (page-namespace (:uri request))]
+          (frontend/page-response compiler namespace-name))
+        (not-found request))
+    (catch Throwable throwable
+      (if (fatal-error? throwable)
+        (throw throwable)
+        (error-response request throwable)))))
 
 (defmethod ig/init-key :omkamra.dev.on-demand-http/server
   [_ {:keys [compiler] :as options}]

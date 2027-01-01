@@ -10,6 +10,7 @@
   finished staging directory into place."
   (:require [clojure.java.io :as io]
             [omkamra.dev.deploy.site :as site]
+            [omkamra.dev.frontend.shadow :as frontend]
             [shadow.build.closure :as closure]
             [shadow.cljs.devtools.api :as shadow])
   (:import [java.nio.file Files]))
@@ -109,11 +110,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Build
 ;; ---------------------------------------------------------------------------
-
-(defonce ^:private release-lock
-  ;; Shadow's runtime and build registry are process-global; a release and a
-  ;; watch worker must never interleave runtime initialization or teardown.
-  (Object.))
 
 (defn- merge-defines
   [build-config app]
@@ -219,7 +215,7 @@
                            (merge (release-overrides app))
                            (merge-defines app))
         state (try
-                (locking release-lock
+                (frontend/with-shadow-lifecycle-lock
                   (shadow/with-runtime
                     (shadow/release* release-config {})))
                 (catch Throwable error

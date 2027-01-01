@@ -653,6 +653,43 @@
   (when-not (:initialized? @state)
     (configure! nil)))
 
+(defn- user-has-interns?
+  "True when the `user` namespace holds definitions a reload would invalidate.
+
+  A reload `remove-ns`es and reloads, so a helper compiled in `user` keeps
+  calling the *old* var objects. The check is a small seam deliberately: a test
+  can rebind it instead of mutating the live `user` namespace (`R1`)."
+  []
+  (boolean (some-> (find-ns 'user) ns-interns seq)))
+
+(defn- reload-failure-message
+  "A concise `ex-info` message for a `:refused` or `:errors` reload."
+  [status {:keys [failed skipped note]}]
+  (case status
+    :refused
+    (str "reload refused: " (or note "the baseline no longer describes the tree"))
+    :errors
+    (let [names (mapv :namespace failed)
+          blocked (count skipped)]
+      (str "reload failed: " (count names) " namespace(s): "
+           (str/join ", " (map str (take 5 names)))
+           (when (> (count names) 5) ", …")
+           (when (pos? blocked)
+             (str "; " blocked " dependent namespace(s) skipped"))
+           ". Fix the failure(s) and reload again."))))
+
+(defn- advance-baseline?
+  "Whether a scanned file's recorded digest may advance after a reload.
+
+  A file advances only when some namespace it declares was reloaded and none was
+  failed or skipped. A file that declares both a reloaded namespace and a
+  skipped one must keep its old digest, or the next `(reload)` would miss the
+  edit that recovers the skipped namespace."
+  [namespaces failed-names skipped-names reloaded-names]
+  (and (some reloaded-names namespaces)
+       (not-any? failed-names namespaces)
+       (not-any? skipped-names namespaces)))
+
 (defn- run-reload!
   [explicit]
   (ensure-initialized!)
@@ -708,43 +745,73 @@
         order (if wholesale? [] (topological-sort closure dependencies-of))
         outcome (reduce
                  (fn [result namespace]
-                   (cond
-                     (contains? protected-namespaces (str namespace))
-                     (update result :deferred conj namespace)
+                   (let [failed-so-far (into #{} (map :namespace) (:failed result))
+                         skipped-so-far (into #{} (map :namespace) (:skipped result))
+                         blocked-by (:blocked-by result)
+                         ;; A namespace whose dependency failed must not be
+                         ;; unloaded: its `ns` form would re-`require` the broken
+                         ;; namespace, fail, and cascade the unload through
+                         ;; everything downstream. Skip it instead, and carry the
+                         ;; *root* failures forward so the report names the one
+                         ;; namespace to fix.
+                         blocking (into (sorted-set)
+                                        (mapcat (fn [dependency]
+                                                  (cond
+                                                    (contains? failed-so-far dependency)
+                                                    [dependency]
 
-                     (empty? (get ns->files namespace))
-                     (if (unload! namespace)
-                       (update result :unloaded conj namespace)
-                       (update result :failed conj
-                               {:namespace namespace
-                                :message "no source file found for this namespace"}))
+                                                    (contains? skipped-so-far dependency)
+                                                    (get blocked-by dependency [])
 
-                     :else
-                     (let [files (get ns->files namespace)
-                           keep-names (into #{} (mapcat #(get-in parsed [% :keeps] #{}))
-                                            files)
-                           kept (capture-keeps namespace keep-names)]
-                       (unload! namespace)
-                       (let [throwable (try
-                                         (load-all! files)
-                                         (mark-loaded! namespace)
-                                         (restore-keeps! namespace kept)
-                                         nil
-                                         (catch Throwable throwable
-                                           (unload! namespace)
-                                           throwable))]
-                         (if throwable
-                           (-> result
-                               (update :unloaded conj namespace)
-                               (update :failed conj (failure namespace throwable)))
-                           (-> result
-                               (update :reloaded conj namespace)
-                               (update :unloaded conj namespace)
-                               (update :kept assoc namespace (set (keys kept)))))))))
-                 {:reloaded [] :unloaded [] :failed [] :deferred [] :kept {}}
+                                                    :else nil)))
+                                        (dependencies-of namespace))]
+                     (cond
+                       (contains? protected-namespaces (str namespace))
+                       (update result :deferred conj namespace)
+
+                       (seq blocking)
+                       (-> result
+                           (update :skipped conj
+                                   {:namespace namespace
+                                    :blocked-by (vec blocking)})
+                           (assoc-in [:blocked-by namespace] (set blocking)))
+
+                       (empty? (get ns->files namespace))
+                       (if (unload! namespace)
+                         (update result :unloaded conj namespace)
+                         (update result :failed conj
+                                 {:namespace namespace
+                                  :message "no source file found for this namespace"}))
+
+                       :else
+                       (let [files (get ns->files namespace)
+                             keep-names (into #{} (mapcat #(get-in parsed [% :keeps] #{}))
+                                              files)
+                             kept (capture-keeps namespace keep-names)]
+                         (unload! namespace)
+                         (let [throwable (try
+                                           (load-all! files)
+                                           (mark-loaded! namespace)
+                                           (restore-keeps! namespace kept)
+                                           nil
+                                           (catch Throwable throwable
+                                             (unload! namespace)
+                                             throwable))]
+                           (if throwable
+                             (-> result
+                                 (update :unloaded conj namespace)
+                                 (update :failed conj (failure namespace throwable)))
+                             (-> result
+                                 (update :reloaded conj namespace)
+                                 (update :unloaded conj namespace)
+                                 (update :kept assoc namespace (set (keys kept))))))))))
+                 {:reloaded [] :unloaded [] :failed [] :deferred [] :kept {}
+                  :skipped [] :blocked-by {}}
                  order)
         failed (:failed outcome)
         failed-names (set (map :namespace failed))
+        skipped (:skipped outcome)
+        skipped-names (set (map :namespace skipped))
         reloaded-names (set (:reloaded outcome))
         ;; Advance the baseline only for files whose namespaces were actually
         ;; (re)loaded. A file that was merely *scanned* keeps its old digest, so
@@ -754,12 +821,11 @@
         new-known (reduce
                    (fn [known file]
                      (let [namespaces (get file->ns file)]
-                       (cond
-                         (some failed-names namespaces) known
-                         (some reloaded-names namespaces)
+                       (if (advance-baseline? namespaces failed-names skipped-names
+                                              reloaded-names)
                          (assoc known file {:digest (get-in scan [:digests file])
                                             :parsed (get parsed file)})
-                         :else known)))
+                         known)))
                    (apply dissoc known (:missing scan))
                    (:files scan))
         kept (vec (sort (keep (fn [[namespace names]]
@@ -793,27 +859,39 @@
                   (conj "nothing changed; name a namespace to reload it")
                   (seq stale)
                   (conj (str (count stale) " namespace(s) changed and were not "
-                             "reloaded: (reload) picks them up")))]
-      (cond-> {:status status
-               :changed (vec (sort root-set))
-               :reloaded (vec (:reloaded outcome))
-               :unloaded (vec (:unloaded outcome))
-               :kept kept
-               :failed (vec failed)
-               :deferred (vec (sort (:deferred outcome)))
-               :scanned (count (:files scan))}
-        (seq aliases-repaired)
-        (assoc :aliases-repaired aliases-repaired)
-        (seq not-loaded)
-        (assoc :not-loaded {:count (count not-loaded)
-                            :sample (vec (take not-loaded-sample-size not-loaded))})
-        wholesale?
-        (assoc :would-reload (count closure))
-        (seq stale)
-        (assoc :stale {:count (count stale)
-                       :sample (vec (take not-loaded-sample-size stale))})
-        (seq notes)
-        (assoc :note (str/join " " notes))))))
+                             "reloaded: (reload) picks them up"))
+                  (and (seq reloaded-names)
+                       (or (seq aliases-repaired)
+                           (and (not (contains? reloaded-names 'user))
+                                (user-has-interns?))))
+                  (conj (str "namespaces were unloaded and reloaded, so existing "
+                             "`user` helpers or `load-file`d scripts may still "
+                             "reference old Var objects: re-evaluate them")))
+          report (cond-> {:status status
+                          :changed (vec (sort root-set))
+                          :reloaded (vec (:reloaded outcome))
+                          :unloaded (vec (:unloaded outcome))
+                          :kept kept
+                          :failed (vec failed)
+                          :deferred (vec (sort (:deferred outcome)))
+                          :scanned (count (:files scan))}
+                   (seq skipped)
+                   (assoc :skipped (vec (sort-by :namespace skipped)))
+                   (seq aliases-repaired)
+                   (assoc :aliases-repaired aliases-repaired)
+                   (seq not-loaded)
+                   (assoc :not-loaded {:count (count not-loaded)
+                                       :sample (vec (take not-loaded-sample-size not-loaded))})
+                   wholesale?
+                   (assoc :would-reload (count closure))
+                   (seq stale)
+                   (assoc :stale {:count (count stale)
+                                  :sample (vec (take not-loaded-sample-size stale))})
+                   (seq notes)
+                   (assoc :note (str/join " " notes)))]
+      (if (contains? #{:refused :errors} status)
+        (throw (ex-info (reload-failure-message status report) report))
+        report))))
 
 (defn reload
   "Reload a namespace set and report compactly.
@@ -865,6 +943,16 @@
   whose baseline no longer describes the tree needs a fresh process — restart the
   dev server — which is the one remedy that cannot half-succeed. Naming
   namespaces still works.
+
+  A reload that fails, or that refuses, **throws** rather than returning a map a
+  caller might ignore: `ex-info` whose `ex-data` is the full report, so
+  `(do (reload) (run-tests))` cannot quietly run tests against a broken image.
+  `:reloaded` and `:unchanged` return the report normally, whatever else it
+  carries. An `:errors` report lists every failure under `:failed` and every
+  namespace it declined to unload under `:skipped`, each as
+  `{:namespace N :blocked-by [root-failed-sym ...]}`: a namespace whose
+  dependency failed is left *loaded* and untouched rather than unloaded into a
+  cascade, and fixing the root failure and reloading recovers it.
 
   Every failure is reported, not just the first."
   ([] (with-lock (run-reload! nil)))

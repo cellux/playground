@@ -32,10 +32,34 @@
   [build]
   (shadow/worker-running? build))
 
+(defn build-status
+  "Return a compact, serializable compilation status for `build-or-namespace`.
+
+  `:state` is `:not-started`, `:compiling`, `:ok`, or `:failed`; it is separate
+  from `:watching?`. `:compiled` counts files in the latest compile, `:up-to-date?`
+  is true when that compile had nothing to do, `:warnings` and `:error` are
+  concise serializable data, and `:timestamp` is epoch millis. Never throws for
+  an unwatched build; that is `{:state :not-started :watching? false}`."
+  [build-or-namespace]
+  (shadow/build-status build-or-namespace))
+
 (defn recompile!
-  "Synchronously recompile a running Shadow build."
+  "Synchronously recompile a **watched** Shadow build and return its status.
+
+  Throws `ex-info` when the build is not watched or the compile fails (the
+  failed status map is the `ex-data`); on success it returns the `build-status`
+  map, distinguishing a fresh compile from `:up-to-date? true`."
   [build]
   (shadow/recompile! build))
+
+(defn clean-build!
+  "Delete a build's Shadow cache and `.dev/` output and reset its status.
+
+  Does not start Shadow and does not rebuild; refuses unknown build ids and any
+  path escaping `.shadow-cljs/builds/` or `.dev/`. Returns
+  `{:build-id :stopped-watcher? :deleted-paths}`."
+  [build-or-namespace]
+  (shadow/clean-build! build-or-namespace))
 
 (defn list-runtimes
   "List connected runtimes for all builds or one build."

@@ -16,9 +16,12 @@
 
       {:playwright pw :browser browser :page page}
 
-  Pass it to `close!` when done. `with-page` wraps that lifecycle for a single
-  evaluation. A session is ordinary data, so it can be stored in a var and
-  reused across REPL evaluations — the usual agent workflow.
+  Pass it to `close!` when done. Every session `launch!` returns stays in a
+  process-global registry until closed, so `close-all!` can release every live
+  browser at once; a JVM shutdown hook calls it on clean exit. `with-page`
+  wraps the lifecycle for a single evaluation. A session is ordinary data, so
+  it can be stored in a var and reused across REPL evaluations — the usual
+  agent workflow.
 
   Launch options are the useful subset: `:browser` (`:chromium`, `:firefox`,
   `:webkit`), `:headless`, `:url`, `:ready`, `:timeout`, `:executable-path`,
@@ -147,16 +150,129 @@
     :webkit (spel/launch-webkit pw opts)
     (spel/launch-chromium pw opts)))
 
+;; ---------------------------------------------------------------------------
+;; Session registry
+;; ---------------------------------------------------------------------------
+
+(defonce ^:private ^{:doc "Every session `launch!` has returned and not yet
+  closed, keyed by `(:playwright session)`. The key is the Playwright instance,
+  not the whole session map, so a caller that `assoc`es extra keys onto a
+  session can still close it. Sessions started through raw `spel` are not
+  tracked; only `launch!` registers."}
+  active-sessions
+  (atom {}))
+
+(defn- session-key
+  [session]
+  (:playwright session))
+
+(defn- register-session!
+  [session]
+  (swap! active-sessions assoc (session-key session) session)
+  session)
+
+(defn- deregister-session!
+  [session]
+  (swap! active-sessions dissoc (session-key session))
+  nil)
+
+(defn- close-session-with-errors
+  "Close `session`'s page, browser, and Playwright instance individually,
+  deregistering it, and return any concise per-resource errors.
+
+  Closing one resource never prevents closing the next, and the function never
+  throws."
+  [{:keys [page browser playwright] :as session}]
+  (let [close-resource (fn [resource label close-fn]
+                         (when resource
+                           (try
+                             (close-fn resource)
+                             nil
+                             (catch Throwable throwable
+                               {:resource label
+                                :message (str (.getName (class throwable))
+                                              (when-let [message (ex-message throwable)]
+                                                (str ": " message)))}))))
+        errors (->> [(close-resource page :page spel/close-page!)
+                     (close-resource browser :browser spel/close-browser!)
+                     (close-resource playwright :playwright spel/close!)]
+                    (remove nil?)
+                    vec)]
+    (deregister-session! session)
+    errors))
+
 (defn close!
   "Close a session map and release its browser and Playwright instance.
 
   Accepts the map `launch!` returned; missing or already-closed resources are
-  ignored, and further calls are harmless."
-  [{:keys [page browser playwright]}]
-  (when page (try (spel/close-page! page) (catch Throwable _ nil)))
-  (when browser (try (spel/close-browser! browser) (catch Throwable _ nil)))
-  (when playwright (try (spel/close! playwright) (catch Throwable _ nil)))
+  ignored, further calls are harmless, and the session is always removed from
+  the active registry. Deliberately never throws, so it is safe in a `finally`
+  and never masks the exception a `with-page` body was already throwing."
+  [session]
+  (try
+    (close-session-with-errors session)
+    (catch Throwable _ nil))
   nil)
+
+(defn close-all!
+  "Close every session `launch!` started and not yet closed.
+
+  Snapshots and clears the registry first, then closes each session
+  independently, so one failure never blocks the rest. Returns
+  `{:closed n :errors [...]}`, where `:errors` are concise per-resource maps.
+
+  Covers sessions launched through this namespace and a clean JVM exit; it
+  cannot help a `SIGKILL`, and it does not know about direct `spel` callers."
+  []
+  (let [[snapshot _] (swap-vals! active-sessions (constantly {}))
+        errors (reduce
+                (fn [errors session]
+                  (into errors
+                        (try
+                          (close-session-with-errors session)
+                          (catch Throwable throwable
+                            [{:resource :session
+                              :message (str (.getName (class throwable))
+                                            (when-let [message (ex-message throwable)]
+                                              (str ": " message)))}]))))
+                []
+                (vals snapshot))]
+    {:closed (count snapshot)
+     :errors errors}))
+
+(def ^:private shutdown-hook-marker
+  "omkamra.dev.playwright/shutdown-hook-registered")
+
+(defn- shutdown-hook-registered?
+  []
+  (some? (System/getProperty shutdown-hook-marker)))
+
+(defn- register-shutdown-hook!
+  "Register the one JVM shutdown hook, or report it already registered.
+
+  The guard is a JVM-global marker, not `defonce`: `omkamra.dev.tools/reload`
+  unloads this namespace before loading it again, so a `defonce` init runs on
+  every reload, and `restore-keeps!` discards only the new value, not the hook
+  the init registered."
+  []
+  (locking shutdown-hook-marker
+    (if (shutdown-hook-registered?)
+      :already-registered
+      (do
+        (System/setProperty shutdown-hook-marker "registered")
+        (.addShutdownHook
+         (Runtime/getRuntime)
+         (Thread. ^Runnable
+          (fn []
+            (try
+              (close-all!)
+              (catch Throwable _ nil)))
+                  "omkamra-dev-playwright-close-all"))
+        :registered))))
+
+;; Registering on load is intentional and idempotent: the JVM-global marker,
+;; not the namespace, decides, so `tools/reload` never adds a second hook.
+(register-shutdown-hook!)
 
 (defn launch!
   "Create Playwright, launch a browser, open a page, and return a session.
@@ -173,7 +289,9 @@
   * `:launch`          extra spel launch options merged over the defaults.
 
   Returns `{:playwright :browser :page}`, or an anomaly map when a step fails
-  (in which case everything already started is cleaned up first)."
+  (in which case everything already started is cleaned up first). A session
+  returned successfully is registered for `close!` / `close-all!`; an anomaly or
+  unexpected exception during startup cleans up and never registers."
   ([] (launch! {}))
   ([{:keys [browser headless url ready timeout executable-path launch]
      :or {browser :chromium headless true}}]
@@ -190,14 +308,18 @@
            (let [p (spel/new-page b)]
              (if (anomaly? p)
                (do (spel/close-browser! b) (spel/close! pw) p)
-               (let [session {:playwright pw :browser b :page p}
-                     nav (when url (navigate p url))]
-                 (if (anomaly? nav)
-                   (do (close! session) nav)
-                   (let [ready-result (when ready (wait-for p ready timeout))]
-                     (if (anomaly? ready-result)
-                       (do (close! session) ready-result)
-                       session))))))))))))
+               (let [session {:playwright pw :browser b :page p}]
+                 (try
+                   (let [nav (when url (navigate p url))]
+                     (if (anomaly? nav)
+                       (do (close! session) nav)
+                       (let [ready-result (when ready (wait-for p ready timeout))]
+                         (if (anomaly? ready-result)
+                           (do (close! session) ready-result)
+                           (register-session! session)))))
+                   (catch Throwable throwable
+                     (close! session)
+                     (throw throwable))))))))))))
 
 (defmacro with-page
   "Run `body` with `sym` bound to a page from `launch!`, then close it.

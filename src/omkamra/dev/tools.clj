@@ -18,7 +18,9 @@
     `:not-loaded`. A namespace a *failed* reload left unloaded is still the
     tool's business, because it has run here.
   * `reload` reports every failure, not just the first, in a compact,
-    serializable map. A call with nothing to do says so explicitly.
+    serializable map. A reload that **fails** or **refuses** throws `ex-info`
+    with that map as `ex-data`, so a caller cannot ignore it. A call with
+    nothing to do says so explicitly.
   * A detection-driven reload that finds **most of the tree** changed at once
     refuses and says so, rather than act on a baseline that no longer describes
     the tree. There is deliberately no option that reloads everything: restart
@@ -52,9 +54,19 @@
   The result has `:status` (`:reloaded`, `:unchanged`, `:errors`, or `:refused`),
   `:changed` (the roots), `:reloaded` and `:unloaded` (topological order),
   `:kept`, `:failed` (all of them, each with a concise `:message` and location),
-  `:scanned`, `:not-loaded` as a `{:count :sample}` summary of the namespaces a
-  reload declined to load, and `:would-reload` when a reload was refused. No
-  exception objects are returned.
+  `:skipped` (namespaces left untouched because a dependency failed, each as
+  `{:namespace N :blocked-by [root-failed-sym ...]}`), `:scanned`, `:not-loaded`
+  as a `{:count :sample}` summary of the namespaces a reload declined to load,
+  and `:would-reload` when a reload was refused. No exception objects are
+  returned.
+
+  A reload whose `:status` is `:refused` or `:errors` **throws** an `ex-info`
+  whose `ex-data` is this full report instead of returning it — a failure an
+  agent might otherwise read past and then test stale code against. `:reloaded`
+  and `:unchanged` always return the map, even when it carries `:deferred`,
+  `:stale`, `:not-loaded`, or `:aliases-repaired`. Within an `:errors` reload the
+  independent namespaces still reload, their baseline still advances, and
+  aliases are still repaired.
 
   Detection can lose the tree — a baseline that no longer describes it, after a
   check-out or a corruption, makes *every* file look changed — so a
