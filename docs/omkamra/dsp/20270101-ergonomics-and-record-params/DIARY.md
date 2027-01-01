@@ -789,3 +789,81 @@ key paths (`:voices.vib.phase`) already read correctly.
 **63/63** (js), **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage
 **96, 0 unowned**; the XMP JVM suite green at **199/3,745**; `clj-kondo` and
 `cljfmt` clean on the touched paths; the testbed build reports zero warnings.
+
+---
+
+## 2027-01-02T00:15Z — P8c: the XMP record-index packing
+
+After this entry: XMP JVM suite **202 tests / 3,764 assertions / 0 failures**;
+the `:omkamra.xmp` browser build compiles (**0 warnings**, clean build); the
+kernel compiles for **all four targets** (both variants); `clj-kondo` and
+`cljfmt` clean on every touched path.
+
+- **`omkamra.xmp.state`** (P8c-1) defines the eight `:data` layout shapes
+  (`header-layout`, `channel-layout`, `instrument-layout`,
+  `subinstrument-layout`, `envelope-layout`, `sample-layout`, `program-layout`,
+  `event-layout`) with `omkamra.dsp.layout/defstruct`. It requires only
+  `omkamra.dsp.layout`. `pack.cljc`'s `*fields` vectors and `header-index` are
+  derived from those shapes, so the packer and the kernel cannot drift; a test
+  also pins `module/event-fields` to `event-layout`.
+- **The packer's writes** use the shared shapes (`field-index` on
+  `state/header-layout`, …); `pack/event` and `pack/subinstrument` read through
+  the *record* index, not an element offset.
+- **The kernel** (`kernel.cljc`) declares every struct-typed region with
+  `:struct` and reads it through `data-field`: `header`, `channels`,
+  `instruments`, `subinstruments`, `envelopes`, `samples`, `program`, `tracks`.
+  `envelope-field` (a dynamic field index) was inlined to `data-field` calls;
+  `subinstrument-of` now returns a record index, so its callers dropped their
+  `(* sub 16)`. `keymaps`, `envelope-points`, `orders`, `patterns`, `pcm`,
+  `midi-macros` and `order-times` stay scalar reads — they are not in the plan's
+  struct list, and their strides are small and local.
+- **Record indices** (P8c-3): `track-plan` gives each distinct track an event
+  index; `write-instruments!` stores a subinstrument record index; the kernel
+  reads `(data-field :tracks (+ track row) :note)` and
+  `(data-field :subinstruments sub :sample)`. `header-version` is **9**, naming
+  the change.
+- **`D77`**: `omkamra.xmp.module`'s malli schema and `valid?`/`explain` are
+  `:clj`-only (the player never validates a module), so
+  `cljs-require-closure` of `omkamra.xmp.pack` is
+  `{omkamra.xmp.pack omkamra.xmp.module omkamra.xmp.state omkamra.dsp.layout}`.
+  `pack_test`'s `the-packer-pulls-no-compiler-into-a-player-bundle` computes
+  that closure with `clojure.tools.reader`'s `:features #{:cljs}` view (which
+  `clojure.core/read` cannot give) and fails on any `malli`/`squint`/`sci`/
+  `omkamra.dsp{,.compiler,.descriptor,.linker,.ir}`; pointed at
+  `omkamra.dsp.compiler` it bites. **Caveat:** the *whole* `:omkamra.xmp` page
+  build still carries `malli`, because it requires `omkamra.xmp.kernel` →
+  `omkamra.dsp` → `source`/`compiler`; that path is the page compiler's, not the
+  packer's, and is outside P8c.
+- **New checks:** `pack_test`'s shape/dependency tests; `kernel_test`'s
+  `the-kernel-compiles-for-every-target` (four targets × both variants). A first
+  pass at the kernel conversion failed with `ArrayIndexOutOfBoundsException` —
+  the packer's raw-offset track math and the kernel's new `data-field` disagreed
+  until `pack/event` was fixed — which is why the two halves landed together.
+
+**P8 (all three parts) is done.** Next is P10 (the `omkamra.xmp` proving
+refactor), then P11.
+
+---
+
+## HANDOFF (after P8c)
+
+**Next:** P10 — the `omkamra.xmp` proving refactor (§3.11). P8 is complete:
+the shared `:data` shapes live in `omkamra.xmp.state`, the packer and kernel read
+them by name, and offsets are record indices. P10 continues from here:
+
+- move the `:state`-side shapes (`player-state`, `lfo-state`, `filter-state`,
+  `voice-state` with nested `lfo-state` sub-records) into `omkamra.xmp.state`
+  beside the `:data` shapes;
+- convert the 146 `^:process-scoped` helpers in `sequencer.cljc`, `mixer.cljc`
+  and `voices.cljc` to `:struct`/`[:struct]` parameters;
+- replace magic numbers, `trunc-div`, flag ops, `if`-chains and duplication per
+  `§3.11`; the `data-field` conversion P8c began is the pattern to extend.
+
+**Then:** P11 — tooling, docs, the final gate (`.clj-kondo` hooks for
+`omkamra.dsp.layout/defstruct` `:params`/`:process :data`, supersessions,
+`ARCHITECTURE.md`/`xmp/AGENTS.md`).
+
+**Verified state.** XMP JVM suite green at **202/3,764**; `:omkamra.xmp` browser
+build 0 warnings; kernel compiles for all four targets; `clj-kondo`/`cljfmt`
+clean. (The DSP `run-all!` was last green at P9 — **549/4,096** JVM, **96/96**
+page, **63/63** js, **66/66** wasm — and no `omkamra.dsp` source changed since.)

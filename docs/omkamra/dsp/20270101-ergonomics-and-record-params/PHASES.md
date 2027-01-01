@@ -200,16 +200,22 @@ prefixes so `suites/coverage` stays `:total? true`. This is the runtime half of
 **Gate (met):** the two page rows pass (`JavaScript struct-typed data region`,
 `Wasm struct-typed data region`); the testbed build compiles.
 
-## P8c — XMP record-index packing (§3.9)
+## P8c — XMP record-index packing (§3.9) *(done)*
 
-Shared `:data` layout structs in `omkamra.xmp.state` (or `pack`); `pack.cljc` and
-`scan.cljc` `:subinstruments`/`:tracks` as record indices (`header-version` 8 →
-9); the kernel reads the struct-typed regions through `data-field`; the `D77`
-dependency check that `omkamra.xmp.pack` pulls no compiler dep.
+Shared `:data` layout structs in `omkamra.xmp.state` (requiring only
+`omkamra.dsp.layout`); the packer's field vectors derived from them; the
+kernel's `:data` regions declared `:struct` and read through `data-field`;
+`:subinstrument-offset` and a pattern's track offsets as record indices
+(`header-version` 8 → 9); `omkamra.xmp.module`'s malli schema made Clojure-only;
+the `D77` dependency check.
 
-**Gate:** JVM and XMP suites green; `omkamra.xmp.pack` imports no
-`malli`/`squint`/`sci`/`omkamra.dsp.compiler`; all four targets read/write the
-kernel's struct-typed `:data`.
+**Gate (met):** XMP JVM suite green (**202/3,764**); `cljs-require-closure` of
+`omkamra.xmp.pack` is `{omkamra.xmp.pack omkamra.xmp.module omkamra.xmp.state
+omkamra.dsp.layout}` — no `malli`/`squint`/`sci`/`omkamra.dsp.compiler`; the
+kernel compiles for `:interpreter`, `:jvm`, `:js` and `:wasm` (both variants);
+the `:omkamra.xmp` browser build compiles with 0 warnings; `clj-kondo` and
+`cljfmt` clean. The DSP `run-all!` is unaffected (no `omkamra.dsp` source
+changed).
 
 ## P9 — ABI-neutral state field reader (§3.10) *(done)*
 

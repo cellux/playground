@@ -66,8 +66,12 @@
   the sample's own `:c2spd` (a loader fills it in per sample, so a MOD-family
   file keeps PAL where the module reports NTSC), and the header's copy was never
   the one the engine used. 8 added `:has-midi-macros` and the `:midi-macros`
-  region (the IT macro table, D63)."
-  8)
+  region (the IT macro table, D63). 9 made the instrument's
+  `:subinstrument-offset` and a pattern's track offsets *record indices* rather
+  than element offsets (`§3.9`): the kernel reads a subinstrument or an event
+  by `data-field`, with no `(* n 16)` or `(* n 8)` in between, so the region's
+  element layout is the `omkamra.xmp.state` shape's alone."
+  9)
 
 (def ^:private header-index
   ;; Through the shared shape, not the vector's position: a field the kernel
@@ -256,20 +260,25 @@
 (defn- track-plan
   "Assign every distinct track an integer offset into the shared track region,
   in first-encounter order. Returns `{:tracks [track…] :offsets {track offset}
-  :ints n}`."
+  :events n :ints n}`."
   [patterns]
   (reduce (fn [plan pattern]
             (reduce (fn [plan track]
                       (if (contains? (:offsets plan) track)
                         plan
-                        (let [offset (:ints plan)]
+                        ;; `offset` is a *record* index: track event `row` lives
+                        ;; at `offset + row` in the event region, and the kernel
+                        ;; reads its fields by name (`§3.9`). `:ints` is still
+                        ;; the region's length in elements.
+                        (let [offset (:events plan)]
                           (-> plan
                               (update :tracks conj track)
                               (assoc-in [:offsets track] offset)
+                              (update :events + (count track))
                               (update :ints + (* track-event-size (count track)))))))
                     plan
                     (:tracks pattern)))
-          {:tracks [] :offsets {} :ints 0}
+          {:tracks [] :offsets {} :events 0 :ints 0}
           patterns))
 
 (defn- envelope-point-count
@@ -426,6 +435,9 @@
         (aset instruments-region (+ base (field-index instrument-fields
                                                       :subinstrument-count))
               (int (count subs)))
+        ;; A *record* index (`§3.9`): the kernel reads
+        ;; `(data-field :subinstruments offset :sample)` and the stride is the
+        ;; `omkamra.xmp.state/subinstrument-layout` shape's.
         (aset instruments-region (+ base (field-index instrument-fields
                                                       :subinstrument-offset))
               (int sub-cursor))
@@ -446,7 +458,7 @@
         ;; Subinstruments.
         (dotimes [sub-index (count subs)]
           (let [sub (nth subs sub-index)
-                sub-base (+ sub-cursor (* sub-index subinstrument-size))]
+                sub-base (* (+ (long sub-cursor) (long sub-index)) subinstrument-size)]
             (aset subinstruments-region (+ sub-base (field-index subinstrument-fields
                                                                  :volume))
                   (int (:volume sub)))
@@ -516,7 +528,7 @@
           (recur (inc index)
                  (next instruments)
                  (+ (long keymap-cursor) (* 2 (count keymap)))
-                 (+ (long sub-cursor) (* subinstrument-size (count subs)))
+                 (+ (long sub-cursor) (count subs))
                  envelope-index
                  points-cursor)))
       instruments-region)))
@@ -688,7 +700,8 @@
   (inc (long (:channels (:meta packed)))))
 
 (defn pattern
-  "Pattern `index` as `{:rows n :track-offsets [int…]}`, one offset per channel."
+  "Pattern `index` as `{:rows n :track-offsets [int…]}` — one track *record
+  index* per channel (`§3.9`)."
   [packed index]
   (let [stride (pattern-stride packed)
         region (get-in packed [:regions :patterns])
@@ -701,9 +714,9 @@
 (defn event
   "The 8-integer event at `(pattern, channel, row)`."
   [packed pattern-index channel row]
-  (let [track-offset (long (nth (:track-offsets (pattern packed pattern-index)) channel))
+  (let [track (long (nth (:track-offsets (pattern packed pattern-index)) channel))
         region (get-in packed [:regions :tracks])
-        base (+ track-offset (* (long row) track-event-size))]
+        base (* (+ track (long row)) track-event-size)]
     (mapv (fn [field] (region-value region (+ base field))) (range track-event-size))))
 
 (defn event-field
@@ -750,8 +763,8 @@
   [packed index sub-index]
   (let [instrument (instrument packed index)
         region (get-in packed [:regions :subinstruments])
-        base (+ (long (:subinstrument-offset instrument))
-                (* (long sub-index) subinstrument-size))]
+        base (* (+ (long (:subinstrument-offset instrument)) (long sub-index))
+                subinstrument-size)]
     (into {} (map (fn [field]
                     [field (region-value region
                                          (+ base (field-index subinstrument-fields field)))]))

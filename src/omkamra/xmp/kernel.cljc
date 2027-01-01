@@ -33,7 +33,8 @@
   (:require [omkamra.dsp :as dsp]
             [omkamra.xmp.gen :as gen]
             [omkamra.xmp.mixer :as mixer]
-            [omkamra.xmp.sequencer :as sequencer]))
+            [omkamra.xmp.sequencer :as sequencer]
+            [omkamra.xmp.state :as state]))
 
 (gen/defplayer-variants
   [["" {:mixer :ideal}]
@@ -491,24 +492,32 @@
                            {:name bpm :type :int}
                            {:name playing :type :int}
                            {:name time-ms :type :float}]
-               :data [{:name :header :type :i32 :access :read}
+               :data [{:name :header :type :i32 :access :read
+                       :struct state/header-layout}
                       {:name :orders :type :i32 :access :read}
                       {:name :patterns :type :i32 :access :read}
-                      {:name :tracks :type :i32 :access :read}
-                      {:name :channels :type :i32 :access :read}
-                      {:name :instruments :type :i32 :access :read}
+                      {:name :tracks :type :i32 :access :read
+                       :struct state/event-layout}
+                      {:name :channels :type :i32 :access :read
+                       :struct state/channel-layout}
+                      {:name :instruments :type :i32 :access :read
+                       :struct state/instrument-layout}
                       {:name :keymaps :type :i32 :access :read}
-                      {:name :subinstruments :type :i32 :access :read}
-                      {:name :envelopes :type :i32 :access :read}
+                      {:name :subinstruments :type :i32 :access :read
+                       :struct state/subinstrument-layout}
+                      {:name :envelopes :type :i32 :access :read
+                       :struct state/envelope-layout}
                       {:name :envelope-points :type :i32 :access :read}
-                      {:name :samples :type :i32 :access :read}
+                      {:name :samples :type :i32 :access :read
+                       :struct state/sample-layout}
                       {:name :pcm :type :i16 :access :read}
                     ;; The IT MIDI macro table (D63): one token stream per macro,
                     ;; `midi-macro-size` cells each, `midi-param-count`
                     ;; parametered macros then `midi-fixed-count` fixed ones.
                     ;; All `-1` when the module carries no table.
                       {:name :midi-macros :type :i32 :access :read}
-                      {:name :program :type :i32 :access :read}
+                      {:name :program :type :i32 :access :read
+                       :struct state/program-layout}
                     ;; The time each order starts, from the scan: what the clock
                     ;; is reset *to* when the walk leaves an order (`libxmp`'s
                     ;; `xxo_info[ord].time`, which `next_order` loads).

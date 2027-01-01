@@ -24,7 +24,9 @@
   `no-event`), and a sample's PCM is a sequence of signed 16-bit frames (an
   8-bit source is scaled by 256), so the kernel has one sample path rather than
   one per source width."
-  (:require [malli.core :as malli]))
+  ;; malli validates a module; the player never does, and the schema would pull
+  ;; `malli` into a browser bundle (`D77`), so it is a Clojure-side aid only.
+  #?(:clj (:require [malli.core :as malli])))
 
 ;; ---------------------------------------------------------------------------
 ;; Formats, quirks and flags
@@ -327,6 +329,9 @@
 
 (def ^:private Event [:tuple :int :int :int :int :int :int :int :int])
 (def ^:private Track [:vector Event])
+;; clj-kondo sees the ClojureScript branch too, where these schemas have no
+;; user: `Module` and the validation that names them are Clojure-only above.
+#_{:clj-kondo/ignore [:unused-private-var]}
 (def ^:private Pattern
   [:map {:closed true}
    [:rows :int]
@@ -364,6 +369,7 @@
    [:initial-filter-cutoff {:optional true} :int]
    [:initial-filter-resonance {:optional true} :int]])
 
+#_{:clj-kondo/ignore [:unused-private-var]}
 (def ^:private Instrument
   [:map {:closed true}
    [:name {:optional true} :string]
@@ -407,6 +413,7 @@
 (def ^:private Pcm
   [:fn {:error/message "a sequence of signed 16-bit PCM frames"} pcm?])
 
+#_{:clj-kondo/ignore [:unused-private-var]}
 (def ^:private Sample
   "A sample holds only what the engine reads from a *sample*: its frames, its
   loops and its base rate. Volume, pan, transpose and finetune are the
@@ -435,34 +442,36 @@
                                    :loop-full :sustain-loop :sustain-bidir :stereo]]]
    [:data Pcm]])
 
-(def Module
-  "The normalized module. `:data` of a sample is any `nth`-able sequence of
+#?(:clj
+   (do
+     (def Module
+       "The normalized module. `:data` of a sample is any `nth`-able sequence of
   signed 16-bit frames — a vector in a test, a `short-array`/`Int16Array` in a
   parser — so a large sample need not be boxed on its way to the pool."
-  [:map {:closed true}
-   [:format [:enum :mod :flt :st :s3m :xm :it]]
-   [:name {:optional true} :string]
-   [:type {:optional true} :string]
-   [:tracker-version {:optional true} :int]
-   [:master-volume {:optional true} :int]
-   [:channels :int]
-   [:orders [:vector :int]]
-   [:channel-defaults {:optional true}
-    [:vector [:map {:closed true}
-              [:pan {:optional true} :int]
-              [:volume {:optional true} :int]
-              [:flags {:optional true} [:set [:enum :mute :surround :split]]]]]]
-   [:restart {:optional true} :int]
-   [:initial-speed {:optional true} :int]
-   [:initial-bpm {:optional true} :int]
-   [:global-volume {:optional true} :int]
+       [:map {:closed true}
+        [:format [:enum :mod :flt :st :s3m :xm :it]]
+        [:name {:optional true} :string]
+        [:type {:optional true} :string]
+        [:tracker-version {:optional true} :int]
+        [:master-volume {:optional true} :int]
+        [:channels :int]
+        [:orders [:vector :int]]
+        [:channel-defaults {:optional true}
+         [:vector [:map {:closed true}
+                   [:pan {:optional true} :int]
+                   [:volume {:optional true} :int]
+                   [:flags {:optional true} [:set [:enum :mute :surround :split]]]]]]
+        [:restart {:optional true} :int]
+        [:initial-speed {:optional true} :int]
+        [:initial-bpm {:optional true} :int]
+        [:global-volume {:optional true} :int]
    ;; The maximum `:global-volume` can hold, which is also the unit it is on:
    ;; 64 for the trackers that reserve a byte for it, 128 for Impulse Tracker.
    ;; Both the `Vxx` effect parameter and the mixer's scale are on it, so a
    ;; parser cannot normalize it away without changing the parameters too.
-   [:global-volume-base {:optional true} :int]
-   [:flags {:optional true}
-    [:set [:enum :linear-frequency :instrument-mode :stereo :amiga-mod-range]]]
+        [:global-volume-base {:optional true} :int]
+        [:flags {:optional true}
+         [:set [:enum :linear-frequency :instrument-mode :stereo :amiga-mod-range]]]
    ;; Impulse Tracker can carry a MIDI macro table (`IT_MIDI_CONFIG`): sixteen
    ;; `SFx` parameter macros and 128 `Zxx` fixed ones, each a NUL-terminated
    ;; string of at most 31 bytes. A file with the flag set has a table even when
@@ -471,27 +480,27 @@
    ;; `:param` is `SF0`..`SFF` (0..15), `:fixed` is the value `Zxx` carries above
    ;; `0x80` (0..127). The parser writes `nil` for a file without one, so a
    ;; present key is always either a table or `nil` rather than absent.
-   [:midi-macros {:optional true}
-    [:maybe
-     [:map {:closed true}
-      [:param [:vector :string]]
-      [:fixed [:vector :string]]]]]
-   [:quirks {:optional true} [:set [:enum :s3m-loop :env-fade :protracker :rt-once
-                                    :st3-bugs :fine-fx :vol-in-all :pitch-in-all
-                                    :per-pat :vol-down :uni-slide :it-vol-por
-                                    :inv-loop :ins-vol :virtual :filter
-                                    :ignore-stray-por :keyoff-fade :vib-half
-                                    :vib-in-all :vib-inverse :pre-env :it-old-fx
-                                    :s3m-retrig :ft2-env :ft2-bugs :marker :no-bpm
-                                    :arpeggio-mem :reset-channel]]]
-   [:flow-mode {:optional true}
-    [:set [:enum :loop-global-target :loop-global-count :loop-end-advances
-           :loop-end-cancels :loop-pattern-reset :loop-init-samerow
-           :loop-first-effect :loop-one-at-a-time :loop-ignore-target
-           :loop-delay-break :loop-delay-jump :loop-unset-break
-           :loop-unset-jump :loop-shared-break :jump-then-break :jump-queued
-           :jump-no-row-set]]]
-   [:read-event-type {:optional true} [:enum :mod :ft2 :st3 :it :med]]
+        [:midi-macros {:optional true}
+         [:maybe
+          [:map {:closed true}
+           [:param [:vector :string]]
+           [:fixed [:vector :string]]]]]
+        [:quirks {:optional true} [:set [:enum :s3m-loop :env-fade :protracker :rt-once
+                                         :st3-bugs :fine-fx :vol-in-all :pitch-in-all
+                                         :per-pat :vol-down :uni-slide :it-vol-por
+                                         :inv-loop :ins-vol :virtual :filter
+                                         :ignore-stray-por :keyoff-fade :vib-half
+                                         :vib-in-all :vib-inverse :pre-env :it-old-fx
+                                         :s3m-retrig :ft2-env :ft2-bugs :marker :no-bpm
+                                         :arpeggio-mem :reset-channel]]]
+        [:flow-mode {:optional true}
+         [:set [:enum :loop-global-target :loop-global-count :loop-end-advances
+                :loop-end-cancels :loop-pattern-reset :loop-init-samerow
+                :loop-first-effect :loop-one-at-a-time :loop-ignore-target
+                :loop-delay-break :loop-delay-jump :loop-unset-break
+                :loop-unset-jump :loop-shared-break :jump-then-break :jump-queued
+                :jump-no-row-set]]]
+        [:read-event-type {:optional true} [:enum :mod :ft2 :st3 :it :med]]
    ;; The module's pitch base: the rate a C-4 period plays at, which is what an
    ;; Amiga tracker's note numbers mean and what a PC tracker overrides. A
    ;; *loader* fact (D23), like `:flow-mode`, because it follows the tracker
@@ -503,20 +512,20 @@
    ;; rate the loader had when the samples were read, before this field was
    ;; adjusted. The two disagree exactly there, and the sample's is the audible
    ;; one.
-   [:c4-rate {:optional true} :int]
-   [:instruments {:optional true} [:vector Instrument]]
-   [:samples {:optional true} [:vector Sample]]
-   [:patterns [:vector Pattern]]])
+        [:c4-rate {:optional true} :int]
+        [:instruments {:optional true} [:vector Instrument]]
+        [:samples {:optional true} [:vector Sample]]
+        [:patterns [:vector Pattern]]])
 
-(defn valid?
-  "True when `module` matches the model."
-  [module]
-  (malli/validate Module module))
+     (defn valid?
+       "True when `module` matches the model."
+       [module]
+       (malli/validate Module module))
 
-(defn explain
-  "A malli explanation of why `module` does not match the model, or nil."
-  [module]
-  (malli/explain Module module))
+     (defn explain
+       "A malli explanation of why `module` does not match the model, or nil."
+       [module]
+       (malli/explain Module module))))
 
 ;; ---------------------------------------------------------------------------
 ;; Order-table helpers

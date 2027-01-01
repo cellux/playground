@@ -19,6 +19,7 @@
   playback (below) shared by every test."
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
+            [omkamra.xmp.kernel :as kernel]
             [omkamra.xmp.formats.mod :as mod]
             [omkamra.xmp.formats.it :as it]
             [omkamra.xmp.formats.s3m :as s3m]
@@ -147,6 +148,16 @@
 ;; ---------------------------------------------------------------------------
 ;; The gate
 ;; ---------------------------------------------------------------------------
+
+(deftest the-kernel-compiles-for-every-target
+  ;; The kernel's data regions are struct-typed (`§3.9`): every target lowers a
+  ;; `data-field` to the same constant `:data-load`, so a read by field name is
+  ;; not a JVM-only feature. Running the artifact on JavaScript/Wasm is the
+  ;; player page's own check; that it is produced is this suite's.
+  (doseq [target [:interpreter :jvm :js :wasm]
+          definition [#'kernel/kernel #'kernel/kernel-faithful]]
+    (is (some? (dsp/compile definition {:target target :entry :process}))
+        (str (name target) " compiled " (:name definition)))))
 
 (deftest the-kernel-walks-the-program-the-scan-wrote
   (let [{:keys [walk scan]} @played

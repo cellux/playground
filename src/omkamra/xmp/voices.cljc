@@ -153,10 +153,9 @@
   [{:name chn :type :int} {:name sample :type :int}]
   (if (< sample 0)
     0.0
-    (let [base (* sample 8)
-          flags (data-load :samples (+ base 7))
+    (let [flags (data-field :samples sample :flags)
           loops (if (< 0 (bit-and flags 2))
-                  (if (< 0 (data-load :samples (+ base 3))) 1 0)
+                  (if (< 0 (data-field :samples sample :loop-end)) 1 0)
                   0)
           ;; A sample's *sustain* loop plays until the note is *released*, and
           ;; then the sample's own loop takes over: `libxmp` gates the sustain
@@ -172,18 +171,18 @@
           ;; `portamento_sustain.it` — loops eight samples where the reference
           ;; loops sixteen.
           sustain (if (and (< 0 (bit-and flags 32))
-                           (< 0 (data-load :samples (+ base 5)))
+                           (< 0 (data-field :samples sample :sustain-end))
                            (= 0 (bit-and (get-field voices chn :note-flags) 1024)))
                     1
                     0)]
       (do
-        (set-field! voices chn :pcm-base (data-load :samples base))
-        (set-field! voices chn :c2spd (data-load :samples (+ base 6)))
-        (set-field! voices chn :length (data-load :samples (+ base 1)))
+        (set-field! voices chn :pcm-base (data-field :samples sample :pcm-offset))
+        (set-field! voices chn :c2spd (data-field :samples sample :c2spd))
+        (set-field! voices chn :length (data-field :samples sample :length))
         (set-field! voices chn :flags flags)
         (if (= 1 sustain)
-          (do (set-field! voices chn :loop-start (data-load :samples (+ base 4)))
-              (set-field! voices chn :loop-end (data-load :samples (+ base 5)))
+          (do (set-field! voices chn :loop-start (data-field :samples sample :sustain-start))
+              (set-field! voices chn :loop-end (data-field :samples sample :sustain-end))
               (set-field! voices chn :loop-bidir (if (< 0 (bit-and flags 64)) 1 0))
               0.0)
           (if (= 0 loops)
@@ -191,8 +190,8 @@
                 (set-field! voices chn :loop-end 0)
                 (set-field! voices chn :loop-bidir 0)
                 0.0)
-            (do (set-field! voices chn :loop-start (data-load :samples (+ base 2)))
-                (set-field! voices chn :loop-end (data-load :samples (+ base 3)))
+            (do (set-field! voices chn :loop-start (data-field :samples sample :loop-start))
+                (set-field! voices chn :loop-end (data-field :samples sample :loop-end))
                 (set-field! voices chn :loop-bidir (if (< 0 (bit-and flags 4)) 1 0))
                 0.0)))))))
 
@@ -236,22 +235,16 @@
   {:return-type :int}
   [{:name ins :type :int} {:name which :type :int}]
   (if (< 0 ins)
-    (+ (data-load :instruments (+ (* (- ins 1) 16) 6)) which)
+    (+ (data-field :instruments (- ins 1) :envelope-offset) which)
     -1))
-
-(dsp/defn ^:process-scoped envelope-field
-  "One field of an envelope header, by its position in `pack/envelope-fields`."
-  {:return-type :int}
-  [{:name base :type :int} {:name field :type :int}]
-  (data-load :envelopes (+ (* base 8) field)))
 
 (dsp/defn ^:process-scoped envelope-on?
   "Whether an envelope is enabled *and* has points: the two checks `libxmp`
   guards the whole machine with."
   {:return-type :int}
   [{:name base :type :int}]
-  (if (and (< -1 base) (< 0 (envelope-field base 1)))
-    (if (< 0 (bit-and (envelope-field base 0) 1)) 1 0)
+  (if (and (< -1 base) (< 0 (data-field :envelopes base :point-count)))
+    (if (< 0 (bit-and (data-field :envelopes base :flags) 1)) 1 0)
     0))
 
 (dsp/defn ^:process-scoped envelope-flag?
@@ -259,7 +252,7 @@
   16 the sustain *loop* and 32 the carry."
   {:return-type :int}
   [{:name base :type :int} {:name bit :type :int}]
-  (if (< 0 (bit-and (envelope-field base 0) bit)) 1 0))
+  (if (< 0 (bit-and (data-field :envelopes base :flags) bit)) 1 0))
 
 (dsp/defn ^:process-scoped envelope-point
   "One coordinate of one envelope point: `which` 0 is the tick, 1 the value.
@@ -268,7 +261,7 @@
   {:return-type :int}
   [{:name base :type :int} {:name point :type :int} {:name which :type :int}]
   (data-load :envelope-points
-             (+ (envelope-field base 7) (* point 2) which)))
+             (+ (data-field :envelopes base :points-offset) (* point 2) which)))
 
 (dsp/defn trunc-div
   "C's integer division, which truncates toward zero — `libxmp` interpolates an
@@ -292,7 +285,7 @@
   [{:name base :type :int} {:name x :type :int} {:name default :type :int}]
   (if (or (= 0 (envelope-on? base)) (< x 0))
     default
-    (let [last-point (- (envelope-field base 1) 1)
+    (let [last-point (- (data-field :envelopes base :point-count) 1)
           last-x (envelope-point base last-point 0)]
       (if (or (<= last-x x) (= 0 last-point))
         (envelope-point base last-point 1)
@@ -338,11 +331,11 @@
       x
       (let [has-loop (envelope-flag? base 4)
             has-sus (envelope-flag? base 2)
-            sus-point (envelope-field base 3)
-            lpe-point (envelope-field base 6)
+            sus-point (data-field :envelopes base :sustain)
+            lpe-point (data-field :envelopes base :loop-end)
             sus (envelope-point base sus-point 0)
-            sue (envelope-point base (envelope-field base 4) 0)
-            lps (envelope-point base (envelope-field base 5) 0)
+            sue (envelope-point base (data-field :envelopes base :sustain-end) 0)
+            lps (envelope-point base (data-field :envelopes base :loop-start) 0)
             lpe (envelope-point base lpe-point 0)
             at-sus-end (if (= sus-point lpe-point) 1 0)]
         (if (:reader-it player)
@@ -387,7 +380,7 @@
   [{:name base :type :int} {:name x :type :int}]
   (if (= 0 (envelope-on? base))
     0
-    (let [last-point (- (envelope-field base 1) 1)]
+    (let [last-point (- (data-field :envelopes base :point-count) 1)]
       (if (< (envelope-point base last-point 0) x)
         (if (= 0 (envelope-point base last-point 1)) -1 1)
         0))))
@@ -409,7 +402,7 @@
   (if (= 0 (envelope-on? base))
     0
     (if (and (= 1 (envelope-flag? base 2)) (= 0 (envelope-flag? base 4)))
-      (if (= x (envelope-point base (envelope-field base 3) 0)) 1 0)
+      (if (= x (envelope-point base (data-field :envelopes base :sustain) 0)) 1 0)
       0)))
 
 (dsp/defn ^:process-scoped reset-envelopes
@@ -418,13 +411,13 @@
   instruments (`xc->v_idx = -1` is the reference's way of saying *start over*)."
   [{:name chn :type :int} {:name ins :type :int}]
   (do
-    (if (= 0 (bit-and (envelope-field (envelope-base ins 0) 0) 32))
+    (if (= 0 (bit-and (data-field :envelopes (envelope-base ins 0) :flags) 32))
       (do (set-field! voices chn :v-idx -1) 0)
       0)
-    (if (= 0 (bit-and (envelope-field (envelope-base ins 1) 0) 32))
+    (if (= 0 (bit-and (data-field :envelopes (envelope-base ins 1) :flags) 32))
       (do (set-field! voices chn :p-idx -1) 0)
       0)
-    (if (= 0 (bit-and (envelope-field (envelope-base ins 2) 0) 32))
+    (if (= 0 (bit-and (data-field :envelopes (envelope-base ins 2) :flags) 32))
       (do (set-field! voices chn :f-idx -1) 0)
       0)
     0.0))
@@ -467,10 +460,10 @@
   {:return-type :int}
   [{:name instrument :type :int}]
   (if (and (< 0 instrument) (<= instrument (:instrument-count player))
-           (< 0 (data-load :instruments (+ (* (- instrument 1) 16) 2)))) 1 0))
+           (< 0 (data-field :instruments (- instrument 1) :subinstrument-count))) 1 0))
 
 (dsp/defn ^:process-scoped subinstrument-of
-  "The subinstrument `key` maps to in `instrument`, as a byte offset into the
+  "The subinstrument `key` maps to in `instrument`, as a record index into the
   subinstrument region — or -1 when there is none. `libxmp`'s
   `get_subinstrument`, whose two unusual cases a tracker needs.
 
@@ -482,16 +475,19 @@
   [{:name instrument :type :int} {:name key :type :int}]
   (if (= 0 (instrument-valid? instrument))
     -1
-    (let [record (* (- instrument 1) 16)
-          first-sub (data-load :instruments (+ record 3))]
-      (if (and (<= 0 key) (< key (data-load :instruments (+ record 5))))
-        (let [mapped (data-load :keymaps (+ (data-load :instruments (+ record 4))
+    (let [record (- instrument 1)
+          first-sub (data-field :instruments record :subinstrument-offset)]
+      (if (and (<= 0 key) (< key (data-field :instruments record :keymap-length)))
+        (let [mapped (data-load :keymaps (+ (data-field :instruments record :keymap-offset)
                                             (* key 2)))]
-          (if (and (<= 0 mapped) (< mapped (data-load :instruments (+ record 2)))
+          (if (and (<= 0 mapped)
+                   (< mapped (data-field :instruments record :subinstrument-count))
                    (not= 0xff mapped))
-            (+ first-sub (* mapped 16))
+            (+ first-sub mapped)
             -1))
-        (if (< 0 (data-load :instruments (+ record 2))) first-sub -1)))))
+        (if (< 0 (data-field :instruments record :subinstrument-count))
+          first-sub
+          -1)))))
 
 (dsp/defn ^:process-scoped keymap-transpose
   "The transpose this instrument's keymap adds to `key`, which the pitch a note
@@ -499,9 +495,10 @@
   subinstrument."
   {:return-type :int}
   [{:name instrument :type :int} {:name key :type :int}]
-  (let [record (* (- instrument 1) 16)]
-    (if (and (<= 0 key) (< key (data-load :instruments (+ record 5))))
-      (data-load :keymaps (+ (data-load :instruments (+ record 4)) (* key 2) 1))
+  (let [record (- instrument 1)]
+    (if (and (<= 0 key) (< key (data-field :instruments record :keymap-length)))
+      (data-load :keymaps (+ (data-field :instruments record :keymap-offset)
+                             (* key 2) 1))
       0)))
 
 (dsp/defn ^:process-scoped random-value
@@ -590,7 +587,7 @@
   {:return-type :int}
   [{:name sample :type :int}]
   (if (and (<= 0 sample) (< sample (:sample-count player))
-           (< 0 (data-load :samples (+ (* sample 8) 1)))) 1 0))
+           (< 0 (data-field :samples sample :length))) 1 0))
 
 (dsp/defn ^:process-scoped ft2-note-patch
   "The instrument, the sample and the key a note leaves on the channel in FT2 —
@@ -611,7 +608,7 @@
         named (if (< 0 ins) ins (get-field voices chn :old-ins))
         valid (instrument-valid? named)
         sub (if (= 1 valid) (subinstrument-of named key) -1)
-        sample (if (<= 0 sub) (data-load :subinstruments (+ sub 10)) -1)]
+        sample (if (<= 0 sub) (data-field :subinstruments sub :sample) -1)]
     (do
       ;; FT2's note block also parks the tremor counter on its suppress bit,
       ;; so a note that begins under a running tremor sounds
@@ -751,12 +748,12 @@
   (let [base (subinstrument-of instrument key)]
     (if (< base 0)
       0.0
-      (let [sample (data-load :subinstruments (+ base 10))
-            nna (data-load :subinstruments (+ base 11))
-            dct (data-load :subinstruments (+ base 12))]
+      (let [sample (data-field :subinstruments base :sample)
+            nna (data-field :subinstruments base :nna)
+            dct (data-field :subinstruments base :dct)]
         (do
           (if (and (= 0 suppress) (< 0 dct))
-            (check-dct chn instrument sample key nna dct (data-load :subinstruments (+ base 13)))
+            (check-dct chn instrument sample key nna dct (data-field :subinstruments base :dca))
             0.0)
           (if (and (= 0 suppress) (< 0 (get-field voices chn :active))
                    (< 0 (get-field voices chn :act)))
@@ -822,13 +819,13 @@
                        (get-field voices chn :ins)))
         key (- note 1)
         base (subinstrument-of instrument key)
-        sample-at-base (if (<= 0 base) (data-load :subinstruments (+ base 10)) -1)]
+        sample-at-base (if (<= 0 base) (data-field :subinstruments base :sample) -1)]
     (if (and (<= 0 base) (= 1 (playable-sample? sample-at-base)))
       (let [transposed (+ key (keymap-transpose instrument key)
-                          (data-load :subinstruments (+ base 3)))
+                          (data-field :subinstruments base :transpose))
             pitch (if (and (:reader-ft2 player) (= 11 transposed))
                     (get-field voices chn :note) transposed)
-            sample (data-load :subinstruments (+ base 10))]
+            sample (data-field :subinstruments base :sample)]
         (do
           ;; An IT row with a note takes the voice back into its sample's
           ;; *sustain* loop: `read_event_it` clears `NOTE_SAMPLE_RELEASE` when
@@ -845,7 +842,7 @@
                 0.0)
             0.0)
           (set-field! voices chn :ins instrument)
-          (set-field! voices chn :gvl (data-load :subinstruments (+ base 1)))
+          (set-field! voices chn :gvl (data-field :subinstruments base :global-volume))
           ;; IT's filter starting point (`read_event_it`): an instrument's
           ;; `ifc`/`ifr` carry their enable bit in the top half, so a byte at
           ;; `0x80` or above sets the cutoff to `(byte - 0x80) * 2` while a
@@ -854,8 +851,8 @@
           ;; portamento lets a computed cutoff of 127 switch the filter off
           ;; (`filter-can-disable`, `filter-reset.it`).
           (if (:reader-it player)
-            (let [ifc (data-load :subinstruments (+ base 14))
-                  ifr (data-load :subinstruments (+ base 15))]
+            (let [ifc (data-field :subinstruments base :initial-filter-cutoff)
+                  ifr (data-field :subinstruments base :initial-filter-resonance)]
               (do
                 (set-field! voices chn :filter-envelope 256)
                 (set-field! voices chn :filter-can-disable 1)
@@ -874,7 +871,7 @@
           ;; (`set_effect_defaults`), except under ProTracker, where
           ;; `select-instrument` reads it with the instrument.
           (if (not (:quirk-protractor player))
-            (do (set-field! voices chn :finetune (data-load :subinstruments (+ base 4))) 0.0)
+            (do (set-field! voices chn :finetune (data-field :subinstruments base :finetune)) 0.0)
             0.0)
           ;; A tone portamento's period is *not* the note's: `set_period` leaves
           ;; `xc->period` alone while the portamento slides, and only
@@ -886,7 +883,7 @@
           ;; other note keeps the assignment below.
           (if (= 1 toneporta)
             (if (and (= previous-ins instrument)
-                     (= 1 (data-load :subinstruments (+ base 11))))
+                     (= 1 (data-field :subinstruments base :nna)))
               (do (set-field! voices chn :period
                               (state-period-of pitch (get-field voices chn :finetune)))
                   0.0)
@@ -912,16 +909,16 @@
 
           ;; Instrument vibrato carries its phase; the note sets its wave,
           ;; depth and sweep, and the rate the reference quarters.
-          (set-field! voices chn :insvib-type (data-load :subinstruments (+ base 5)))
-          (set-field! voices chn :insvib-depth (data-load :subinstruments (+ base 6)))
+          (set-field! voices chn :insvib-type (data-field :subinstruments base :vibrato-waveform))
+          (set-field! voices chn :insvib-depth (data-field :subinstruments base :vibrato-depth))
           (set-field! voices chn :insvib-rate
-                      (bit-shift-right (+ (data-load :subinstruments (+ base 7)) 2) 2))
-          (set-field! voices chn :insvib-sweep (data-load :subinstruments (+ base 8)))
+                      (bit-shift-right (+ (data-field :subinstruments base :vibrato-rate) 2) 2))
+          (set-field! voices chn :insvib-sweep (data-field :subinstruments base :vibrato-sweep))
           ;; The random swing this note drew, if its subinstrument asks for one:
           ;; the low half of `rvv` is a volume variation in percent, the high
           ;; half a pan variation in eighths (`libxmp`'s `(sub->rvv & 0xff)` and
           ;; `>> 8`, drawn in that order from one generator).
-          (let [rv (data-load :subinstruments (+ base 9))
+          (let [rv (data-field :subinstruments base :random-variation)
                 volume-swing (bit-and rv 0xff)
                 pan-swing (min 64 (bit-shift-right rv 8))]
             (do
@@ -950,7 +947,7 @@
           (if (< 0 ins)
             (do (set-field! voices chn :ins-fade
                             (if (= 1 (instrument-valid? ins))
-                              (data-load :instruments (+ (* (- ins 1) 16) 1))
+                              (data-field :instruments (- ins 1) :fadeout)
                               256))
                 0.0)
             0.0)
@@ -1031,12 +1028,12 @@
    {:name finetune? :type :int} {:name silent? :type :int}]
   (do
     (if (<= 0 base)
-      (do (set-volume chn (data-load :subinstruments base)) 0.0)
+      (do (set-volume chn (data-field :subinstruments base :volume)) 0.0)
       (if (= 1 silent?)
         (do (set-volume chn 0) 0.0)
         0.0))
     (if (<= 0 base)
-      (let [pan (data-load :subinstruments (+ base 2))]
+      (let [pan (data-field :subinstruments base :pan)]
         (if (and (= 1 pan?) (<= 0 pan))
           (do (set-field! voices chn :pan (- pan 0x80)) 0.0)
           0.0))
@@ -1044,7 +1041,7 @@
         (do (set-field! voices chn :pan 0) 0.0)
         0.0))
     (if (and (= 1 finetune?) (<= 0 base))
-      (do (set-field! voices chn :finetune (data-load :subinstruments (+ base 4))) 0.0)
+      (do (set-field! voices chn :finetune (data-field :subinstruments base :finetune)) 0.0)
       0.0)
     0.0))
 
@@ -1925,8 +1922,8 @@
         info (bit-shift-right (* factor faded) 18)
         scaled (if (:quirk-ins-vol player)
                  (trunc-div (* info
-                               (data-load :instruments
-                                          (* (- (get-field voices chn :ins) 1) 16))
+                               (data-field :instruments
+                                           (- (get-field voices chn :ins) 1) :volume)
                                (get-field voices chn :gvl))
                             4096)
                  info)]
@@ -2119,7 +2116,7 @@
   [{:name chn :type :int}]
   (let [ins (get-field voices chn :ins)
         ins-vol (if (< 0 ins)
-                  (data-load :instruments (* (- ins 1) 16))
+                  (data-field :instruments (- ins 1) :volume)
                   64)
         product (* (get-field voices chn :gvl)
                    (* (get-field voices chn :channel-volume)
@@ -2804,7 +2801,7 @@
     (if (or (<= 0 base) (:reader-ft2 player))
       (let [pitch (if (< base 0) key
                       (+ key (keymap-transpose instrument key)
-                         (data-load :subinstruments (+ base 3))))
+                         (data-field :subinstruments base :transpose)))
             target (state-period-of pitch (get-field voices chn :finetune))]
         (do
           (set-field! voices chn :porta-target target)
@@ -3184,8 +3181,8 @@
                           ;; sample: an instrument-only row can change one
                           ;; without the other after an IT key cut.
                           (if (and (<= 0 base)
-                                   (or (< old 0) (not= (data-load :subinstruments (+ base 10))
-                                                       (data-load :subinstruments (+ old 10)))))
+                                   (or (< old 0) (not= (data-field :subinstruments base :sample)
+                                                       (data-field :subinstruments old :sample))))
                             key
                             -1))
                         -1)]
@@ -3402,13 +3399,13 @@
         key (- note 1)
         sub (subinstrument-of instrument key)
         pitch (if (< sub 0) key
-                  (+ key (keymap-transpose instrument key) (data-load :subinstruments (+ sub 3))))]
+                  (+ key (keymap-transpose instrument key) (data-field :subinstruments sub :transpose)))]
     (do
       (set-field! voices chn :key-memory note)
       (if (< 0 ins)
         (do (set-field! voices chn :ins-fade
                         (if (= 1 (instrument-valid? ins))
-                          (data-load :instruments (+ (* (- ins 1) 16) 1)) 256)) 0)
+                          (data-field :instruments (- ins 1) :fadeout) 256)) 0)
         0)
       (if (and (<= 11 pitch) (<= pitch 130)) note 0))))
 

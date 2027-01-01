@@ -3,7 +3,10 @@
   the PCM pool's guard frames. The decoders in `omkamra.xmp.pack` are the
   round-trip oracle here — they are also what the scanner reads the same regions
   with."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.tools.reader :as reader]
             [omkamra.xmp.module :as module]
             [omkamra.xmp.pack :as pack]
             [omkamra.xmp.scan :as scan]
@@ -281,3 +284,75 @@
       (is (= 0 (:has-midi-macros (pack/header packed))))
       (is (every? #(= pack/midi-macro-end %) region)
           "a stray walk would do nothing"))))
+
+;; ---------------------------------------------------------------------------
+;; The player bundle's dependency graph (D77)
+;; ---------------------------------------------------------------------------
+
+(defn- source-file
+  "The source of a namespace, preferring `.cljc`, or nil when it is not here."
+  [ns-sym]
+  (let [path (str "src/" (-> (str ns-sym)
+                             (str/replace "." "/")
+                             (str/replace "-" "_")))]
+    (first (filter #(.exists (io/file %))
+                   [(str path ".cljc") (str path ".clj") (str path ".cljs")]))))
+
+(defn- read-cljs-ns
+  "The `ns` form of `file` read for the ClojureScript world, so a `:clj`-only
+  `:require` is not mistaken for a runtime one.
+
+  `clojure.core/read` cannot be talked out of the `:clj` branch; tools.reader,
+  which the source reader already uses, can."
+  [file]
+  (with-open [r (java.io.PushbackReader. (io/reader file))]
+    (reader/read {:read-cond :allow :features #{:cljs} :eof nil} r)))
+
+(defn- ns-require-namespaces
+  [form]
+  (mapcat (fn [clause]
+            (when (and (seq? clause) (= :require (first clause)))
+              (keep (fn [spec]
+                      (cond (symbol? spec) spec
+                            (vector? spec) (first spec)
+                            :else nil))
+                    (rest clause))))
+          form))
+
+(defn- cljs-require-closure
+  "Every project namespace reachable from `roots` through `:require`, as the
+  ClojureScript compiler sees it."
+  [roots]
+  (loop [pending (vec roots)
+         seen #{}]
+    (if-let [ns-sym (peek pending)]
+      (if (contains? seen ns-sym)
+        (recur (pop pending) seen)
+        (let [deps (when-let [file (source-file ns-sym)]
+                     (->> (read-cljs-ns file)
+                          ns-require-namespaces
+                          (filter #(str/starts-with? (str %) "omkamra."))))]
+          (recur (into (pop pending) deps) (conj seen ns-sym))))
+      seen)))
+
+(deftest the-packer-pulls-no-compiler-into-a-player-bundle
+  ;; `§3.9`'s point: the packer and the kernel share the region shapes through a
+  ;; namespace that requires only `omkamra.dsp.layout`, so a player that packs a
+  ;; module and reads it bundles neither the compiler nor `malli`/`squint`/`sci`
+  ;; (`D77`). `omkamra.xmp.module`'s malli schema is `:clj`-only for the same
+  ;; reason.
+  (let [closure (cljs-require-closure '[omkamra.xmp.pack])
+        forbidden (fn [ns-sym]
+                    (let [s (str ns-sym)]
+                      (or (= s "omkamra.dsp")
+                          (= s "omkamra.dsp.compiler")
+                          (= s "omkamra.dsp.descriptor")
+                          (= s "omkamra.dsp.linker")
+                          (= s "omkamra.dsp.ir")
+                          (str/starts-with? s "malli")
+                          (str/starts-with? s "squint")
+                          (str/starts-with? s "sci"))))]
+    (is (contains? closure 'omkamra.xmp.state)
+        "the check is looking at a non-empty graph")
+    (is (empty? (filter forbidden closure))
+        (str "the packer's graph pulls " (pr-str (filter forbidden closure))))))

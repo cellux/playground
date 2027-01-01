@@ -80,20 +80,20 @@
   Amiga `L R R L` panning lives (D23)."
   []
   (do
-    (set! (:channels player) (data-load :header 9))
-    (set! (:instrument-count player) (data-load :header 15))
-    (set! (:sample-count player) (data-load :header 16))
-    (set! (:speed player) (data-load :header 5))
-    (set! (:bpm player) (data-load :header 6))
-    (set! (:global-volume player) (data-load :header 7))
-    (set! (:gvol-base player) (data-load :header 8))
-    (set! (:mix-volume player) (data-load :header 19))
+    (set! (:channels player) (data-field :header :channels))
+    (set! (:instrument-count player) (data-field :header :instrument-count))
+    (set! (:sample-count player) (data-field :header :sample-count))
+    (set! (:speed player) (data-field :header :initial-speed))
+    (set! (:bpm player) (data-field :header :initial-bpm))
+    (set! (:global-volume player) (data-field :header :global-volume))
+    (set! (:gvol-base player) (data-field :header :global-volume-base))
+    (set! (:mix-volume player) (data-field :header :master-volume))
     ;; Which reader the module's events are written for, resolved once. The
     ;; header carries `omkamra.xmp.module`'s `:read-event-type` as the number
     ;; its enum becomes (`0` `:mod`, `1` `:ft2`, `2` `:st3`, `3` `:it`,
     ;; `4` `:med`), and the engine asks only the questions named in the kernel's
     ;; state — so this numbering lives here and nowhere else (D68).
-    (let [reader (data-load :header 3)]
+    (let [reader (data-field :header :read-event-type)]
       (do
         (set! (:reader-mod player) (= 0 reader))
         (set! (:reader-ft2 player) (= 1 reader))
@@ -102,14 +102,14 @@
     ;; Impulse Tracker's bidirectional loops are a sample shorter on the way
     ;; back than everyone else's (`libxmp`'s `bidir_adjust`).
     (set! (:bidir-adjust player) (if (:reader-it player) 1 0))
-    (set! (:flags player) (data-load :header 4))
+    (set! (:flags player) (data-field :header :flags))
     ;; Whether the module carried an IT MIDI macro table (`m->midi`, D63).
-    (set! (:midi-macros player) (< 0 (data-load :header 20)))
+    (set! (:midi-macros player) (< 0 (data-field :header :has-midi-macros)))
     ;; The format's quirks, resolved once from the header's mask for the same
     ;; reason as the reader above: `omkamra.xmp.module/quirks` fixes the bit
     ;; order and the engine only ever asks one bit at a time, so the order lives
     ;; here and the questions are the named fields in the kernel's state (D69).
-    (let [quirks (data-load :header 1)]
+    (let [quirks (data-field :header :quirks)]
       (do
         (set! (:quirk-env-fade player) (< 0 (bit-and quirks 2)))
         (set! (:quirk-protractor player) (< 0 (bit-and quirks 4)))
@@ -158,21 +158,21 @@
           ;; of the pool is one a *replaced* note left behind, so the pool's own
           ;; range says which voices are spare (D73).
           (set-field! voices chn :root chn)
-          (set-field! voices chn :pan (- (data-load :channels (* chn 4)) 0x80))
+          (set-field! voices chn :pan (- (data-field :channels chn :pan) 0x80))
           ;; A channel can arrive in surround: IT writes it as a channel pan of
           ;; 100, which the loader keeps as the `:surround` channel flag rather
           ;; than a pan, and the packed channel's third field carries it.
           (set-field! voices chn :surround
-                      (< 0 (bit-and (data-load :channels (+ (* chn 4) 2)) 2)))
+                      (< 0 (bit-and (data-field :channels chn :flags) 2)))
           ;; ...and it can arrive muted, which the same flag word says.
           (set-field! voices chn :mute
-                      (< 0 (bit-and (data-load :channels (+ (* chn 4) 2)) 1)))
+                      (< 0 (bit-and (data-field :channels chn :flags) 1)))
           ;; The channel's volume is the table's second field, and it is a
           ;; *factor* in the volume the player publishes, not only in what it
           ;; plays (`libxmp`'s `xc->mastervol`, which `reset_channels` sets from
           ;; `mod->xxc[i].vol`).
           (set-field! voices chn :channel-volume
-                      (data-load :channels (+ (* chn 4) 1)))
+                      (data-field :channels chn :volume))
           (set! chn (+ chn 1))))
       0.0)))
 
@@ -232,22 +232,21 @@
   "One channel's event on the current row: what the clock does with it, then
   what the voice does with it.
 
-  The event is a `pack/track-event-size` slice of the track region at
-  `track-offset + row × size`. `libxmp` reads a row's events channel by channel
-  in order, so a later channel's speed or delay wins over an earlier one's —
-  which is why this is a loop over channels and not a search for the first
-  effect."
+  The event is one `pack/track-event-size` record of the track region at
+  `track-index + row`. `libxmp` reads a row's events channel by channel in
+  order, so a later channel's speed or delay wins over an earlier one's — which
+  is why this is a loop over channels and not a search for the first effect."
   [{:name chn :type :int} {:name pattern :type :int} {:name row-index :type :int}]
   (let [base (* pattern (+ (:channels player) 1))
         track (data-load :patterns (+ base 1 chn))
-        event (+ track (* row-index 8))]
-    (let [note (data-load :tracks event)
-          ins (data-load :tracks (+ event 1))
-          vol (data-load :tracks (+ event 2))
-          fxt (data-load :tracks (+ event 3))
-          fxp (data-load :tracks (+ event 4))
-          f2t (data-load :tracks (+ event 5))
-          f2p (data-load :tracks (+ event 6))]
+        event (+ track row-index)]
+    (let [note (data-field :tracks event :note)
+          ins (data-field :tracks event :ins)
+          vol (data-field :tracks event :vol)
+          fxt (data-field :tracks event :fxt)
+          fxp (data-field :tracks event :fxp)
+          f2t (data-field :tracks event :f2t)
+          f2p (data-field :tracks event :f2p)]
       (do
         (if (= 0 (:repeating player))
           (if (:reader-it player)
@@ -304,10 +303,9 @@
   []
   (let [step-index (:step player)
         previous-order (:order player)
-        base (* step-index 4)
-        order-index (data-load :program base)
-        row-index (data-load :program (+ base 1))
-        next-step (data-load :program (+ base 2))]
+        order-index (data-field :program step-index :order)
+        row-index (data-field :program step-index :row)
+        next-step (data-field :program step-index :next)]
     (do
       ;; The clock is the *scan's*, not a running total: `libxmp` re-seeds
       ;; `current_time` from `xxo_info[ord].time` whenever the order changes, and
@@ -320,7 +318,7 @@
       (if (or (= 1 (:restart player)) (not= order-index previous-order))
         (do (set! (:time-ms player) (data-load :order-times order-index)) 0.0)
         0.0)
-      (set! (:restart player) (data-load :program (+ base 3)))
+      (set! (:restart player) (data-field :program step-index :restart))
       (set! (:order player) order-index)
       (set! (:row player) row-index)
       (set! (:delay player) 0)

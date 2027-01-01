@@ -96,3 +96,29 @@ belongs in `omkamra.dsp` instead.
 re-exported from `omkamra.dsp`: the linker validates a region's leaves against
 its element type with them, lowering folds an element index with them, and a host
 packer computes the same offsets — one flattening, not three.
+
+---
+
+## D5 — the XMP regions are one shape, and their offsets are record indices
+
+`§3.9` gives every XMP `:data` region a `dsp/defstruct` shape, in the leaf
+namespace `omkamra.xmp.state`. The packer writes through it and the kernel reads
+through it — `layout/field-index` on one side, `data-field` on the other — so a
+field inserted into a region moves both at once instead of becoming a silent
+misread. `state` requires only `omkamra.dsp.layout`, never `omkamra.dsp` or its
+compiler, and the kernel's `:data` names these shapes, which is what keeps the
+shapes out of a player bundle's compiler dependency (`D4`, `D77`). Because
+`state` is a leaf, `omkamra.xmp.module`'s malli schema — validation the browser
+never performs — is Clojure-only, so the pack graph carries no `malli` either.
+
+The second half is a value change, not an addressing one: the instrument's
+`:subinstrument-offset` and a pattern's track offsets are **record indices**, not
+element offsets (`header-version` 8 → 9). The kernel asks for
+`(data-field :subinstruments sub :sample)` or `(data-field :tracks event :note)`
+and the stride is the shape's; the packer's `(sub * 16)` and `(track * 8)` are
+gone from every reader. The region's *memory* layout is unchanged, so this is a
+one-time header-version bump and nothing a target's storage has to know.
+
+`omkamra.xmp.tests.instance/record-offsets` and `state-reader` (`§3.10`) are the
+ABI-neutral reader built on the same shape, so a test reads a nested struct field
+(`:voices.vib.phase`) it could not name before.
