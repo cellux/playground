@@ -106,7 +106,7 @@
   [text]
   (some (fn [prefix] (when (str/starts-with? text prefix) prefix)) prefixes))
 
-(defn- float-spelling?
+(defn float-spelling?
   "Whether a numeric token's text denotes a non-integer value.
 
   The rule is a decimal point, an exponent, or a big-decimal `M` suffix — after

@@ -103,6 +103,22 @@
          (capture/register! (assoc d# :name '~name :source '~source))))))
 ")
 
+(defn- box-def-constant
+  "Box a top-level `(def name literal)` whose literal is written as a float but
+  the host read as an integer.
+
+  A browser SCI has one number type, so a source `(def gain 2.0)` would bind the
+  integer `2` and the constant would be an `:int`. The form's own text still
+  says otherwise (D91), so the value is boxed as `#dsp/float`. A host that
+  already read a float leaves the form alone, so the JVM path is unchanged."
+  [form]
+  (let [[op name value] form
+        text (nth (source-reader/child-texts form) 2 nil)]
+    (if (and (= 'def op) (= 3 (count form)) (integer? value)
+             (source-reader/float-spelling? text))
+      (list 'def name (readers/float-literal value))
+      form)))
+
 (defn- annotated-source
   "The source with each form's own text attached, printed back for SCI.
 
@@ -114,7 +130,8 @@
   included."
   [source]
   (binding [*print-meta* true]
-    (str/join "\n" (map pr-str (source-reader/annotate source)))))
+    (str/join "\n" (map (comp pr-str box-def-constant)
+                        (source-reader/annotate source)))))
 
 (def ^:private constant-probe
   "A SCI form that dumps every namespace's interns as plain data.

@@ -57,6 +57,13 @@
 ;; The oscillator bank
 ;; ---------------------------------------------------------------------------
 
+;; The pulse-width can never reach 0 or 1, or the pulse would vanish or become a
+;; constant. Named rather than written twice, and — being ordinary `def`s read in
+;; value position — the portable proof that a browser's own capture resolves a
+;; constant through its analyzer environment (`§3.5`).
+(def min-pulse-width 0.05)
+(def max-pulse-width 0.95)
+
 (dsp/defn oscillator-bank
   "Mono, unison-able oscillator bank: a band-limited saw and a band-limited
   pulse (PWM), plus a hard-synced slave saw, blended by `osc-mix` and
@@ -77,7 +84,8 @@
         bipolar (- (* 2.0 vib) 1.0)
         frequency (omkamra.dsp.library.pitch/pitch->frequency
                    note bend (+ detune (* vibrato-depth bipolar)) 440.0 69.0)
-        width (clamp (+ pulse-width (* pwm-depth bipolar)) 0.05 0.95)
+        width (clamp (+ pulse-width (* pwm-depth bipolar))
+                     min-pulse-width max-pulse-width)
         saw (omkamra.dsp.library.oscillator/saw-oscillator frequency)
         pulse (omkamra.dsp.library.oscillator/pulse-oscillator frequency width)
         synced (omkamra.dsp.library.oscillator/sync-oscillator frequency sync-ratio)]

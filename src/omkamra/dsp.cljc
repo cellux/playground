@@ -25,10 +25,10 @@
             ;; `omkamra.dsp.error/fail`, which the browser compiler must resolve.
             #_{:clj-kondo/ignore [:unused-namespace]}
             [omkamra.dsp.error :as error]
+            [omkamra.dsp.capture :as capture]
             [omkamra.dsp.instance :as instance]
             [omkamra.dsp.readers]
             [omkamra.dsp.source :as source]
-            #?(:clj [omkamra.dsp.capture :as capture])
             ;; The compiler, linker, and JVM backend are the *macro* half's
             ;; dependencies: a ClojureScript runtime names `compile`/`link`
             ;; through `source`, and the macros run on the JVM.
@@ -95,31 +95,53 @@
          (cljs-capture-site ns-map)
          [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)]))
 
-     (clojure.core/defn- resolved-constant
-       "The Var an ordinary `def` value-position symbol names at the definition
-  site, or nil.
+     (clojure.core/defn- cljs-value-symbol?
+       "Whether the ClojureScript analyzer's namespace map knows `sym`.
 
-  A symbol that does not resolve is left a bare reference, so lowering still
-  reports DSP's unknown-local diagnostic rather than the host reader reporting
-  an unbound symbol (DSP-T8). A language symbol is the language's own and never
-  a constant. A ClojureScript definition site is not resolved here yet: its
-  values live in the analyzer's `&env`, not in a JVM Var."
+  An unqualified name must be a namespace `def` or a `:use`; a qualified one
+  must be reached through a required alias or a required namespace. It is a
+  *reference the analyzer has seen*, which is what keeps a typo from becoming a
+  host resolve error instead of DSP's own diagnostic."
+       [ns-map sym]
+       (let [defs (set (keys (:defs ns-map)))
+             uses (set (keys (:uses ns-map)))
+             aliases (set (keys (:requires ns-map)))
+             namespaces (set (vals (:requires ns-map)))]
+         (if-let [prefix (namespace sym)]
+           (let [prefix (symbol prefix)]
+             (or (contains? aliases prefix)
+                 (contains? namespaces prefix)))
+           (or (contains? defs sym) (contains? uses sym)))))
+
+     (clojure.core/defn- resolved-constant
+       "The form an ordinary `def` value-position symbol contributes to the
+  definition's `:dsp/dependencies`, or nil.
+
+  On the JVM the value is read now and baked as a `{:dsp/kind :constant …}`
+  map; a symbol that does not resolve is left a bare reference, so lowering
+  still reports DSP's unknown-local diagnostic rather than the host reader
+  reporting an unbound symbol (DSP-T8). In ClojureScript the value lives in the
+  browser, so the expansion emits `(omkamra.dsp/constant-entry sym)`: the
+  analyzer's `&env` says whether the symbol resolves, and the value is read
+  when the definition's namespace loads. A language symbol is the language's
+  own and is never a constant."
        [env sym]
-       (when (and (not (:ns env))
-                  (not (contains? linker/language-symbols sym)))
-         (let [v (ns-resolve *ns* sym)]
-           (when (and (var? v)
-                      (not= 'clojure.core (some-> v meta :ns ns-name)))
-             v))))
+       (when-not (contains? linker/language-symbols sym)
+         (if-let [ns-map (:ns env)]
+           (when (cljs-value-symbol? ns-map sym)
+             (list 'omkamra.dsp/constant-entry sym))
+           (let [v (ns-resolve *ns* sym)]
+             (when (and (var? v)
+                        (not= 'clojure.core (some-> v meta :ns ns-name)))
+               (capture/constant-entry v))))))
 
      (clojure.core/defn- constant-dependencies
-       "The `{id entry}` ordinary-`def` constants a captured definition reads."
+       "The `{id dependency-form}` ordinary-`def` constants a definition reads."
        [env descriptor]
        (into (array-map)
              (keep (clojure.core/fn [sym]
-                     (when-let [v (resolved-constant env sym)]
-                       [(linker/qualified-reference descriptor sym)
-                        (capture/constant-entry v)])))
+                     (when-let [dependency (resolved-constant env sym)]
+                       [(linker/qualified-reference descriptor sym) dependency])))
              (sort-by str (:dsp/value-symbols descriptor))))
 
      (clojure.core/defn- capture-definition-form
@@ -293,6 +315,16 @@
                                   :definition definition#
                                   :dsp/source (quote ~source)}))
                    (assoc definition# :name '~name :source (quote ~source))))))))
+
+(def constant-entry
+  "Box an ordinary `def` value as the constant dependency a captured definition
+  carries (`§3.5`).
+
+  The ClojureScript expansion of `dsp/defn` reads the constant at run time, from
+  the namespace that defined it, and cannot name `omkamra.dsp.capture` (a caller
+  is not required to know it). This is the name it reaches through the namespace
+  that owns the macro, which the caller must already require."
+  capture/constant-entry)
 
 ;; The instance lifecycle is platform-neutral in shape but spelled differently:
 ;; the JVM re-exports the *same* Var through `defalias`, so `dsp/process!` keeps

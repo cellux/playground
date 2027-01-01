@@ -560,6 +560,22 @@
   to a front end without its prose, its description or its host."
   '#{dsp/defn dsp/def dsp/defstruct})
 
+(defn- portable-constant-form?
+  "A top-level `(def name literal)` whose value is a scalar constant.
+
+  The source a definition is written as must carry the ordinary `def` constants
+  it reads (`§3.5`), or the SCI half of a source check would see them as unknown
+  locals. Only a literal scalar qualifies: a `def` of an expression, a function,
+  or a host value is not portable source and stays out."
+  [form]
+  (and (seq? form)
+       (= 'def (first form))
+       (= 3 (count form))
+       (let [value (nth form 2)]
+         (or (number? value)
+             (boolean? value)
+             (and (map? value) (number? (:dsp/float value)))))))
+
 (defn- read-portable-forms
   "Every top-level form of a `.cljc` resource, read for *no* world.
 
@@ -576,7 +592,8 @@
             (recur (conj forms form))))))))
 
 (defn portable-definition-source
-  "The `dsp/defn`/`dsp/def` forms of a `.cljc` resource, as a source string.
+  "The `dsp/defn`/`dsp/def` forms and scalar `def` constants of a `.cljc`
+  resource, as a source string.
 
   `resource` is a classpath path, `namespace` the namespace the forms are read
   into, and `requires` the `:require` clauses naming what the definitions call.
@@ -586,7 +603,9 @@
   transcription."
   [resource namespace requires]
   (let [forms (filter (fn [form]
-                        (and (seq? form) (contains? definition-heads (first form))))
+                        (and (seq? form)
+                             (or (contains? definition-heads (first form))
+                                 (portable-constant-form? form))))
                       (read-portable-forms resource))]
     (str "(ns " namespace
          "\n  (:require " (str/join " " (map pr-str requires)) "))\n\n"

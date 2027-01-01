@@ -139,4 +139,22 @@
   {:state [{:name held :init 0.0 :next 0.0}]}
   [sample]
   0.0)
+"}
+   {:id :source-constant
+    :definition 'source.constant/scaled
+    :entry :process
+    :channels 1
+    :precisions [:f32 :f64]
+    ;; An ordinary `def` holding an integral float is the case a browser cannot
+    ;; type from the value: `2.0` reads as the integer `2`, so the source text
+    ;; has to box it (`§3.5`). The JVM reads a Double and needs no recovery, so
+    ;; the two worlds agree only if the browser's spelling recovery works.
+    :source "(ns source.constant
+  (:require [omkamra.dsp :as dsp]))
+
+(def gain 2.0)
+
+(dsp/defn scaled
+  [sample]
+  (* sample gain))
 "}])

@@ -185,6 +185,30 @@
 ;; SCI source evaluation
 ;; ---------------------------------------------------------------------------
 
+(deftest a-cljs-value-symbol-resolves-through-the-analyzer-env
+  ;; The ClojureScript macro expansion runs on the JVM but the value lives in the
+  ;; browser, so it emits `(omkamra.dsp/constant-entry sym)` and lets the
+  ;; analyzer's `&env` decide which symbols resolve (`§3.5`).
+  (let [constant-dependencies @#'dsp/constant-dependencies
+        env {:ns {:name 'app.voice
+                  :requires {'lib 'app.helpers}
+                  :uses {'rate 'app.helpers}
+                  :defs {'local-c {:name 'local-c}}}}
+        descriptor {:dsp/kind :function
+                    :name 'f
+                    :params []
+                    :return-type :float
+                    :body '[(+ rate local-c)]
+                    :resolution {:aliases {'lib 'app.helpers} :refers {}}
+                    :source {:namespace 'app.voice}
+                    :dsp/value-symbols #{'rate 'local-c 'lib/rate 'typo}}]
+    (is (= {'app.voice/rate (list 'omkamra.dsp/constant-entry 'rate)
+            'app.voice/local-c (list 'omkamra.dsp/constant-entry 'local-c)
+            ;; A qualified symbol resolves through the required alias.
+            'app.helpers/rate (list 'omkamra.dsp/constant-entry 'lib/rate)}
+           (constant-dependencies env descriptor))
+        "a symbol the analyzer does not know (`typo`) is left out")))
+
 (deftest a-source-def-is-a-constant-on-the-sci-path
   (let [source (str "(ns user (:require [omkamra.dsp :as dsp]))\n"
                     "(def gain 0.25)\n"

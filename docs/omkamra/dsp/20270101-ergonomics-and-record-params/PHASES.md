@@ -48,7 +48,7 @@ Analysis of `PLAN.md`, the affected namespaces, and the verification gates.
 
 **Still owed for P1a:** an operator-vector that reaches JavaScript and Wasm.
 
-## P1b — Ordinary `def` scalar constants (§3.5) *(done, CLJS owed)*
+## P1b — Ordinary `def` scalar constants (§3.5) *(done)*
 
 Ordinary `def` scalar constants (`:int`, `:float`, `:boolean`) captured in value
 position on JVM, CLJS, and SCI; `:dsp/dependencies` as `{:dsp/kind :constant …}`
@@ -56,18 +56,19 @@ maps that survive `carried-definitions`; resolution and substitution in every
 scalar-constant position; rejection of non-scalars, call-head position,
 `update-field!` `f` position, and `set!` targets. Interlocks with §3.7.
 
-**Gate (met on JVM/SCI):** JVM suite green (498/3,943); `tests/constants.clj`
+**Gate (met):** `run-all!` green (499/3,944 JVM, 94/94 page); `tests/constants.clj`
 covers non-scalar, out-of-range, `set!`-target, and unknown-local refusals, and
 `case`/`dotimes`/`:init`/`:size`/array/`nth`/`while`-bound constants on
-interpreter and JVM (JS/Wasm lowering) and through SCI source. The R5 failure was
-shown by removing the int32 range check. A latent P2 `dotimes` bug
-(`:max-iterations` placed before the body) was exposed and fixed.
+interpreter and JVM (JS/Wasm lowering) and through SCI source. The ClojureScript
+half resolves a `.cljc` value symbol through `(:ns &env)` and is verified in the
+browser by the source-equivalence and reference-instrument checks; integral
+floats in a top-level SCI `def` are recovered from their source text. R5 failures
+were shown for the int32 range check and the ClojureScript resolution. A latent
+P2 `dotimes` bug (`:max-iterations` placed before the body) was exposed and fixed.
 
-**Still owed for P1b:** the ClojureScript definition-site half — resolving a
-`.cljc` value symbol through `(:ns &env)` so a browser build carries the
-constant — plus the browser SCI run and integral-float `def` spellings in
-`source-reader`. `dsp/defstruct` field `:init`/`:size` constants wait for P6's
-struct `:resolution`; see `DECISIONS.md` D1.
+**Only remaining:** `dsp/defstruct` field `:init`/`:size` constants wait for P6's
+struct `:resolution`; see `DECISIONS.md` D1 for why a constant is a captured
+value.
 
 ## P2 — Control-flow forms (§3.3) *(done)*
 

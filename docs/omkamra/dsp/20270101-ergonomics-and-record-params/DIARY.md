@@ -303,25 +303,67 @@ the browser build yet. The browser SCI path and integral-float `def` spellings
 
 ---
 
+## 2027-01-01T19:17Z — P1b finished: the ClojureScript half and its browser checks
+
+After this entry: `run-all!` green — JVM **499 tests / 3,944 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **367 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on
+every touched path.
+
+- `dsp.cljc`'s ClojureScript macro now resolves an ordinary `def` value symbol
+  through the analyzer's `&env`: `cljs-value-symbol?` accepts an unqualified name
+  present in `:defs`/`:uses`, and a qualified one reached by a required alias or
+  namespace. The dependency it emits is `(omkamra.dsp/constant-entry sym)`, so
+  the value is read when the definition's namespace loads.
+  `omkamra.dsp/constant-entry` is a new re-export of `capture/constant-entry` on
+  the namespace that owns the macro — the caller is not required to know
+  `omkamra.dsp.capture` — and `capture` is now a direct require of `dsp.cljc` in
+  both worlds for the same reason.
+- `source-reader/float-spelling?` is public, and `sci/annotated-source` boxes a
+  top-level `(def name <integer-read float>)` as `#dsp/float`, so a browser SCI
+  source that writes `(def gain 2.0)` gets a float constant rather than the
+  integer the one-number-type reader saw (D91). A host that already read a Double
+  leaves the form alone.
+- Verified in the browser through two *existing* checks rather than a new one:
+  `source-cases` gains a `:source-constant` case (a `(def gain 2.0)` read by SCI
+  in the page, under "source equivalence"), and
+  `reference-synth/oscillator-bank` reads two new named bounds
+  (`min-pulse-width`/`max-pulse-width`), so the page's own `.cljc` capture
+  exercises the macro path under "reference instrument equivalence".
+- `portable-definition-source` now carries a file's top-level scalar `def`s
+  alongside its `dsp/defn`/`dsp/def`/`dsp/defstruct` forms; without them the SCI
+  half of a source check sees a constant as an unknown local.
+- `tests/constants.clj` gains a JVM test of the ClojureScript expansion
+  (`constant-dependencies` against a synthetic `&env`).
+
+**Failure shown (R5).** Making `cljs-value-symbol?` miss `:defs` and aliases made
+`a-cljs-value-symbol-resolves-through-the-analyzer-env` fail; restoring it
+passed. The first `run-all!` with the reference constants failed the JVM source
+check (SCI could not see `min-pulse-width`) and the page (the equivalence
+endpoint returned 500) — both the same `portable-definition-source` gap.
+
+**Still owed for P1b:** nothing known on the JVM, SCI, or ClojureScript paths.
+`dsp/defstruct` field `:init`/`:size` constants still wait for P6's struct
+`:resolution`.
+
+---
+
 ## HANDOFF
 
-**Next:** finish P1b's ClojureScript half — resolve a `.cljc` value symbol
-through `(:ns &env)` (`:defs`/`:requires`/`:uses`) and emit the constant, and
-annotate top-level SCI `def` float spellings — or move to P5 (user macro
-expansion, §3.7), which shares the multi-world capture plumbing.
+**Next:** P5 — user macro expansion (§3.7). It shares the multi-world capture
+plumbing P1b just finished, and its `macroexpand-step` callback follows the same
+per-world pattern `resolved-constant` now uses.
 
 **Then:** P6 — recursive `dsp/defstruct` composition (§3.1), which also unlocks
 constant `:init`/`:size` in struct fields.
 
-**Also owed:** browser (JavaScript/Wasm) runtime *checks* for every phase so far
-— P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
-derived builtins, P4b's `update-field!`, and P1b's `def` constants. The JVM tests
-for those phases only compile the IR for JavaScript and Wasm; the page run is
-green, but it carries no case that exercises these forms on the two browser
-targets.
+**Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
+P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
+derived builtins, and P4b's `update-field!`. Those JVM tests only compile the IR
+for JavaScript and Wasm. P1b's constants now *have* a browser check (the source
+and reference-instrument equivalence checks), which is the pattern the others
+can follow.
 
-**Verified state.** `run-all!` green at **498/3,943** (JVM), **94/94** (page),
+**Verified state.** `run-all!` green at **499/3,944** (JVM), **94/94** (page),
 **62/62** (js), **65/65** (wasm), **367 cases, 0 gaps** (parity), coverage
-**94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths. The
-browser run confirms the shared `.cljc` changes (capture, linker, descriptor,
-sci, lowering) still compile and behave for JavaScript and Wasm.
+**94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
