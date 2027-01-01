@@ -65,6 +65,7 @@
     omkamra.dsp.tests.linker
     omkamra.dsp.tests.ir
     omkamra.dsp.tests.interpreter
+    omkamra.dsp.tests.control
     omkamra.dsp.tests.jvm
     omkamra.dsp.tests.js
     omkamra.dsp.tests.wasm

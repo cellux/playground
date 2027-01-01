@@ -682,6 +682,28 @@
         (= op 'break) (when (empty? args) :void)
         (= op 'continue) (when (empty? args) :void)
         (= op 'while) :void
+        (contains? '#{when dotimes} op) :void
+        ;; `cond`/`case` are `:void` without a default; with one their branches
+        ;; must agree. Returning nil on disagreement leaves the precise refusal
+        ;; to lowering, exactly as the other conservative cases here do.
+        (= op 'cond)
+        (let [clauses (vec args)]
+          (when (and (seq clauses) (even? (count clauses)))
+            (let [pairs (partition 2 clauses)]
+              (if (= :else (first (last pairs)))
+                (let [types (mapv #(expression-type (second %) env source path) pairs)]
+                  (when (and (every? some? types) (apply = types))
+                    (first types)))
+                :void))))
+        (= op 'case)
+        (let [[expr-form & clauses] args]
+          (when (and expr-form (seq clauses))
+            (if (odd? (count clauses))
+              (let [pairs (partition 2 (butlast clauses))
+                    types (mapv #(expression-type (second %) env source path) pairs)
+                    all (conj types (expression-type (last clauses) env source path))]
+                (when (and (every? some? all) (apply = all)) (first all)))
+              :void)))
         (= op 'buffer-load) :float
         (= op 'buffer-store) :void
         ;; Indexed external data access is fully type-checked during portable IR

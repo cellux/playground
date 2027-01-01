@@ -20,7 +20,8 @@
   answer (P16). The structural forms and the operators are one set here because
   the linker only ever asks whether a symbol is one of them; a caller that needs
   the operators alone takes the difference against its own list of forms."
-  (into '#{if let do set! while break continue buffer-load buffer-store
+  (into '#{if let do set! while when cond case dotimes break continue
+           buffer-load buffer-store
            data-load data-store data-length
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset

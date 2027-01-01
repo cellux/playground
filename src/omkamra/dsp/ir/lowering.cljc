@@ -736,16 +736,20 @@
                            (into statements (concat (:statements init) [declaration]))))
 
                   :else
-                  (let [ir-name (unique-local-name env name)
-                        local {:name ir-name :type (:type init) :kind :local}
-                        declaration {:op :declare
-                                     :name ir-name
-                                     :type (:type init)
-                                     :init (:value init)}]
-                    (swap! (:locals env) conj (select-keys local [:name :type]))
-                    (recur remaining
-                           (assoc-in env [:bindings name] local)
-                           (into statements (concat (:statements init) [declaration]))))))))
+                  (do
+                    (when (= :void (:type init))
+                      (fail "DSP let cannot bind a void expression"
+                            {:form form :name name}))
+                    (let [ir-name (unique-local-name env name)
+                          local {:name ir-name :type (:type init) :kind :local}
+                          declaration {:op :declare
+                                       :name ir-name
+                                       :type (:type init)
+                                       :init (:value init)}]
+                      (swap! (:locals env) conj (select-keys local [:name :type]))
+                      (recur remaining
+                             (assoc-in env [:bindings name] local)
+                             (into statements (concat (:statements init) [declaration])))))))))
           (let [body-fragment (lower-forms body env)]
             (assoc body-fragment
                    :statements (into (vec statements)
@@ -860,6 +864,221 @@
             "DSP loop control forms are only valid inside while loops")
           {:form form :operator operator}))
   {:statements [{:op operator}] :value nil :type :never})
+
+;; ---------------------------------------------------------------------------
+;; Control-flow sugar: `when`, `cond`, `case`, `dotimes` (P2)
+;;
+;; All four lower to the existing IR (`:if`, `:while`, `:let`, `:block`); none
+;; adds a backend operation. A branch chain nests each later test inside the
+;; previous `:else`, so a test is evaluated only when the ones before it were
+;; false, and a value chain joins every branch into one result local exactly as
+;; `lower-if` joins two.
+;; ---------------------------------------------------------------------------
+
+(defn- chain-block
+  "A nested `:if` chain. `clauses` is a seq of `{:condition <fragment> :block
+  <block>}` in source order; `else-block` closes the chain. Each condition's
+  own statements are nested at its level, so a later test runs only after the
+  earlier ones were false."
+  [clauses else-block]
+  (letfn [(step [clauses]
+            (if-let [[clause & more] (seq clauses)]
+              (block (concat (:statements (:condition clause))
+                             [{:op :if
+                               :condition (:value (:condition clause))
+                               :then (:block clause)
+                               :else (step more)}]))
+              else-block))]
+    (step clauses)))
+
+(defn- join-branch-types
+  "The common type of a conditional chain's branches, or `:void` when there is no
+  default. `:never` (a `break`/`continue` branch) does not constrain the join."
+  [form fragments has-default?]
+  (let [types (distinct (remove #{:never} (map :type fragments)))]
+    (cond
+      (or (empty? types) (not has-default?)) :void
+      (= 1 (count types)) (first types)
+      :else (fail "DSP conditional branches must have the same type"
+                  {:form form :types (vec types)}))))
+
+(defn- lower-branch-chain
+  "Lower a conditional chain. `branches` is a seq of `{:condition <fragment>
+  :fragment <fragment>}` in source order and `else-fragment` the default, or nil
+  when there is none.
+
+  With a default, every branch (the default included) shares one type and the
+  chain yields it through a result local; without one the chain is `:void` and
+  each branch's value is discarded."
+  [form env branches else-fragment]
+  (let [fragments (cond-> (mapv :fragment branches)
+                    else-fragment (conj else-fragment))
+        type (join-branch-types form fragments (some? else-fragment))]
+    (cond
+      (= type :void)
+      (let [clauses (mapv (fn [{:keys [condition fragment]}]
+                            {:condition condition
+                             :block (block (:statements fragment))})
+                          branches)]
+        (void-fragment
+         (:statements (chain-block clauses
+                                   (block (if else-fragment (:statements else-fragment) []))))))
+
+      (= type :record)
+      (fail "DSP conditional branches cannot return a record or tuple" {:form form})
+
+      :else
+      (let [result-local (fresh-local! env "branch_result" type)
+            declaration {:op :declare :name (:name result-local) :type type}
+            clauses (mapv (fn [{:keys [condition fragment]}]
+                            {:condition condition
+                             :block (block (branch-statements fragment result-local))})
+                          branches)
+            else-block (block (if else-fragment
+                                (branch-statements else-fragment result-local)
+                                []))
+            chain (chain-block clauses else-block)]
+        (fragment (cons declaration (:statements chain))
+                  {:op :local :name (:name result-local) :type type})))))
+
+(defn- lower-when
+  [form env]
+  (let [[_ test & body] form]
+    (when (or (nil? test) (empty? body))
+      (fail "DSP when requires a test and at least one body form" {:form form}))
+    (let [condition (lower-value test env)]
+      (expect-type! :boolean (:value condition) form)
+      (let [body-fragment (lower-forms body env)]
+        (void-fragment
+         (:statements
+          (chain-block [{:condition condition
+                         :block (block (:statements body-fragment))}]
+                       (block []))))))))
+
+(defn- lower-cond
+  [form env]
+  (let [clauses (vec (rest form))]
+    (when (or (empty? clauses) (odd? (count clauses)))
+      (fail "DSP cond requires an even number of test and expression forms"
+            {:form form :clauses clauses}))
+    (let [pairs (mapv vec (partition 2 clauses))
+          else-indices (keep-indexed (fn [index [test _]]
+                                       (when (= :else test) index))
+                                     pairs)]
+      (when (or (> (count else-indices) 1)
+                (and (seq else-indices)
+                     (not= (first else-indices) (dec (count pairs)))))
+        (fail "DSP cond :else must be the final clause"
+              {:form form :clauses clauses}))
+      (let [else? (boolean (seq else-indices))
+            test-pairs (if else? (subvec pairs 0 (dec (count pairs))) pairs)
+            default-form (when else? (second (peek pairs)))]
+        (lower-branch-chain
+         form env
+         (mapv (fn [[test body]]
+                 (let [condition (lower-value test env)]
+                   (expect-type! :boolean (:value condition) form)
+                   {:condition condition
+                    :fragment (lower-form body env)}))
+               test-pairs)
+         (when default-form (lower-form default-form env)))))))
+
+(defn- case-match-values
+  "One `case` clause's match keys, normalized to signed 32-bit ints. A key may be
+  a list or vector of keys for a multi-value clause."
+  [form value]
+  (let [values (if (or (vector? value) (seq? value)) (vec value) [value])]
+    (when (empty? values)
+      (fail "DSP case clause requires at least one match value"
+            {:form form :value value}))
+    (mapv (fn [value]
+            (when-not (and (integer? value) (numbers/int32-in-range? value))
+              (fail "DSP case match values must be 32-bit integer constants"
+                    {:form form :value value}))
+            (numbers/int32 value))
+          values)))
+
+(defn- lower-case
+  [form env]
+  (let [[_ expr-form & clauses] form]
+    (when (nil? expr-form)
+      (fail "DSP case requires an expression and at least one clause" {:form form}))
+    (when (empty? clauses)
+      (fail "DSP case requires at least one clause" {:form form}))
+    (let [has-default? (odd? (count clauses))
+          default-form (when has-default? (last clauses))
+          pairs (mapv vec (partition 2 (if has-default? (butlast clauses) clauses)))
+          keys (mapcat #(case-match-values form (first %)) pairs)]
+      (when-not (= (count keys) (count (distinct keys)))
+        (fail "DSP case has duplicate match values after 32-bit normalization"
+              {:form form :values (vec keys)}))
+      (let [expr (lower-value expr-form env)]
+        (expect-type! :int (:value expr) form)
+        (let [ir-name (unique-local-name env 'case_value)
+              local {:name ir-name :type :int :kind :local}
+              declaration {:op :declare :name ir-name :type :int :init (:value expr)}
+              env (assoc-in env [:bindings ir-name] local)
+              _ (swap! (:locals env) conj (select-keys local [:name :type]))
+              branches (mapv (fn [[value body]]
+                               (let [test-form (let [values (case-match-values form value)]
+                                                 (if (= 1 (count values))
+                                                   (list '= ir-name (first values))
+                                                   (cons 'or (map
+                                                              (fn [value]
+                                                                (list '= ir-name value))
+                                                              values))))
+                                     condition (lower-value test-form env)]
+                                 (expect-type! :boolean (:value condition) form)
+                                 {:condition condition
+                                  :fragment (lower-form body env)}))
+                             pairs)
+              chain (lower-branch-chain form env branches
+                                        (when default-form (lower-form default-form env)))]
+          (update chain :statements
+                  #(into (vec (concat (:statements expr) [declaration])) %)))))))
+
+(defn- contains-set!?
+  "Whether `form` assigns to `target` with `set!` (a nested scope cannot rebind a
+  `dotimes` index, so a syntactic walk is exact enough)."
+  [form target]
+  (cond
+    (seq? form) (boolean (or (and (= 'set! (first form)) (= target (second form)))
+                             (some #(contains-set!? % target) (rest form))))
+    (coll? form) (boolean (some #(contains-set!? % target) form))
+    :else false))
+
+(defn- lower-dotimes
+  "Lower `(dotimes [sym count] body…)` to the pre-increment loop the plan pins.
+
+  `count` is bound once; the index is a fresh immutable local copying the
+  counter before it advances, so `continue` always progresses and no `set!` can
+  push the index past its static bound. A constant non-positive count is a
+  no-op."
+  [form env]
+  (let [[_ binding & body] form]
+    (when-not (and (vector? binding) (= 2 (count binding)) (symbol? (first binding)))
+      (fail "DSP dotimes requires a [name count] binding vector" {:form form}))
+    (when (empty? body)
+      (fail "DSP dotimes requires at least one body form" {:form form}))
+    (let [[index count-form] binding]
+      (when (contains? (:bindings env) index)
+        (fail "DSP dotimes index cannot shadow an in-scope binding"
+              {:form form :name index}))
+      (when (contains-set!? (cons 'do body) index)
+        (fail "DSP dotimes index cannot be mutated" {:form form :name index}))
+      (if (and (integer? count-form) (<= count-form 0))
+        (void-fragment [])
+        (let [next-name (names/fresh "dotimes_next")
+              count-name (names/fresh "dotimes_count")
+              bound (when (and (integer? count-form) (pos? count-form)) count-form)
+              loop-body (list* 'let [index next-name]
+                               (list 'set! next-name (list '+ next-name 1))
+                               body)
+              while-form (apply list 'while (list '< next-name count-name)
+                                (concat (when bound [(array-map :max-iterations bound)])
+                                        [loop-body]))]
+          (lower-value (list 'let [next-name 0 count-name count-form] while-form)
+                       env))))))
 
 (defn- int-binary
   [operator left right]
@@ -2043,6 +2262,10 @@
         (= 'do op) (lower-forms (rest form) env)
         (= 'set! op) (lower-set! form env)
         (= 'while op) (lower-while form env)
+        (= 'when op) (lower-when form env)
+        (= 'cond op) (lower-cond form env)
+        (= 'case op) (lower-case form env)
+        (= 'dotimes op) (lower-dotimes form env)
         (= 'break op) (lower-loop-control form env :break)
         (= 'continue op) (lower-loop-control form env :continue)
         (= 'buffer-load op) (lower-buffer-load form env)

@@ -66,14 +66,50 @@ Wasm targets is still owed (tracked in the handoff). The remaining half of P1 is
 
 ---
 
+## 2027-01-01T18:05Z — P2: control-flow forms `when`/`cond`/`case`/`dotimes` (§3.3)
+
+After this entry: JVM **472 tests / 3,847 assertions / 0 failures / 0 errors**;
+`clj-kondo` and `cljfmt` clean on every touched path.
+
+- `ir/lowering` gains `lower-when`, `lower-cond`, `lower-case`, `lower-dotimes`
+  and the shared `chain-block`/`lower-branch-chain` that nests each later test
+  inside the previous branch's `:else`, so a test is evaluated only when the
+  ones before it were false. All four lower to existing IR (`:if`, `:while`,
+  `:let`, `:block`) — no new backend operation.
+- `cond`/`case` with a default join every branch into one result local exactly
+  as `lower-if` joins two; without a default they are `:void` and branch values
+  are discarded. `dotimes` lowers to the plan's pre-increment loop with an
+  immutable index and a constant non-positive count as a no-op; the index is
+  refused as a `set!` target.
+- `lower-let` refuses a `:void` initializer, which is what makes a value-position
+  `when`/`dotimes`/defaultless `cond` an `:invalid-definition` rather than a
+  broken local.
+- `descriptor/expression-type` understands the four forms (the two statement
+  forms are `:void`; `cond`/`case` infer their branch type when a default is
+  present and are `:void` otherwise).
+- `when`, `cond`, `case`, `dotimes` are added to `linker/language-symbols` and
+  `harness/vectors/structural-forms`, so the partition assertion still holds and
+  the linker reads their bodies as ordinary DSP rather than as calls.
+- New `tests/control.clj` (registered in `harness/suites` and `tests/suite`)
+  covers value and statement positions, the refusals, one evaluation of the
+  `case` scrutinee and `dotimes` count, nested `break`/`continue`, index
+  immutability, and that the IR lowers for the JS and interpreter targets.
+
+**Not done in P2.** A browser vector that runs these on JavaScript and Wasm is
+still owed; `tests/control.clj` only proves the IR lowers for those targets.
+
+---
+
 ## HANDOFF
 
 **Next:** P1b — ordinary Clojure `def` scalar constants (§3.5). See `PLAN.md`
-§3.5 and `PHASES.md` P1. It interlocks with P1a's `numbers/int32` helper and
-with §3.7 (user macros), which will need the same value-position constant walk.
+§3.5 and `PHASES.md` P1b. It is the one remaining P1 item and interlocks with
+§3.7 (user macros), which needs the same value-position constant walk. P3 (:void
+helpers) is the other self-contained next step and does not depend on P1b.
 
-**Also owed for P1a:** operator-vector coverage for the unsigned literals that
-reaches all four targets (JavaScript and Wasm need a `:process` case).
+**Also owed:** browser (JavaScript/Wasm) vector coverage for P1a's unsigned
+literals and P2's control forms; the JVM tests only compile the IR for those
+targets.
 
-**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 464/3,813;
+**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 472/3,847;
 `run-all!` (browser) has not been run this session.

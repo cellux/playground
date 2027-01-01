@@ -36,30 +36,43 @@ at the end.
 
 Analysis of `PLAN.md`, the affected namespaces, and the verification gates.
 
-## P1 — Scalar constants and int32 literals (§3.6, §3.5)
+## P1a — Unsigned 32-bit literals (§3.6) *(done)*
 
-- §3.6: one int32 normalization helper, used by `ir/lowering.cljc`,
-  `capture/constant-entry`, the linker, and `case`; accept
+- §3.6: one int32 normalization helper (`numbers/int32`, `int32-in-range?`),
+  used by `ir/lowering.cljc` and `descriptor/normalize-initializer`; accept
   `[-2147483648, 4294967295]`, reject outside it with `:invalid-definition`.
-- §3.5: ordinary `def` scalar constants (`:int`, `:float`, `:boolean`) captured
-  in value position on JVM, CLJS, and SCI; `:dsp/dependencies` as
-  `{:dsp/kind :constant …}` maps that survive `carried-definitions`; resolution
-  and substitution in every scalar-constant position; rejection of non-scalars,
-  call-head position, `update-field!` `f` position, and `set!` targets.
+- Shared refusals for the range, and an interpreter/JVM vector for the signed
+  value each spelling names.
+
+**Gate (met):** JVM suite green; refusals run in both worlds.
+
+**Still owed for P1a:** an operator-vector that reaches JavaScript and Wasm.
+
+## P1b — Ordinary `def` scalar constants (§3.5)
+
+Ordinary `def` scalar constants (`:int`, `:float`, `:boolean`) captured in value
+position on JVM, CLJS, and SCI; `:dsp/dependencies` as `{:dsp/kind :constant …}`
+maps that survive `carried-definitions`; resolution and substitution in every
+scalar-constant position; rejection of non-scalars, call-head position,
+`update-field!` `f` position, and `set!` targets. Interlocks with §3.7.
 
 **Gate:** JVM suite green; new refusals cover non-scalar, out-of-range,
 `set!`-target, and unknown-local cases; `case`/`dotimes`/`:init` constants work
 on all four targets.
 
-## P2 — Control-flow forms (§3.3)
+## P2 — Control-flow forms (§3.3) *(done)*
 
 `when`, `cond`, `case`, `dotimes` as built-in DSP front-end forms lowering to
 existing IR. Refusals for value-position `when`/`dotimes`, empty `cond`/`case`,
 non-`:boolean` tests, missing `:else`, duplicate `case` keys after int32
 normalization, and mutation of a `dotimes` index.
 
-**Gate:** JVM suite green; operator-vector partition assertion passes; forms
-added to `linker/language-symbols` and `harness/vectors/structural-forms`.
+**Gate (met):** JVM suite green (472/3,847); the operator-vector partition
+assertion passes; forms added to `linker/language-symbols` and
+`harness/vectors/structural-forms`; `tests/control.clj` covers the behaviours.
+
+**Still owed for P2:** browser (JS/Wasm) value coverage; the JVM test only
+compiles the IR for those targets.
 
 ## P3 — `:void` helper return type (§3.4)
 
