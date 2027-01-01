@@ -135,20 +135,42 @@ and Wasm is still owed; the JVM test only compiles the IR for them.
 
 ---
 
+## 2027-01-01T19:00Z — P4a: derived builtins (§3.8, builtins half)
+
+After this entry: JVM **477 tests / 3,888 assertions / 0 failures / 0 errors**;
+`clj-kondo` and `cljfmt` clean on every touched path.
+
+- `omkamra.dsp.builtins` gains `quot` (expands to `/`, whose D12 guards are
+already implemented), `bool->int`, `bit-test`, `bit-set`, `bit-clear`, and the
+`:int` overload of `clamp`. All are `:derived`, so no backend changes.
+- `lower-builtin-derived` lowers its arguments first and matches the overload on
+their actual types, so `clamp`'s `:float` and `:int` forms both lower (and a
+mixed call is refused) — the bug the plan cites, where the first signature was
+hardcoded.
+- `harness/vectors` gains vector cases for `quot`, `bit-set`, `bit-clear`,
+`bit-test`, `bool->int`, and an int `clamp` case, and `quot` joins the
+divisor pool; `tests/vectors.clj` pins the quotient guards and bit indices
+0/15/30/31.
+
+**Not done in P4a.** `update-field!` (the other half of §3.8) is a separate
+phase (P4b): it needs the linker's callable-`f` handling, which is the kind of
+multi-touch capture/linker change that P1b also needs.
+
+---
+
 ## HANDOFF
 
-**Next:** P4 — builtins and state shorthand (§3.8: `quot`, `bool->int`,
-`bit-test`/`bit-set`/`bit-clear`, the `:int` `clamp` overload, the
-`lower-builtin-derived` overload fix, and `update-field!`). It is self-contained
-and does not depend on the capture plumbing.
+**Next:** P4b — `update-field!` state shorthand (§3.8 shorthand half). It needs
+the capture/linker callable-`f` handling, so it is natural to do it together
+with P1b (ordinary `def` constants), which needs the same value-position walk.
 
-**Then:** P1b — ordinary `def` scalar constants (§3.5), which is the remaining
-P1 item and interlocks with §3.7 (user macros). Both need the multi-world
-capture walk, which is why they were deferred behind the self-contained phases.
+**Then:** P1b — ordinary `def` scalar constants (§3.5), and P5 — user macro
+expansion (§3.7). Both need the multi-world capture plumbing.
 
-**Also owed:** browser (JavaScript/Wasm) runtime coverage for P1a's unsigned
-literals, P2's control forms, and P3's `:void` helpers; the JVM tests only
-compile the IR for those targets.
+**Also owed:** browser (JavaScript/Wasm) runtime coverage for every phase so
+far — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, and
+P4a's derived builtins. `run-all!` has not been run this session; the JVM tests
+only compile the IR for JavaScript and Wasm.
 
-**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 476/3,862;
+**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 477/3,888;
 `run-all!` (browser) has not been run this session.

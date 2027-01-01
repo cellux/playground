@@ -203,6 +203,52 @@
                (mapv #(dsp/invoke artifact %) inputs)))))))
 
 ;; ---------------------------------------------------------------------------
+;; The derived builtins' edges (§3.8)
+;; ---------------------------------------------------------------------------
+
+(deftest derived-builtins-guard-their-edges
+  ;; The vectors sweep a pool; these pin the values a pool is unlikely to hold in
+  ;; the right combination — `quot`'s D12 guards and `bit-test`'s index 31, whose
+  ;; `1 << 31` is the signed `-2147483648`.
+  (let [invoke (fn [definition & args]
+                 (apply dsp/invoke
+                        (dsp/compile definition {:target :jvm :entry :function})
+                        args))
+        int-binary (fn [name body]
+                     {:dsp/kind :function :name name
+                      :params [{:name 'a :type :int} {:name 'b :type :int}]
+                      :return-type :int :body [body]})]
+    (testing "quot is integer division with the / guards"
+      (is (= 2 (invoke (int-binary 'quot-7-3 '(quot a b)) 7 3)))
+      (is (= -2 (invoke (int-binary 'quot-neg-7-3 '(quot a b)) -7 3)))
+      (is (= 0 (invoke (int-binary 'quot-zero '(quot a b)) 5 0)))
+      (is (= -2147483648 (invoke (int-binary 'quot-min-neg1 '(quot a b))
+                                 -2147483648 -1))))
+    (testing "bit-set and bit-clear at the sign bit"
+      (is (= 2 (invoke (int-binary 'bit-set-1 '(bit-set a b)) 0 1)))
+      (is (= -2147483648 (invoke (int-binary 'bit-set-31 '(bit-set a b)) 0 31)))
+      (is (= 0 (invoke (int-binary 'bit-clear-1 '(bit-clear a b)) 2 1)))
+      (is (= 0 (invoke (int-binary 'bit-clear-31 '(bit-clear a b)) -2147483648 31))))
+    (testing "bit-test at indices 0, 15, 30, and 31"
+      (doseq [[n set-value] [[0 1] [15 32768] [30 1073741824] [31 -2147483648]]]
+        (is (= 1 (invoke {:dsp/kind :function :name (symbol (str "bit-test-" n))
+                          :params [{:name 'a :type :int}] :return-type :int
+                          :body [(list 'bool->int (list 'bit-test 'a n))]}
+                         set-value))
+            (str "bit " n " is set in " set-value))))
+    (testing "the int clamp overload"
+      (is (= 10 (invoke {:dsp/kind :function :name 'clamp-int
+                         :params [{:name 'x :type :int}]
+                         :return-type :int
+                         :body ['(clamp x 0 10)]}
+                        15)))
+      (is (= -5 (invoke {:dsp/kind :function :name 'clamp-neg
+                         :params [{:name 'x :type :int}]
+                         :return-type :int
+                         :body ['(clamp x -5 5)]}
+                        -9))))))
+
+;; ---------------------------------------------------------------------------
 ;; R5: the vectors are only worth running if a difference can be read back
 ;; ---------------------------------------------------------------------------
 

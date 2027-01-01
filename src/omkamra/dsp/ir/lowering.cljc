@@ -505,34 +505,45 @@
 
   Each argument is bound to a fresh local before the expansion is lowered, so
   an argument that is a call or buffer load is evaluated exactly once even when
-  the expansion references it more than once (D13)."
+  the expansion references it more than once (D13).
+
+  The arguments are lowered first and the overload is matched on their actual
+  types, because a derived builtin may have more than one signature (`clamp` is
+  `:float` and `:int`); the expansion is lowered under the matched signature's
+  parameter types and its return type is what the expansion must produce."
   [form env entry]
-  (let [{:keys [params return]} (first (:signatures entry))
-        expand (:expand entry)
-        arg-forms (vec (rest form))]
-    (loop [arg-forms arg-forms
-           params params
+  (let [expand (:expand entry)
+        arg-forms (vec (rest form))
+        lowered (mapv #(lower-value % env) arg-forms)
+        param-types (mapv #(get-in % [:value :type]) lowered)
+        signature (builtins/resolve-signature (:operator entry) param-types)]
+    (when-not signature
+      (fail "DSP builtin does not support these operand types"
+            {:form form :operator (first form)
+             :types param-types
+             :supported (mapv :params (builtins/signatures (:operator entry)))}))
+    (loop [lowered (seq lowered)
+           params (seq (:params signature))
            env env
            statements []
            names []]
-      (if-let [arg-form (first arg-forms)]
-        (let [lowered (lower-value arg-form env)]
-          (expect-type! (first params) (:value lowered) arg-form)
-          (let [local (fresh-local! env (str (name (:operator entry)) "_arg")
-                                    (:type lowered))]
-            (recur (vec (rest arg-forms))
-                   (vec (rest params))
-                   (assoc-in env [:bindings (:name local)]
-                             {:name (:name local) :type (:type local) :kind :local})
-                   (into statements
-                         (concat (:statements lowered)
-                                 [{:op :declare
-                                   :name (:name local)
-                                   :type (:type local)
-                                   :init (:value lowered)}]))
-                   (conj names (:name local)))))
+      (if-let [arg (first lowered)]
+        (let [local (fresh-local! env (str (name (:operator entry)) "_arg")
+                                  (get-in arg [:value :type]))]
+          (expect-type! (first params) (:value arg) form)
+          (recur (next lowered)
+                 (next params)
+                 (assoc-in env [:bindings (:name local)]
+                           {:name (:name local) :type (:type local) :kind :local})
+                 (into statements
+                       (concat (:statements arg)
+                               [{:op :declare
+                                 :name (:name local)
+                                 :type (:type local)
+                                 :init (:value arg)}]))
+                 (conj names (:name local))))
         (let [expanded (lower-value (expand names) env)]
-          (expect-type! return (:value expanded) form)
+          (expect-type! (:return signature) (:value expanded) form)
           {:statements (into statements (:statements expanded))
            :value (:value expanded)
            :type (:type expanded)})))))

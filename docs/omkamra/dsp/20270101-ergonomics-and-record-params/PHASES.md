@@ -88,14 +88,28 @@ void call no longer carries its call node as the fragment value.
 **Still owed for P3:** a browser check that *runs* a `:void` helper on the JS and
 Wasm targets (the JVM test only compiles them).
 
-## P4 — Builtins and state shorthand (§3.8)
+## P4a — Derived builtins (§3.8, builtins half) *(done)*
 
 `quot`, `bool->int`, `bit-test`, `bit-set`, `bit-clear`, and the `:int` `clamp`
-overload; fix `lower-builtin-derived` overload resolution; `update-field!`.
+overload; fix `lower-builtin-derived` to resolve the overload by the lowered
+arguments' actual types. Vector cases for the new operators and an int `clamp`
+case, plus hand-pinned edge cases (D12 quotient guards, bit 31).
 
-**Gate:** JVM suite green; new vectors agree on all four targets at `:f32` and
-`:f64`; `update-field!` refusals (constant record, `f` capture/rewrite, single
-evaluation of dynamic indices).
+**Gate (met):** JVM suite green (477/3,888); the vector partition assertion
+passes and the new vectors agree on interpreter and JVM at `:f32` and `:f64`.
+
+**Still owed for P4a:** the browser run that proves the new vectors agree on
+JavaScript and Wasm.
+
+## P4b — `update-field!` state shorthand (§3.8, shorthand half)
+
+`(update-field! rec [selectors…] f & args)`, with `f` treated as a callable head
+by capture, `external-dependencies`, `call-sites` and `rewrite-calls`; selector
+index expressions evaluated once; `:constant true` records rejected. Register in
+`linker/language-symbols` and `harness/vectors/structural-forms`.
+
+**Gate:** JVM suite green; `update-field!` evaluates dynamic record indices once
+and rejects constant records; `f` capture/rewrite tested.
 
 ## P5 — User macro expansion (§3.7)
 

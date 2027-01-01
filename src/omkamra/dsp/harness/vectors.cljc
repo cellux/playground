@@ -414,19 +414,20 @@
 
 (def ^:private int-binary-operators
   '[[min "min-int"] [max "max-int"]
-    [rem "rem"] [mod "mod"]
+    [rem "rem"] [mod "mod"] [quot "quot"]
     [bit-and "bit-and"] [bit-or "bit-or"] [bit-xor "bit-xor"]
     [bit-shift-left "bit-shift-left"] [bit-shift-right "bit-shift-right"]
     [unsigned-bit-shift-right "unsigned-bit-shift-right"]
+    [bit-set "bit-set"] [bit-clear "bit-clear"]
     [+ "add-int"] [- "sub-int"] [* "mul-int"] [/ "div-int"]])
 
 (def ^:private int-comparison-operators
   '[[< "lt-int"] [<= "le-int"] [> "gt-int"] [>= "ge-int"]
-    [= "eq-int"] [not= "ne-int"]])
+    [= "eq-int"] [not= "ne-int"] [bit-test "bit-test"]])
 
 (def ^:private divisor-operators
   "The integer operators whose right operand must not be zero or minus one."
-  '[rem mod /])
+  '[rem mod quot /])
 
 (defn- clamp-vector
   "`clamp`'s third operand cannot be swept by a lane pair — three pools would
@@ -448,6 +449,31 @@
                   :lanes ['lo 'hi]
                   :body ['(clamp sample lo hi)]
                   :input-samples (left-sweep float-pool)
+                  :lane-samples (fn [precision block frames]
+                                  (let [[lo hi] (for-block block)
+                                        real #(catalog/real precision %)]
+                                    {:lo (vec (repeat frames (real lo)))
+                                     :hi (vec (repeat frames (real hi)))}))
+                  :blocks unary-blocks})))
+
+(defn- int-clamp-vector
+  "The `:int` overload of `clamp`: an integer sample against a per-block integer
+  `(lo, hi)` pair. The bounds are small enough to be exact at both precisions,
+  so the lane value means the same integer on either side of the differential."
+  []
+  (let [pairs [[-1 1] [1 -1] [0 0] [-100 100]]
+        for-block (fn [block] (nth pairs (mod block (count pairs))))]
+    (vector-case {:name "clamp-int"
+                  :symbol 'clamp
+                  :params [{:name 'sample :type :float}
+                           {:name 'lo :type :float}
+                           {:name 'hi :type :float}]
+                  :return :float
+                  :lanes ['lo 'hi]
+                  :body ['(int->float (clamp (float->int sample)
+                                             (float->int lo)
+                                             (float->int hi)))]
+                  :input-samples (left-sweep (exact-pool int-pool))
                   :lane-samples (fn [precision block frames]
                                   (let [[lo hi] (for-block block)
                                         real #(catalog/real precision %)]
@@ -482,6 +508,17 @@
                 :params [{:name 'sample :type :float}]
                 :return :float
                 :body [(as-float (list 'not (list '< 'sample 0.0)))]
+                :input-samples (left-sweep float-pool)
+                :blocks unary-blocks}))
+
+(defn- bool-to-int-vector
+  "`bool->int` of a comparison, so the whole float pool reaches a boolean operand."
+  []
+  (vector-case {:name "bool-to-int"
+                :symbol 'bool->int
+                :params [{:name 'sample :type :float}]
+                :return :float
+                :body ['(int->float (bool->int (< sample 0.0)))]
                 :input-samples (left-sweep float-pool)
                 :blocks unary-blocks}))
 
@@ -530,9 +567,11 @@
                   (int-comparison-vector symbol name))
                 int-comparison-operators)
            [(clamp-vector)
+            (int-clamp-vector)
             (logical-vector 'and "and")
             (logical-vector 'or "or")
             (logical-not-vector)
+            (bool-to-int-vector)
             (float-to-int-vector)])))
 
 (def float-to-int-case

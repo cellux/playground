@@ -136,8 +136,49 @@
    'clamp   {:operator :clamp
              :kind :derived
              :effects #{}
-             :signatures [{:params [:float :float :float] :return :float}]
+             :signatures [{:params [:float :float :float] :return :float}
+                          {:params [:int :int :int] :return :int}]
              :expand (fn [[x lo hi]] (form 'min (form 'max x lo) hi))}
+
+   ;; A derived operation expands to forms the language already has, so none of
+   ;; these adds a backend instruction. `quot` is integer division as the `/`
+   ;; operator already implements it (D12: `/ 0 -> 0`, `INT_MIN / -1 -> INT_MIN`).
+   'quot    {:operator :quot
+             :kind :derived
+             :effects #{}
+             :signatures [{:params [:int :int] :return :int}]
+             :expand (fn [[a b]] (form '/ a b))}
+
+   'bool->int {:operator :bool->int
+               :kind :derived
+               :effects #{}
+               :signatures [{:params [:boolean] :return :int}]
+               :expand (fn [[b]] (form 'if b 1 0))}
+
+   ;; The bit index follows `clojure.core`: `(bit-shift-left 1 n)` masks the
+   ;; distance modulo 32, so index 31 sets `0x80000000`, which is the signed
+   ;; `-2147483648`; testing bit 31 as `(not= 0 (bit-and x (bit-shift-left 1 31)))`
+   ;; is therefore correct in the same 32-bit slot.
+   'bit-test {:operator :bit-test
+              :kind :derived
+              :effects #{}
+              :signatures [{:params [:int :int] :return :boolean}]
+              :expand (fn [[x n]]
+                        (form 'not= 0
+                              (form 'bit-and x (form 'bit-shift-left 1 n))))}
+
+   'bit-set {:operator :bit-set
+             :kind :derived
+             :effects #{}
+             :signatures [{:params [:int :int] :return :int}]
+             :expand (fn [[x n]] (form 'bit-or x (form 'bit-shift-left 1 n)))}
+
+   'bit-clear {:operator :bit-clear
+               :kind :derived
+               :effects #{}
+               :signatures [{:params [:int :int] :return :int}]
+               :expand (fn [[x n]]
+                         (form 'bit-and x (form 'bit-not (form 'bit-shift-left 1 n))))}
 
    'fract   {:operator :fract
              :kind :derived
