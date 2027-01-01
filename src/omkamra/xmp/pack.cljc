@@ -27,7 +27,9 @@
   `:regions` keys are the names the kernel declares in its `:process {:data …}`
   descriptor; `:meta` is the derived arithmetic a host or a scanner needs but the
   regions already encode."
-  (:require [omkamra.xmp.module :as module]))
+  (:require [omkamra.dsp.layout :as layout]
+            [omkamra.xmp.module :as module]
+            [omkamra.xmp.state :as state]))
 
 ;; ---------------------------------------------------------------------------
 ;; Layout
@@ -49,15 +51,10 @@
   [:mod :flt :st :s3m :xm :it])
 
 (def header-fields
-  "The header region's field order. `:version` is the layout's own version, so a
-  kernel can refuse a region it does not understand rather than misread it."
-  [:format :quirks :flow-mode :read-event-type :flags :initial-speed
-   :initial-bpm :global-volume
-   :global-volume-base :channels
-   :order-length :end-order :restart :pattern-count :track-count
-   :instrument-count :sample-count :pcm-frames :tracker-version :master-volume
-   :has-midi-macros
-   :version])
+  "The header region's field order, from `omkamra.xmp.state/header-layout`.
+  `:version` is the layout's own version, so a kernel can refuse a region it does
+  not understand rather than misread it."
+  (state/fields state/header-layout))
 
 (def header-version
   "The layout version, bumped whenever a region's shape changes: 2 added
@@ -73,7 +70,10 @@
   8)
 
 (def ^:private header-index
-  (into {} (map-indexed (fn [index field] [field index])) header-fields))
+  ;; Through the shared shape, not the vector's position: a field the kernel
+  ;; reads by name is written at the offset the same shape names.
+  (into {} (map (fn [field] [field (layout/field-index state/header-layout field)]))
+        header-fields))
 
 (def header-size (count header-fields))
 
@@ -82,40 +82,36 @@
   [:rows :tracks])
 
 (def track-event-size
-  "Integers per packed event, the length of `omkamra.xmp.module/event-fields`."
-  (count module/event-fields))
+  "Integers per packed event, the length of `omkamra.xmp.state/event-layout`.
+  Its fields are `omkamra.xmp.module/event-fields` in the same order; a test pins
+  the two together."
+  (count (state/fields state/event-layout)))
 
 (def channel-size 4)
 
 (def channel-fields
-  "One channel's defaults."
-  [:pan :volume :flags :reserved])
+  "One channel's defaults, from `omkamra.xmp.state/channel-layout`."
+  (state/fields state/channel-layout))
 
 (def instrument-size 16)
 
 (def instrument-fields
-  "One instrument header. The three envelopes are contiguous, so
-  `:envelope-offset` names the volume envelope and `+1`/`+2` are pan/frequency."
-  [:volume :fadeout :subinstrument-count :subinstrument-offset
-   :keymap-offset :keymap-length :envelope-offset
-   :reserved-0 :reserved-1 :reserved-2 :reserved-3 :reserved-4 :reserved-5
-   :reserved-6 :reserved-7 :reserved-8])
+  "One instrument header, from `omkamra.xmp.state/instrument-layout`. The three
+  envelopes are contiguous, so `:envelope-offset` names the volume envelope and
+  `+1`/`+2` are pan/frequency."
+  (state/fields state/instrument-layout))
 
 (def subinstrument-size 16)
 
 (def subinstrument-fields
-  [:volume :global-volume :pan :transpose :finetune
-   :vibrato-waveform :vibrato-depth :vibrato-rate :vibrato-sweep
-   :random-variation :sample :nna :dct :dca
-   :initial-filter-cutoff :initial-filter-resonance])
+  (state/fields state/subinstrument-layout))
 
 (def envelope-size 8)
 
 (def envelope-fields
-  "One envelope header; `:points-offset` indexes `:envelope-points` (-1 for an
-  empty envelope)."
-  [:flags :point-count :scale :sustain :sustain-end :loop-start :loop-end
-   :points-offset])
+  "One envelope header, from `omkamra.xmp.state/envelope-layout`;
+  `:points-offset` indexes `:envelope-points` (-1 for an empty envelope)."
+  (state/fields state/envelope-layout))
 
 (def sample-fields
   "One sample header. `:pcm-offset` is a *value* index into `:pcm`, pointing at
@@ -131,13 +127,15 @@
   Only what the engine reads from a *sample* is here: volume, pan, transpose and
   finetune are the instrument's (`subinstrument-fields`), because that is where
   `libxmp`'s mixer reads them."
-  [:pcm-offset :length :loop-start :loop-end :sustain-start :sustain-end
-   :c2spd :flags])
+  (state/fields state/sample-layout))
 
 (def sample-size (count sample-fields))
 
 (defn field-index
-  "The index of `field` in a field vector, or nil."
+  "The index of `field` in a field vector, or nil.
+
+  A packer writes by the name and position `omkamra.xmp.state` gives a field, so
+  this is the `omkamra.dsp.layout` shape read through the vector it names."
   [fields field]
   (first (keep-indexed (fn [index candidate] (when (= field candidate) index)) fields)))
 
@@ -807,7 +805,7 @@
   the program by indexing a region, never by re-deriving where playback goes
   (D22). A program is not part of the module — it is a property of a *scan* of
   one — so it has its own region and `with-scan` adds it to a packed module."
-  [:order :row :next :restart])
+  (state/fields state/program-layout))
 
 (def program-size (count program-fields))
 

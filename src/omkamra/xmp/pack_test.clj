@@ -6,7 +6,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.xmp.module :as module]
             [omkamra.xmp.pack :as pack]
-            [omkamra.xmp.scan :as scan]))
+            [omkamra.xmp.scan :as scan]
+            [omkamra.xmp.state :as state]))
 
 (defn- fixture
   "A hand-built module with two patterns (one track shared), two samples of
@@ -41,6 +42,23 @@
                    :volume-envelope {:flags #{:on :sustain} :scale 2
                                      :sustain 1
                                      :points [[0 64] [10 32] [20 0]]}}]}))
+
+(deftest the-packer-and-kernel-share-the-region-shapes
+  ;; The packer writes by name and the kernel reads by name, both through
+  ;; `omkamra.xmp.state`, so a field inserted into a shape moves both at once.
+  (testing "each packed region's field vector is its shared layout's"
+    (is (= (state/fields state/header-layout) pack/header-fields))
+    (is (= (state/fields state/channel-layout) pack/channel-fields))
+    (is (= (state/fields state/instrument-layout) pack/instrument-fields))
+    (is (= (state/fields state/subinstrument-layout) pack/subinstrument-fields))
+    (is (= (state/fields state/envelope-layout) pack/envelope-fields))
+    (is (= (state/fields state/sample-layout) pack/sample-fields))
+    (is (= (state/fields state/program-layout) pack/program-fields)))
+  (testing "the model's event order is the event region's"
+    ;; The model cannot depend on a layout namespace, so the two lists are pinned
+    ;; here: a packed event is `track-event-size` integers in this order.
+    (is (= module/event-fields (state/fields state/event-layout)))
+    (is (= (count module/event-fields) pack/track-event-size))))
 
 (deftest the-header-round-trips
   (let [packed (pack/pack (fixture))
