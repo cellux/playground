@@ -283,23 +283,32 @@
 (defn macroexpand-forms
   "Expand the user macros `forms` call, scope-aware and bounded (`§3.7`).
 
-  `language-symbol?` says whether a head is one the language owns and must never
-  be expanded, and `macroexpand-step` is the front end's one-step expander: it
-  returns `form` unchanged when the head is not a macro. A `let`, `dotimes`, or
+  `language-symbol?` says whether a *name* is one the language owns and must
+  never be expanded, and `macroexpand-step` is the front end's one-step expander:
+  it returns `form` unchanged when the head is not a macro. A `let`, `dotimes`, or
   `with-buffers` binding is scoped to its body; `seeds` (the parameters and state
   names) are in scope everywhere. An expansion chain longer than the limit fails
-  the definition rather than recursing forever."
+  the definition rather than recursing forever.
+
+  A qualified spelling of a language name (`clojure.core/when`, `user/int->float`)
+  is the same form: the language owns a form by name, so a syntax-quoted template
+  is normalized to the bare symbol the linker and lowering know."
   [seeds language-symbol? macroexpand-step forms source container]
   (let [seeds (set (map (fn [s] (if (symbol? s) s (:name s))) seeds))]
-    (letfn [(language-head?
-              ;; A syntax-quoted template names the language's own forms
-              ;; `clojure.core/when`; that is still the language's, never
-              ;; `clojure.core`'s macro.
-              [head]
-              (or (language-symbol? head)
-                  (and (symbol? head)
-                       (= "clojure.core" (namespace head))
-                       (language-symbol? (symbol (name head))))))
+    (letfn [(bare-language-symbol
+              ;; A syntax-quoted template names the language's own forms with a
+              ;; namespace: `clojure.core/when`, `clojure.core/+` for a name
+              ;; `clojure.core` happens to hold, and the template's *own*
+              ;; namespace for a name only the language defines
+              ;; (`user/int->float`). The language owns a form by its **name**,
+              ;; so any qualified spelling of one — a syntax-quote artifact, in
+              ;; practice — is normalized back to the bare symbol the linker and
+              ;; lowering know (`§3.7`). A qualified name the language does not
+              ;; own (a library helper, `dsp/call`) is left alone.
+              [x]
+              (when (symbol? x)
+                (let [bare (symbol (name x))]
+                  (when (language-symbol? bare) bare))))
 
             (expand [scope form depth]
               (cond
@@ -307,7 +316,7 @@
                 (let [head (first form)]
                   (if (and (symbol? head)
                            (not (contains? scope head))
-                           (not (language-head? head)))
+                           (nil? (bare-language-symbol head)))
                     (let [expanded (macroexpand-step form)]
                       (if (= expanded form)
                         (expand-seq scope form depth)
@@ -319,16 +328,7 @@
                     (expand-seq scope form depth)))
 
                 (symbol? form)
-                ;; A syntax-quoted template emits `clojure.core/when`,
-                ;; `clojure.core/-` … for the language's own forms. The language
-                ;; wins, so an unqualified language symbol is what the body
-                ;; carries (`§3.7`). A `clojure.core` name that is not a language
-                ;; form (a host function) is left for the ordinary diagnostic.
-                (let [bare (symbol (name form))]
-                  (if (and (= "clojure.core" (namespace form))
-                           (language-symbol? bare))
-                    bare
-                    form))
+                (or (bare-language-symbol form) form)
 
                 (vector? form) (mapv #(expand scope % depth) form)
 

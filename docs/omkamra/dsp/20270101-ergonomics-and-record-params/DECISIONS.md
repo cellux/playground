@@ -26,3 +26,21 @@ gets a scalar it can validate and substitute rather than a Var it must deref; an
 cost — no live redefinition — matches what a *constant* means, and `validate-
 constant!` still refuses a non-scalar, an out-of-range `:int`, and a value that
 is really a function.
+
+---
+
+## D2 — A language form is identified by name, however it is written
+
+A syntax-quoted macro template names the language's own forms with a namespace:
+`clojure.core/when` for a name `clojure.core` holds, and the template's *own*
+namespace for a name only the language defines (`user/int->float`). Capture
+normalizes any qualified symbol whose **name** is a language symbol back to the
+bare symbol (`capture/bare-language-symbol`), so a macro's expansion reads like
+hand-written source and reaches the linker and lowering the same way.
+
+The consequence is that a language form's name is reserved: a call written
+`mylib/when` is the language's `when`, not a user function of that name. This is
+deliberate. The bare names are already reserved by `linker/language-symbols`;
+extending the reservation to qualified spellings removes a class of confusing
+failures where a template compiles to nothing like what it looks like. A helper
+the language does not own (`my.ns/clip`, `dsp/call`) is left qualified.

@@ -20,6 +20,7 @@
 (defmacro set-when-positive [x target]
   (list 'when (list '> x 0.0) (list 'set! target 1.0)))
 (defmacro syntax-quoted-sum [a b] `(+ ~a ~b))
+(defmacro clamp-beneath-one [x] `(clamp ~x #dsp/float 0.0 #dsp/float 1.0))
 (defmacro identity-macro [x] x)
 (defmacro ping [] (list 'pong))
 (defmacro pong [] (list 'ping))
@@ -45,6 +46,7 @@
 (dsp/defn macro-arithmetic [sample] (double-it sample))
 (dsp/defn macro-constant [sample] (add-offset sample))
 (dsp/defn macro-syntax-quoted [sample] (syntax-quoted-sum sample #dsp/float 1.0))
+(dsp/defn macro-dsp-only-name [sample] (clamp-beneath-one sample))
 (dsp/defn macro-float-argument [sample] (+ sample (identity-macro 2.0)))
 (dsp/defn macro-when [sample]
   (let [y 0.0]
@@ -68,7 +70,11 @@
 (deftest a-syntax-quoted-language-form-stays-the-language-s-own
   (is (= 3.0 (invoke #'macro-syntax-quoted 2.0)))
   (is (= '(+ sample #dsp/float 1.0) (first (:body @#'macro-syntax-quoted)))
-      "a template emits `clojure.core/+`; the language's `+` is what runs"))
+      "a template emits `clojure.core/+`; the language's `+` is what runs")
+  ;; A name only the language defines gets qualified with the template's own
+  ;; namespace, not `clojure.core`; the same name-based normalization handles it.
+  (is (= 'clamp (first (first (:body @#'macro-dsp-only-name)))))
+  (is (= 1.0 (invoke #'macro-dsp-only-name 2.0))))
 
 (deftest a-float-argument-to-a-macro-stays-a-float
   ;; Boxing runs *before* expansion, so a bare `2.0` reaches the macro as its
@@ -84,8 +90,10 @@
                         1))))
 
 (deftest a-diverging-macro-hits-the-depth-cap
-  (let [{:keys [message data]} (failure
-                                #(eval '(dsp/defn macro-diverge [sample] (ping))))]
+  ;; `eval` resolves the macro in `*ns*`, which is the test namespace here.
+  (let [{:keys [message data]}
+        (failure #(binding [*ns* (the-ns 'omkamra.dsp.tests.macros)]
+                    (eval '(dsp/defn macro-diverge [sample] (ping)))))]
     (is (= "DSP macro expansion did not terminate" message))
     (is (= :invalid-definition (:dsp/error data)))
     (is (= 64 (:limit data)))))

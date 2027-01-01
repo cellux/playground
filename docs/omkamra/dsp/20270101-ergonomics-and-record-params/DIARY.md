@@ -393,6 +393,30 @@ unexpanded `(bipolar vib)` — a Shadow macro-cache staleness (`T6`), cleared by
 
 ---
 
+## 2027-01-01T19:46Z — P5 follow-up: name-based qualification, not `clojure.core`
+
+After this entry: `run-all!` green — JVM **507 tests / 3,967 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **367 cases, 0
+gaps**, coverage **94, 0 unowned**.
+
+The first cut normalized only `clojure.core/<name>`, which is where syntax-quote
+sends a name `clojure.core` holds. It missed the language's *own* names:
+`` `(int->float ~x) `` reads to `user/int->float`, because no `clojure.core` Var
+of that name exists. `capture/bare-language-symbol` now normalizes **any**
+qualified symbol whose name is a language symbol, so both artifacts are handled
+by one rule. `tests/macros.clj` gains a `clamp`-expanding macro to pin the
+DSP-only case, and its depth-cap test binds `*ns*` to the test namespace (the
+`eval` had relied on the ambient one). `DECISIONS.md` D2 records the resulting
+reserved-name rule.
+
+**Failure shown.** The first generic version named the helper's parameter
+`symbol`, which shadowed `clojure.core/symbol` in `(symbol (name x))` and invoked
+the passed symbol as a function, so the predicate saw `nil`; every macro test
+still passed under the old rule and the DSP-only test failed loudly. Renaming
+the parameter fixed it.
+
+---
+
 ## HANDOFF
 
 **Next:** P6 — recursive `dsp/defstruct` composition (§3.1). It is the last
