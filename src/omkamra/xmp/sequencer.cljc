@@ -8,9 +8,10 @@
   break in a pattern is not read at all: the scan resolved it into the program,
   and that is the whole reason the kernel needs no flow semantics.
 
-  Every function here is `^:process-scoped` (Ext 3): it reads and writes the
-  entry's own `player` record and its `:data` regions, so a row can be read
-  without copying anything into a call.
+  Every function here takes the entry's `player` record (and, where it touches a
+  voice, its `voices` record array) as an explicit `:struct` parameter (`§3.2`):
+  it reads and writes the entry's own state and `:data` regions, so a row can be
+  read without copying anything into a call.
 
   **The tick.** `libxmp` calls a tracker tick a *frame* and renders one at a
   time: `libxmp_mixer_get_ticksize` is `freq * time_factor * rrate / bpm / 1000`,
@@ -28,6 +29,11 @@
   `start-row` reads the row and sizes the counter after it, and `begin-tick`
   computes the tick length after that."
   (:require [omkamra.dsp :as dsp]
+            ;; The `:struct` parameters below name these shapes; the clj-kondo
+            ;; dsp hook does not read a `:params` `:struct` container yet, so the
+            ;; alias looks unused until `§3.12` (P11) teaches it to.
+            #_{:clj-kondo/ignore [:unused-namespace]}
+            [omkamra.xmp.state :as state]
             [omkamra.xmp.voices :as voices]))
 
 ;; Header and event layout, as `omkamra.xmp.pack` orders it. A DSP body cannot
@@ -68,7 +74,7 @@
   [{:name rate-arg :type :float} {:name bpm-arg :type :int}]
   (max 8 (float->int (* rate-arg (/ 2.5 (int->float bpm-arg))))))
 
-(dsp/defn ^:process-scoped begin!
+(dsp/defn begin!
   "Read the header's start state, once, on the first block, and give every
   channel its pan and volume.
 
@@ -78,7 +84,7 @@
   the kernel first runs.
   The channel defaults come from the `:channels` region, which is where a MOD's
   Amiga `L R R L` panning lives (D23)."
-  []
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]}]
   (do
     (set! (:channels player) (data-field :header :channels))
     (set! (:instrument-count player) (data-field :header :instrument-count))
@@ -176,35 +182,35 @@
           (set! chn (+ chn 1))))
       0.0)))
 
-(dsp/defn ^:process-scoped apply-speed
+(dsp/defn apply-speed
   "`FX_SPEED`, which is ProTracker's two-in-one effect: below `0x20` a speed, at
   or above it a tempo. A zero parameter changes nothing, and a tempo below the
   minimum is clamped rather than followed."
-  [{:name fxp :type :int}]
+  [{:name player :struct state/player-state} {:name fxp :type :int}]
   (if (= 0 fxp)
     0.0
     (if (< fxp 0x20)
       (do (set! (:speed player) fxp) 0.0)
       (do (set! (:bpm player) (max 20 fxp)) 0.0))))
 
-(dsp/defn ^:process-scoped apply-extended
+(dsp/defn apply-extended
   "`FX_EXTENDED`, of which only the pattern delay matters to the clock: `EEx`
   makes the row `1 + x` ticks' worth of ticks. Every other sub-effect belongs to
   a voice (P13b), and reading one as a delay is the classic way to play a row
   too long — so the high nibble is checked rather than assumed."
-  [{:name fxp :type :int}]
+  [{:name player :struct state/player-state} {:name fxp :type :int}]
   (if (= 0xe (bit-shift-right (bit-and fxp 0xf0) 4))
     (do (set! (:delay player) (bit-and fxp 0x0f)) 0.0)
     0.0))
 
-(dsp/defn ^:process-scoped apply-row-delay
+(dsp/defn apply-row-delay
   "The first IT SEx sets a repeat count. Unlike EEx, it restarts the tick
   counter and re-arms note delays without applying ordinary events again."
-  [{:name fxp :type :int}]
+  [{:name player :struct state/player-state} {:name fxp :type :int}]
   (if (< (:row-delay player) 0)
     (do (set! (:row-delay player) fxp) 0.0) 0.0))
 
-(dsp/defn ^:process-scoped apply-clock
+(dsp/defn apply-clock
   "The effects the **clock** owns, whichever slot they arrive in: `FX_SPEED`
   (ProTracker's below-`0x20`-is-a-speed form), the S3M and IT spellings of a
   speed and a tempo (`Axx`, `Txx`), and the two ways a row can be made longer.
@@ -213,9 +219,9 @@
   Both slots are read because a loader may put a tempo wherever it likes — an
   XM's or an IT's volume column has its own effects — and in the reader's order,
   which is the same order the effects themselves run in."
-  [{:name fxt :type :int} {:name fxp :type :int}]
+  [{:name player :struct state/player-state} {:name fxt :type :int} {:name fxp :type :int}]
   (do
-    (if (= 0x0f fxt) (apply-speed fxp) 0.0)
+    (if (= 0x0f fxt) (apply-speed player fxp) 0.0)
     ;; `FX_S3M_SPEED` and `FX_S3M_BPM`: Scream Tracker's separate spellings,
     ;; where a zero changes nothing and a tempo below the minimum is clamped.
     (if (= 0xa3 fxt)
@@ -224,11 +230,11 @@
     (if (= 0xab fxt)
       (if (<= 20 fxp) (do (set! (:bpm player) fxp) 0.0) 0.0)
       0.0)
-    (if (= 0x0e fxt) (apply-extended fxp) 0.0)
-    (if (= 0x88 fxt) (apply-row-delay fxp) 0.0)
+    (if (= 0x0e fxt) (apply-extended player fxp) 0.0)
+    (if (= 0x88 fxt) (apply-row-delay player fxp) 0.0)
     0.0))
 
-(dsp/defn ^:process-scoped read-channel
+(dsp/defn read-channel
   "One channel's event on the current row: what the clock does with it, then
   what the voice does with it.
 
@@ -236,7 +242,7 @@
   `track-index + row`. `libxmp` reads a row's events channel by channel in
   order, so a later channel's speed or delay wins over an earlier one's — which
   is why this is a loop over channels and not a search for the first effect."
-  [{:name chn :type :int} {:name pattern :type :int} {:name row-index :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int} {:name pattern :type :int} {:name row-index :type :int}]
   (let [base (* pattern (+ (:channels player) 1))
         track (data-load :patterns (+ base 1 chn))
         event (+ track row-index)]
@@ -250,8 +256,8 @@
       (do
         (if (= 0 (:repeating player))
           (if (:reader-it player)
-            (do (apply-clock fxt fxp) (apply-clock f2t f2p))
-            (do (apply-clock f2t f2p) (apply-clock fxt fxp)))
+            (do (apply-clock player fxt fxp) (apply-clock player f2t f2p))
+            (do (apply-clock player f2t f2p) (apply-clock player fxt fxp)))
           0.0)
         ;; `read_row`'s FT2 reset, done for *every* row before the delay is even
         ;; checked: the tremor flag does not survive into a new row, so a
@@ -260,7 +266,7 @@
         ;; whole word, but only once an event is actually read — which a
         ;; deferred one is not.
         (if (:reader-ft2 player)
-          (do (set-field! voices chn :keyoff 0) (voices/clear-flag chn 134217728))
+          (do (set-field! voices chn :keyoff 0) (voices/clear-flag voices chn 134217728))
           0.0)
         ;; A note *delay* is the one event a row does not read: it is kept and
         ;; read on its own tick (`check_delay` → `play_channel`), which is why
@@ -273,26 +279,26 @@
                     ;; Even SDx beyond the row remembers an instrument (Storlek 08).
                     (if (< 0 ins) (do (set-field! voices chn :delayed-ins ins) 0) 0))
                 0)
-              (voices/defer-event chn note ins fxt fxp vol f2t f2p
+              (voices/defer-event voices chn note ins fxt fxp vol f2t f2p
                                   (+ (bit-and fxp 0x0f) 1)))
           (if (= 0 (:repeating player))
-            (voices/apply-event chn note ins fxt fxp vol f2t f2p)
+            (voices/apply-event player voices chn note ins fxt fxp vol f2t f2p)
             0.0))))))
 
-(dsp/defn ^:process-scoped read-row
+(dsp/defn read-row
   "The initial pass and IT repeats visit the same channel events."
-  []
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]}]
   (let [pattern (data-load :orders (:order player))
         chn 0]
     (do
       (set! (:frame player) 0)
       (while (and (< pattern 254) (< chn (:channels player)))
-        (do (read-channel chn pattern (:row player))
+        (do (read-channel player voices chn pattern (:row player))
             (set! chn (+ chn 1))))
       (set! (:ticks-left player) (* (:speed player) (+ 1 (:delay player))))
       0.0)))
 
-(dsp/defn ^:process-scoped start-row
+(dsp/defn start-row
   "Begin the row the program points at: read it, then size it.
 
   The program has already resolved every jump, break and loop (D22), so this is
@@ -300,7 +306,7 @@
   `:next` of -1 is where the scan's walk stopped (the module ended, or a guard
   caught it), and playback stops there rather than guessing what a player would
   have done."
-  []
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]}]
   (let [step-index (:step player)
         previous-order (:order player)
         order-index (data-field :program step-index :order)
@@ -324,26 +330,26 @@
       (set! (:delay player) 0)
       (set! (:row-delay player) -1)
       (set! (:repeating player) 0)
-      (read-row)
+      (read-row player voices)
       (set! (:step player) (if (< next-step 0) step-index next-step))
       (set! (:last player) (if (< next-step 0) 1 0))
       0.0)))
 
-(dsp/defn ^:process-scoped begin-tick
+(dsp/defn begin-tick
   "One tick begins: a row if one is due, then this tick's length and time.
 
   `libxmp`'s order is exactly this — `read_row` when the tick counter is zero,
   then `play_channel` for every channel, then the mixer — and the tick length is
   `libxmp`'s `libxmp_mixer_prepare`, which runs after the row's effects have had
   their say about the tempo."
-  []
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]}]
   (do
     (if (<= (:ticks-left player) 0)
       (if (< 0 (:row-delay player))
         (do (set! (:row-delay player) (- (:row-delay player) 1))
             (set! (:repeating player) 1)
-            (read-row))
-        (start-row))
+            (read-row player voices))
+        (start-row player voices))
       (do (set! (:frame player) (+ (:frame player) 1)) 0.0))
     (set! (:ticks-left player) (- (:ticks-left player) 1))
     ;; Every channel's tick, after the row was read and before any of its
@@ -356,15 +362,15 @@
       (while (< chn (+ (:channels player) (:virtual-voices player)))
         (do
           ;; `play_channel`'s first act is the delayed event, then the tick.
-          (voices/run-delay chn)
-          (voices/tick chn
+          (voices/run-delay player voices chn)
+          (voices/tick player voices chn
                        (if (= 0 (:frame player)) 1 0)
                        (if (= 0 (mod (:frame player) (:speed player))) 1 0))
           ;; And, with the row and the tick both done, where the voice's sample
           ;; pointer now stands: `libxmp` records `info_position` here, at the
           ;; end of `play_channel` and before `libxmp_mixer_softmixer`.
           (if (< chn (:channels player))
-            (do (voices/publish-position chn) 0.0)
+            (do (voices/publish-position player voices chn) 0.0)
             0.0)
           (set! chn (+ chn 1)))))
     ;; The row the program ends on is *played*, like any other: the module is

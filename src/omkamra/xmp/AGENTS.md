@@ -85,8 +85,9 @@ namespaces when necessary.
 - `omkamra.xmp.kernel` — the player itself: one block-mode `omkamra.dsp` process
   whose state is a `player` record and a `voices` array, playing a packed module
   and the scanner's program. It owns the block loop and the output; the clock,
-  the voices and the mixer are the three namespaces below it, all
-  `^:process-scoped` callees over the same arena (`D24`).
+  the voices and the mixer are the three namespaces below it, all taking the
+  entry's `player`/`voices` records as explicit `:struct` parameters over the
+  same arena (`§3.2`, `D24`).
 - `omkamra.xmp.sequencer` — the kernel's clock: the tick length, the row length,
   the pattern delay, and where the program is consumed. Flow is *not* here: jumps
   and breaks are already in the program (`D22`).

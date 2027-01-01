@@ -28,9 +28,14 @@
   for polyphony, and the pan law is `(128 ∓ pan) / 256` with the pan centred at
   zero: a hard-panned voice has full gain on its own channel and silence on the
   other, which is what `libxmp` renders for the Amiga `L R R L` pattern."
-  (:require [omkamra.dsp :as dsp]))
+  (:require [omkamra.dsp :as dsp]
+            ;; The `:struct` parameters below name these shapes; the clj-kondo
+            ;; dsp hook does not read a `:params` `:struct` container yet, so the
+            ;; alias looks unused until `§3.12` (P11) teaches it to.
+            #_{:clj-kondo/ignore [:unused-namespace]}
+            [omkamra.xmp.state :as state]))
 
-(dsp/defn ^:process-scoped sample-value
+(dsp/defn sample-value
   "One value of the pool, as a float in [-1, 1): a 16-bit sample's own range.
   `pcm-base` is added here, so a sample's leading guard frames are never read
   into by arithmetic.
@@ -41,14 +46,14 @@
   sample's stride is one, so its two sides read the same value — which is what
   `libxmp`'s mixer does with a stereo output and a mono sample
   (`MIX_STEREO(smpl, smpl)`), as opposed to the separate mono *output* case."
-  [{:name chn :type :int} {:name side :type :int} {:name frame :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int} {:name side :type :int} {:name frame :type :int}]
   (let [stride (if (< 0 (bit-and (get-field voices chn :flags) 128)) 2 1)]
     (/ (int->float (data-load :pcm (+ (get-field voices chn :pcm-base)
                                       (* frame stride)
                                       (* side (- stride 1)))))
        32768.0)))
 
-(dsp/defn ^:process-scoped next-value
+(dsp/defn next-value
   "One side of the voice at its current position. With `linear` it is the two
   taps `libxmp`'s linear mixer uses, weighted by the fractional position — per
   side, so a stereo sample's channels are interpolated independently; without
@@ -61,7 +66,7 @@
   frame instead. Without this a short loop's wrap is a step and its waveform
   decorrelates — `it_channel_filter.it`'s 32-frame loop puts the error in one
   frame out of every 184, which is the whole of its whole-module difference."
-  [{:name chn :type :int} {:name side :type :int} {:name linear :type :int}
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int} {:name side :type :int} {:name linear :type :int}
    {:name pos :type :int} {:name frac :type :float}]
   (let [loop-start (get-field voices chn :loop-start)
         loop-end (get-field voices chn :loop-end)
@@ -78,10 +83,10 @@
                      (- end 1)
                      loop-start)
                    (+ pos 1))
-        a (sample-value chn side pos)]
+        a (sample-value voices chn side pos)]
     (if (= 0 linear)
       a
-      (let [b (sample-value chn side next-pos)]
+      (let [b (sample-value voices chn side next-pos)]
         (if (= 2 linear)
           ;; LINEAR_8BIT and LINEAR_16BIT both interpolate signed 16-bit
           ;; values with the top 15 fractional bits, rounding downward.
@@ -91,13 +96,13 @@
                   32768.0))
           (+ (* (- 1.0 frac) a) (* frac b)))))))
 
-(dsp/defn ^:process-scoped advance-voice
+(dsp/defn advance-voice
   "Advance the musical position. Return 1 at a loop boundary, where libxmp
   starts a new fixed-point mixing run. Never add the integer index into the
   float: rounding a small step at the magnitude of a long sample changes its
   pitch. A reflection negates the fraction, borrowing one frame unless exact."
   {:return-type :int}
-  [{:name chn :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (let [forward (= 0 (get-field voices chn :reverse))
         step (get-field voices chn :step)
         delta (+ (get-field voices chn :pos-frac) (if forward step (- 0.0 step)))
@@ -159,12 +164,12 @@
                       (set-field! voices chn :pos-int (+ start distance)) 1))))))
         (do (set-field! voices chn :pos-int whole) 0)))))
 
-(dsp/defn ^:process-scoped filter-on?
+(dsp/defn filter-on?
   "Whether IT's resonant filter is live for this voice: the module carries the
   quirk, and the reference's own bypass does not apply — a cutoff of `0xfe` or
   more with no resonance (`mixer.c`'s `mixer_id &= ~FLAG_FILTER`)."
   {:return-type :int}
-  [{:name chn :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (if (not (:quirk-filter player))
     0
     (if (and (<= 254 (get-field voices chn :filter-vcutoff))
@@ -172,7 +177,7 @@
       0
       1)))
 
-(dsp/defn ^:process-scoped filter-side
+(dsp/defn filter-side
   "One side of the filter, one frame: `y = a0 x + b0 y1 + b1 y2`, then the two
   poles shift. The clamp is the reference's `MIX_FILTER_CLAMP` — the filter's
   output in 16-bit sample units, twice the sample range, which in this mixer's
@@ -185,8 +190,8 @@
   converge to it either — the reference is the less accurate of the two, so it
   is not reproduced (D66)."
   {:return-type :float}
-  [{:name chn :type :int} {:name side :type :int} {:name x :type :float}]
-  (if (= 0 (filter-on? chn))
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int} {:name side :type :int} {:name x :type :float}]
+  (if (= 0 (filter-on? player voices chn))
     x
     (let [y1 (if (= 0 side) (get-field voices chn :filter-l1) (get-field voices chn :filter-r1))
           y2 (if (= 0 side) (get-field voices chn :filter-l2) (get-field voices chn :filter-r2))
@@ -202,11 +207,11 @@
             (set-field! voices chn :filter-r1 y)
             y)))))
 
-(dsp/defn ^:process-scoped mix-frame
+(dsp/defn mix-frame
   "Read and filter both sides at the same position, before advancing once."
-  [{:name chn :type :int} {:name linear :type :int}
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int} {:name linear :type :int}
    {:name pos :type :int} {:name frac :type :float}]
-  (let [left (filter-side chn 0 (next-value chn 0 linear pos frac))]
+  (let [left (filter-side player voices chn 0 (next-value voices chn 0 linear pos frac))]
     (do
       (set-field! voices chn :frame-left left)
       (if (= 0 (bit-and (get-field voices chn :flags) 128))
@@ -216,45 +221,45 @@
           (set-field! voices chn :filter-r2 (get-field voices chn :filter-l2))
           0.0)
         (do (set-field! voices chn :frame-right
-                        (filter-side chn 1 (next-value chn 1 linear pos frac)))
+                        (filter-side player voices chn 1 (next-value voices chn 1 linear pos frac)))
             0.0)))))
 
-(dsp/defn ^:process-scoped voice-frame
+(dsp/defn voice-frame
   "Ideal interpolation follows the musical position directly."
-  [{:name chn :type :int} {:name linear :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int} {:name linear :type :int}]
   (do
-    (mix-frame chn linear (get-field voices chn :pos-int) (get-field voices chn :pos-frac))
-    (advance-voice chn)
+    (mix-frame player voices chn linear (get-field voices chn :pos-int) (get-field voices chn :pos-frac))
+    (advance-voice player voices chn)
     0.0))
 
-(dsp/defn ^:process-scoped start-mix-run
+(dsp/defn start-mix-run
   "libxmp starts a fresh 16.16 cursor at each tick and loop turn, never at
   a host block boundary. Its truncation must not feed back into the pitch."
-  [{:name chn :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (do
     (set-field! voices chn :mix-pos (get-field voices chn :pos-int))
     (set-field! voices chn :mix-frac (float->int (* 65536.0 (get-field voices chn :pos-frac))))
     0.0))
 
-(dsp/defn ^:process-scoped voice-frame-faithful
+(dsp/defn voice-frame-faithful
   "The mixer's signed fixed-point step applies only within this run."
-  [{:name chn :type :int} {:name linear :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int} {:name linear :type :int}]
   (let [frac (get-field voices chn :mix-frac)
         pos (get-field voices chn :mix-pos)]
     (do
-      (mix-frame chn (* 2 linear) pos (/ (int->float frac) 65536.0))
-      (if (= 1 (advance-voice chn))
-        (start-mix-run chn)
+      (mix-frame player voices chn (* 2 linear) pos (/ (int->float frac) 65536.0))
+      (if (= 1 (advance-voice player voices chn))
+        (start-mix-run voices chn)
         (let [step (get-field voices chn :mix-step)
               next (+ frac (if (= 0 (get-field voices chn :reverse)) step (- 0 step)))]
           (do (set-field! voices chn :mix-pos (+ pos (bit-shift-right next 16)))
               (set-field! voices chn :mix-frac (bit-and next 65535))
               0.0))))))
 
-(dsp/defn ^:process-scoped target-gain
+(dsp/defn target-gain
   "The mixer receives the player's full volume (0..1024), not the public
   0..64 readout. Apply the module preamp before the pan multiplication."
-  [{:name chn :type :int} {:name side :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int} {:name side :type :int}]
   (let [pan (get-field voices chn :final-pan)
         vol (floor (/ (int->float (* (:mix-volume player) (get-field voices chn :mix-vol))) 48.0))
         weight (if (get-field voices chn :surround)
@@ -262,13 +267,13 @@
                  (if (= 0 side) (- 128 pan) (+ 128 pan)))]
     (if (get-field voices chn :mute) 0.0 (/ (* vol (int->float weight)) 524288.0))))
 
-(dsp/defn ^:process-scoped arm-anticlick
+(dsp/defn arm-anticlick
   "Arm one voice's anticlick *discharge*: the other half of `libxmp`'s note path,
   which keeps the sample being replaced sounding through the tick's first eighth
   (`do_anticlick`). It captures the voice's own last output and the count — both
   of which only the tick's start can still see — and both gain ramps call it."
   {:return-type :int}
-  [{:name chn :type :int} {:name ramp :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int} {:name ramp :type :int}]
   (if (and (= 0 (get-field voices chn :anticlick-pending))
            (not= 0 (get-field voices chn :mix-vol)))
     0
@@ -280,24 +285,24 @@
       (set-field! voices chn :anticlick-pending 0)
       0)))
 
-(dsp/defn ^:process-scoped end-one-shot
+(dsp/defn end-one-shot
   "A sample that ends inside a tick discharges its last *gained* frame
   immediately. The tail never extends past the tick (do_anticlick)."
-  [{:name chn :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (do
     (set-field! voices chn :sample-ended 1)
     (set-field! voices chn :anticlick-pending 1)
     (if (< 1 (:tick-left player))
-      (do (arm-anticlick chn (min (- (:tick-left player) 1) (:discharge-length player))) 0.0)
+      (do (arm-anticlick voices chn (min (- (:tick-left player) 1) (:discharge-length player))) 0.0)
       0.0)))
 
-(dsp/defn ^:process-scoped voice-discharge
+(dsp/defn voice-discharge
   "One frame of the anticlick discharge: the squared ramp `libxmp`'s
   `do_anticlick` adds to the buffer, which the entry adds *after* the gain
   rather than before it. Its countdown runs from the captured last sample down
   to zero over `count` frames, `count - 1` of them written
   (`while ((stepmul -= stepval) > 0)`), and both gain ramps call it."
-  [{:name chn :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (let [count (get-field voices chn :anticlick-count)
         pos (get-field voices chn :anticlick-pos)]
     (if (< pos count)
@@ -315,10 +320,10 @@
         (set-field! voices chn :discharge-right 0.0)
         0.0))))
 
-(dsp/defn ^:process-scoped prepare-position
+(dsp/defn prepare-position
   "Finish a forward wrap left pending at the end of a tick. This runs
   after publication but before either mixer reads PCM or starts its cursor."
-  [{:name chn :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (let [end (get-field voices chn :loop-end)
         pos (get-field voices chn :pos-int)
         ;; A full-repeat sample that has not looped yet may stand past the
@@ -337,7 +342,7 @@
             0.0))
       0.0)))
 
-(dsp/defn ^:process-scoped arm-gains
+(dsp/defn arm-gains
   "Give every voice the ramp its tick's frames will walk: from the gain it is
   already at to the one this tick's volume and pan ask for, in `ticksize / 8`
   steps.
@@ -353,30 +358,30 @@
   `trigger`), or one this tick turns down to silence. `libxmp` gets that from
   `setvol(0)`, which calls its `anticlick()`; the effect is that a cut is
   silent at once while a note fades in."
-  [{:name channels :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name channels :type :int}]
   (let [ramp (max 1 (bit-shift-right (:tick-left player) 3))
         stretch (int->float ramp)]
     (let [chn 0]
       (while (< chn channels)
         (do
-          (prepare-position chn)
+          (prepare-position voices chn)
           (if (= 0 (get-field voices chn :mix-vol))
             (do (set-field! voices chn :gain-left 0.0)
                 (set-field! voices chn :gain-right 0.0)
                 0)
             0)
           (set-field! voices chn :gain-step-left
-                      (/ (- (target-gain chn 0) (get-field voices chn :gain-left))
+                      (/ (- (target-gain player voices chn 0) (get-field voices chn :gain-left))
                          stretch))
           (set-field! voices chn :gain-step-right
-                      (/ (- (target-gain chn 1) (get-field voices chn :gain-right))
+                      (/ (- (target-gain player voices chn 1) (get-field voices chn :gain-right))
                          stretch))
           (set-field! voices chn :gain-ramp ramp)
-          (arm-anticlick chn ramp)
+          (arm-anticlick voices chn ramp)
           (set! chn (+ chn 1))))
       0.0)))
 
-(dsp/defn ^:process-scoped voice-gains
+(dsp/defn voice-gains
   "This frame's gain for both sides of a voice, and then one step of the ramp —
   the value is read before it moves, exactly as `libxmp` mixes `old_vl` and
   only then adds `delta_l`.
@@ -384,7 +389,7 @@
   The ramp stops at its length rather than overshooting: the last step lands on
   the target (within f32), which is what makes the gain the *next* tick ramps
   from the same number `libxmp` stores at the end of a tick."
-  [{:name chn :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (do
     (set-field! voices chn :frame-gain-left (get-field voices chn :gain-left))
     (set-field! voices chn :frame-gain-right (get-field voices chn :gain-right))
@@ -399,9 +404,9 @@
         (set-field! voices chn :gain-ramp (- (get-field voices chn :gain-ramp) 1))
         0.0)
       0.0)
-    (voice-discharge chn)))
+    (voice-discharge voices chn)))
 
-(dsp/defn ^:process-scoped arm-gains-faithful
+(dsp/defn arm-gains-faithful
   "`arm-gains` as `libxmp` computes it — the *faithful* mixer mode.
 
   The reference's gain is not a float line but `old_vl >> 8`, with `old_vl`
@@ -411,21 +416,21 @@
   integer. The difference between the two ramps is a sawtooth whose period is
   `1 / frac(delta_l / 256)`, which is exactly what the whole-module diff shows
   (D66). `arm-anticlick` is shared with the ideal ramp."
-  [{:name channels :type :int}]
+  [{:name player :struct state/player-state} {:name voices :struct [state/voice-state]} {:name channels :type :int}]
   (let [ramp (max 1 (bit-shift-right (:tick-left player) 3))]
     (let [chn 0]
       (while (< chn channels)
         (do
-          (prepare-position chn)
+          (prepare-position voices chn)
           (if (= 0 (get-field voices chn :mix-vol))
             (do (set-field! voices chn :gain-old-left 0)
                 (set-field! voices chn :gain-old-right 0)
                 0)
             0)
-          (start-mix-run chn)
+          (start-mix-run voices chn)
           (set-field! voices chn :mix-step (float->int (* 65536.0 (get-field voices chn :step))))
-          (let [vol-l (float->int (* (target-gain chn 0) 524288.0))
-                vol-r (float->int (* (target-gain chn 1) 524288.0))
+          (let [vol-l (float->int (* (target-gain player voices chn 0) 524288.0))
+                vol-r (float->int (* (target-gain player voices chn 1) 524288.0))
                 want-l (- vol-l (get-field voices chn :gain-old-left))
                 want-r (- vol-r (get-field voices chn :gain-old-right))
                 delta-l (float->int (/ (int->float (- want-l (rem want-l ramp)))
@@ -441,15 +446,15 @@
               (set-field! voices chn :gain-old-right vol-r)
               0))
           (set-field! voices chn :gain-ramp ramp)
-          (arm-anticlick chn ramp)
+          (arm-anticlick voices chn ramp)
           (set! chn (+ chn 1))))
       0.0)))
 
-(dsp/defn ^:process-scoped voice-gains-faithful
+(dsp/defn voice-gains-faithful
   "`voice-gains` as `libxmp` computes it — the *faithful* mixer mode. The gain
   is `gain-acc >> 8` over 2048, the staircase the reference mixes with, and the
   plateau is `gain-old >> 8` once the ramp has run. `voice-discharge` is shared."
-  [{:name chn :type :int}]
+  [{:name voices :struct [state/voice-state]} {:name chn :type :int}]
   (do
     (if (< 0 (get-field voices chn :gain-ramp))
       (do
@@ -475,4 +480,4 @@
     (if (< 0 (get-field voices chn :gain-ramp))
       (do (set-field! voices chn :gain-ramp (- (get-field voices chn :gain-ramp) 1)) 0.0)
       0.0)
-    (voice-discharge chn)))
+    (voice-discharge voices chn)))

@@ -153,3 +153,24 @@ by `omkamra.xmp.pack`, so it must pull no compiler into a player bundle
 differs only in not baking `:dsp/dependencies` for nested structs, which is
 unnecessary because `lfo-state` and `voice-state` are static members of the same
 namespace and resolve through the shape's `:source :namespace`.
+
+---
+
+## D7 — the converted helpers borrow the root records, not sub-records
+
+`§3.11` step 2 converts every `^:process-scoped` helper to an explicit `:struct`
+parameter, and step 5 wants the LFO and pitch helpers to take a nested
+`lfo-state` or a single `voice-state` directly. P10c did only the first: each
+helper takes the entry's `player` record and/or its `voices` record array, and
+every call site forwards them; a helper that acts on one channel still takes the
+array plus its `chn`. Passing `(get-field voices chn :vib)` or `(record-at voices
+chn)` is P10f's job.
+
+The reason is mechanical and safe. The records were already named `player` and
+`voices` inside every body, so borrowing them as parameters changes **no body** —
+the conversion is a parameter list plus a call-site prefix, and the compiler
+checks it completely (arity, struct match, `JVM local has no slot`). Projecting
+sub-records changes bodies (and drops the `chn`/`which` arguments a whole-array
+helper carries), so it is a per-function redesign rather than a rewrite.
+Splitting it out keeps the large pass verifiable, and lets the conversion itself
+be reviewed as the syntax change it is.

@@ -280,17 +280,32 @@ compiles (176 files, 7 compiled, **0 warnings**); `clj-kondo`/`cljfmt` clean;
 poles per side), so its shape is its own decision; it is folded into P10f, where
 the `filter-side` state update is deduplicated.
 
-### P10c — `sequencer.cljc` record parameters (§3.11 step 2)
+### P10c — record parameters for `voices`, `sequencer`, and `mixer` (§3.11 step 2) *(done)*
 
-The 9 `^:process-scoped` sequencer helpers (`begin!`, `apply-speed`,
-`apply-extended`, `apply-row-delay`, `apply-clock`, `read-channel`, `read-row`,
-`start-row`, `begin-tick`) take `player`/`voices` explicitly. This pulls in the
-`voices` helpers they call (`clear-flag`, `defer-event`, `apply-event`,
-`run-delay`, `tick`, `publish-position`), so those convert in the same slice.
+All 143 `^:process-scoped` helpers take the entry's `player` record and/or its
+`voices` record array as explicit `:struct`/`[:struct]` parameters, and every
+call site — including the kernel's — forwards them. The plan's split by
+namespace did not survive the call graph: `{voices, sequencer}` is one
+strongly-connected component (321 internal calls) and mixed
+`^:process-scoped`/record-parameter calling is refused in both directions, so
+those two namespaces had to land together (124 helpers); `mixer` is a closed
+component of its own (18). The conversion passes the **root records**, not
+sub-records; `§3.11` step 5's `lfo`/`voice` projections are P10f (`D7`).
+
+**Gate (met):** XMP suite green **202/3,764**; zero `^:process-scoped`
+annotations in `src/omkamra/xmp`; `:omkamra.xmp` browser build compiles (176
+files, 0 warnings); `clj-kondo`/`cljfmt` clean. It exposed and required the
+`:jvm` lowering fix recorded in the DIARY (`P10c: the JVM record-parameter
+argument-fragment fix`).
 
 ### P10d — `mixer.cljc` record parameters (§3.11 step 2)
 
+Folded into P10c: `mixer` is a closed call-graph component and landed in the
+same pass.
+
 ### P10e — `voices.cljc` record parameters (§3.11 step 2)
+
+Folded into P10c, for the same reason (`{voices, sequencer}` is one component).
 
 ### P10f — magic numbers, control flow, duplication (§3.11 steps 3–5)
 

@@ -861,27 +861,87 @@ shape; folded into P10f) and all helper conversions (P10c–P10e).
 
 ---
 
+## 2027-01-02T03:40Z — P10c: every xmp helper takes the entry records; a `:jvm` lowering fix
+
+P10's headline goal is reached: **zero `^:process-scoped` annotations** remain in
+`src/omkamra/xmp`. All 143 helpers — `voices`, `sequencer` and `mixer` — now take
+the entry's `player` record and/or its `voices` record array as explicit
+`:struct`/`[:struct]` parameters, and every call site, including the kernel's,
+forwards them. Two commits, because the second is a `omkamra.dsp` fix the first
+found.
+
+**The plan's namespace split did not survive the call graph.** `{voices,
+sequencer}` is one strongly-connected component (321 internal calls), and a
+record-parameter definition may not call a `^:process-scoped` one (nor the
+reverse), so those 124 helpers had to land together; `mixer` is a closed
+component of its own and landed in the same pass. The conversion borrows the
+**root** records, not sub-records (`D7`): the records were already named
+`player`/`voices` inside every body, so no body changed — only parameter lists
+and a call-site prefix — and `§3.11` step 5's `lfo`/`voice` projections move to
+P10f.
+
+**The transform.** `rewrite-clj.zip/postwalk` with `z/sexpr` is O(n²) on a whole
+file (it realizes each subtree), which aborted a first attempt after >1 min; it
+was replaced by a linear, string/comment-aware scanner (5 ms). Three bugs the
+preview or the compiler caught and fixed:
+
+- helper names collide across namespaces (`apply-extended` exists in both
+  `sequencer` and `voices`), so the dependency analysis had to key on
+  `[namespace name]`, not the bare name;
+- the anchor `(dsp/defn reset-row` is a prefix of `(dsp/defn reset-row-state`, so
+  param insertion had to require a delimiter after the name;
+- the transformation itself was otherwise comment-preserving and body-free.
+
+**A real `:jvm` lowering bug, fixed in `ac4e71e`.** The conversion made
+`begin-tick` pass two `(if …)` arguments to `voices/tick`, and `begin-tick$spec1`
+referenced `if_result__3`/`__7` it never declared. Cause:
+`emit-record-param-call` hoisted arguments with `(mapv :value args)`, dropping the
+statements of any argument that lowered to a compound fragment (an `if` declares
+the local its value names). Every code-generating target failed with `JVM local
+has no slot`; the interpreter read the missing local as nil and failed
+differently. `hoist-fragments` emits each fragment's statements in argument order
+and hoists only a still-computed value. A minimal repro (a record-parameter
+callee with two `if` arguments) compiled on `:interpreter` and not `:jvm`; after
+the fix it passes on both. The DSP regression test
+`a-compound-argument-to-a-record-parameter-callee-is-kept` errors on both targets
+without the fix (`R5`).
+
+**Gates.** XMP suite green **202 tests / 3,764 assertions / 0 failures**; the
+`:omkamra.xmp` browser build compiles (176 files, 13 compiled, **0 warnings**);
+`clj-kondo`/`cljfmt` clean; the DSP JVM suite green **550 / 4,098 / 0** (the fix
+is a `.cljc` the whole DSP gate sees). The clj-kondo `unused-namespace` warning
+for the `state` alias is suppressed with a `#_` ignore until P11 teaches the dsp
+hook to read `:params` `:struct` references (`§3.12`).
+
+**Not done in P10c.** P10f (sub-record projections, `filter-state`, magic
+numbers, `:void`, dedup) and P10g (corpus parity against the pre-refactor
+baseline, compile-time and artifact-size measurement, the DSP browser gate).
+
+---
+
 ## HANDOFF
 
 *(Single handoff. The four per-phase handoff sections that had accumulated
 between entries — `## HANDOFF`, `after P8b`, `after P9`, `after P8c` — were
 consolidated into this one; no pending item was dropped.)*
 
-**Next:** P10c — `sequencer.cljc`'s 9 `^:process-scoped` helpers become
-`player`/`voices` `:struct` parameters. P10 was broken into P10a–P10g in
-`PHASES.md`; **P10a and P10b are done** (the kernel's `:state` declares
-`state/player-state`/`state/voice-state`, and `voice-state` embeds
-`vib`/`trem`/`panb`/`insvib` as nested `lfo-state` per `D6`). The remainder, in
-order:
+**Next:** P10f — the `§3.11` steps 3–5 polish. P10a–P10c are done; **zero
+`^:process-scoped` remains in `src/omkamra/xmp`** (the conversion passes the root
+`player`/`voices` records, `D7`). P10f, in any order that stays green:
 
-- **P10c–P10e** — convert the 145 `^:process-scoped` helpers to
-  `:struct`/`[:struct]` parameters — `sequencer.cljc` (9), `mixer.cljc` (18),
-  `voices.cljc` (117). P10c pulls in the `voices` helpers the sequencer calls.
-- **P10f** — magic numbers, `trunc-div`, flag ops, `if`-chains and duplication
-  per §3.11 steps 3–5, extending the `data-field` conversion P8c began.
-- **P10g** — the P10 gate: corpus parity against a fresh-JVM pre-refactor
-  baseline (`XMP-T11`), `dsp/compile` time and JS/Wasm artifact size, the browser
-  `D77` check, zero `^:process-scoped`.
+- pass nested sub-records (`(get-field voices chn :vib)`, `(record-at voices
+  chn)`) to the LFO/pitch helpers so one helper serves vib/trem/panb/insvib
+  (`§3.11` step 5, `D7`);
+- add the deferred `filter-state` shape and collapse the `filter-side` update;
+- mark side-effecting helpers `{:return-type :void}`, replace `trunc-div` with
+  `quot`, `(max lo (min hi x))` with `clamp`, flag ops with
+  `bit-test`/`bit-set`/`bit-clear`, `if … 0` with `when`, chains with
+  `cond`/`case`, and name the magic numbers/note markers as `def` constants;
+- collapse the 11 `recall-*` helpers and the nibble extraction.
+
+**Then:** P10g — the P10 gate: corpus parity against a fresh-JVM pre-refactor
+baseline (`XMP-T11`), `dsp/compile` time and JS/Wasm artifact size, the browser
+`D77` check.
 
 **Then:** P11 — tooling, docs, and the final gate: `.clj-kondo` hooks for
 `omkamra.dsp.layout/defstruct` `:params`/`:process :data`; mark `DSP-T9` and
@@ -896,11 +956,10 @@ reference-instrument, compiler-equivalence, and testbed checks), which is the
 pattern the others can follow.
 
 **Verified state.** XMP JVM suite **202/3,764 / 0 failures** (re-run green after
-P10b; its four-target compile test now runs in parallel); `:omkamra.xmp` browser
-build compiles with 0 warnings after both slices; the kernel's `record-offsets`
-now counts 229 leaves (227 before P10a, `+2` for the spare LFO `memory` cells of
-P10b — see the P10a/P10b entries); kernel compiles for all
-four targets; `clj-kondo`/`cljfmt` clean on touched paths. The DSP `run-all!` was
-last green at P9 — **549/4,096** (JVM), **96/96** (page), **63/63** (js),
-**66/66** (wasm), **369 cases, 0 gaps** (parity), coverage **96, 0 unowned** — and
-no `omkamra.dsp` source has changed since.
+P10c; its four-target compile test runs in parallel); `:omkamra.xmp` browser
+build compiles with 0 warnings; the kernel's `record-offsets` counts 229 leaves
+(227 before P10a, `+2` for the spare LFO `memory` cells of P10b); kernel compiles
+for all four targets; `clj-kondo`/`cljfmt` clean. The DSP JVM suite is green at
+**550/4,098/0** after the `:jvm` fix (`ac4e71e`); the DSP *browser* gate
+(`run-all!`, with its parity/vector arms) has **not** been re-run since that fix
+and is owed with P10g.

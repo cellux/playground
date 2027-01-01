@@ -8,13 +8,12 @@
   `:output` and its telemetry slots.
 
   **Why one process.** The kernel's state is one `player` record and one `voices`
-  record array, and its helpers are `^:process-scoped` callees (Ext 3) that read
-  and write those records directly. A DSP callee cannot be handed a region or a
-  record to work on, so an engine has to be one *unit* — and a callee cannot
-  write the unit's `:output` port either, so the block loop itself lives here
-  while the clock (`omkamra.xmp.sequencer`), the voices
-  (`omkamra.xmp.voices`) and the arithmetic (`omkamra.xmp.mixer`) are separate
-  namespaces over the same state.
+  record array, and its helpers (`omkamra.xmp.sequencer`, `omkamra.xmp.voices`,
+  `omkamra.xmp.mixer`) take those records as explicit `:struct` parameters
+  (`§3.2`), addressing the same arena rather than a copy. A callee cannot write
+  the entry's `:output` port, so the block loop itself lives here while the
+  clock, the voices and the arithmetic are separate namespaces over the same
+  state.
 
   **One frame at a time.** A block is rendered frame by frame; a tick begins
   when its own count of frames has run out, and each frame is every active
@@ -87,7 +86,7 @@
     (do
       (set! (:rate player) sample-rate)
       (if (= 0 (:started player))
-        (sequencer/begin!)
+        (sequencer/begin! player voices)
         0.0)
     ;; The kernel owns its output: a host may hand back a buffer it has already
     ;; used, so every frame this call renders is written from zero rather than
@@ -108,10 +107,10 @@
           ;; at (`begin-tick` computes the tick length).
           (if (<= (:tick-left player) 0)
             (do
-              (sequencer/begin-tick)
+              (sequencer/begin-tick player voices)
             ;; The row is read and every voice has this tick's volume, so the
             ;; gains can be armed against the tick's own length.
-              (mixer/arm-gains (+ (:channels player) (:virtual-voices player)))
+              (mixer/arm-gains player voices (+ (:channels player) (:virtual-voices player)))
               0.0)
             0.0)
           ;; The whole live range: the module's own channels and, where the
@@ -130,11 +129,11 @@
                 ;; compiled kernel: a host that wants nearest neighbor compiles
                 ;; the same source with a zero.
                   (if (< 0 (get-field voices chn :active))
-                    (mixer/voice-frame chn 1)
+                    (mixer/voice-frame player voices chn 1)
                     (do (set-field! voices chn :frame-left 0.0)
                         (set-field! voices chn :frame-right 0.0)
                         0.0))
-                  (mixer/voice-gains chn)
+                  (mixer/voice-gains voices chn)
                 ;; What this voice contributes this frame: the gained sample
                 ;; plus, right after a note, the decaying tail of the one it
                 ;; replaced (`voice-gains`' discharge). The gained sample is
@@ -148,7 +147,7 @@
                     (set-field! voices chn :last-left mixed-left)
                     (set-field! voices chn :last-right mixed-right)
                     (if (= 2 (get-field voices chn :sample-ended))
-                      (mixer/end-one-shot chn) 0.0)
+                      (mixer/end-one-shot player voices chn) 0.0)
                     (buffer-store :output 0 frame
                                   (+ (buffer-load :output 0 frame)
                                      mixed-left
