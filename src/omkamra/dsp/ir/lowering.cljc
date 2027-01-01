@@ -1949,6 +1949,84 @@
                                          selectors)]))))))
           (:leaves binding)))))
 
+(defn- update-field-call?
+  "True when `f` is a builtin or operator the language already owns, so the
+  synthesized `(f current extra…)` lowers as an ordinary form rather than as a
+  linked `dsp/call`."
+  [f]
+  (or (contains? arithmetic-operators f)
+      (contains? comparison-operators f)
+      (contains? logical-operators f)
+      (contains? bitwise-operators f)
+      (contains? '#{int->float float->int} f)
+      (builtins/builtin? f)))
+
+(defn- lower-update-field!
+  "`(update-field! rec [selectors…] f & args)` — read the field, apply `f`, store.
+
+  The state shorthand for a read-modify-write. `f` is a callable head (a builtin,
+  an operator, or a linked helper the linker rewrote to its resolved id), so the
+  form it names is built here and lowered as an ordinary call.
+
+  Every index expression is bound to a fresh local before the field is resolved,
+  so the record and element indices are evaluated exactly once for the read and
+  the write rather than once for each. The store goes through the same checks as
+  `set-field!`: a constant record is read-only, and the field's and `f`'s types
+  must agree."
+  [form env]
+  (let [[_ name selectors f & extra-args] form]
+    (when (or (nil? name) (nil? selectors) (nil? f))
+      (fail "update-field! requires a state record, a field path, and a function"
+            {:form form}))
+    (when-not (and (vector? selectors) (seq selectors))
+      (fail "update-field! requires a vector of field selectors"
+            {:form form :selectors selectors}))
+    (when (value-record-binding env name)
+      (fail "DSP record values are immutable" {:form form :record name}))
+    (let [binding (record-binding! form env name)
+          [parsed env index-statements]
+          (reduce (fn [[parsed env statements] key]
+                    (if-let [index-form (get parsed key)]
+                      (let [index (lower-index form env index-form)
+                            local (fresh-local! env "update-index" :int)]
+                        [(assoc parsed key (:name local))
+                         (assoc-in env [:bindings (:name local)]
+                                   {:name (:name local) :type :int :kind :local})
+                         (into statements
+                               (concat (:statements index)
+                                       [{:op :declare
+                                         :name (:name local)
+                                         :type :int
+                                         :init (:value index)}]))])
+                      [parsed env statements]))
+                  [(field-selectors form selectors) env []]
+                  [:record-index :element-index])
+          resolved (field-leaf! form env binding parsed)]
+      (when (:place? resolved)
+        (fail "use aset to write an array field element"
+              {:form form :state (:name binding) :path (:path parsed)}))
+      (reject-constant-store! form binding)
+      (let [load (leaf-load binding resolved)
+            current (fresh-local! env "update-current" (:type (:leaf resolved)))
+            env (assoc-in env [:bindings (:name current)]
+                          {:name (:name current)
+                           :type (:type (:leaf resolved)) :kind :local})
+            call-form (if (update-field-call? f)
+                        (list* f (:name current) extra-args)
+                        (list* 'dsp/call f (:name current) extra-args))
+            call (lower-value call-form env)]
+        (expect-type! (:type (:leaf resolved)) (:value call) form)
+        ;; `leaf-store` carries the call's statements and its value into the
+        ;; store, so the store's statement vector is the tail of the fragment.
+        (void-fragment
+         (concat index-statements
+                 (:statements load)
+                 [{:op :declare
+                   :name (:name current)
+                   :type (:type (:leaf resolved))
+                   :init (:value load)}]
+                 (:statements (leaf-store binding resolved call))))))))
+
 (defn- lower-copy-record!
   "Assign one record of a record array to another index of one: the language's
   aggregate assignment.
@@ -2310,6 +2388,7 @@
         (= 'aset op) (lower-array-store form env)
         (= 'get-field op) (lower-field form env)
         (= 'set-field! op) (lower-set-field! form env)
+        (= 'update-field! op) (lower-update-field! form env)
         (= 'copy-record! op) (lower-copy-record! form env)
         (= 'nth op) (lower-nth form env)
         (= 'int->float op) (lower-conversion form env :int->float :int :float)

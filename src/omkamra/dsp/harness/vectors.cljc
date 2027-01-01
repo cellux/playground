@@ -612,7 +612,7 @@
   '#{if let do set! while when cond case dotimes break continue
      buffer-load buffer-store data-load data-store data-length with-buffers nth
      state-load state-store store-special
-     array array-load array-store aget aset get-field set-field!
+     array array-load array-store aget aset get-field set-field! update-field!
      copy-record! int->float dsp/call})
 
 ;; ---------------------------------------------------------------------------

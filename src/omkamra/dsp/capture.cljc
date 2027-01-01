@@ -60,8 +60,15 @@
   [forms]
   (letfn [(walk [form]
             (cond
-              (seq? form) (concat (when (symbol? (first form)) [(first form)])
-                                  (mapcat walk (rest form)))
+              (seq? form)
+              (concat (when (symbol? (first form)) [(first form)])
+                      ;; `update-field!`'s function argument is a callable head
+                      ;; even though it does not stand in call position, so it
+                      ;; needs the same alias/refer snapshot a call head does.
+                      (when (and (= 'update-field! (first form))
+                                 (symbol? (nth form 3 nil)))
+                        [(nth form 3)])
+                      (mapcat walk (rest form)))
               (coll? form) (mapcat walk form)
               :else []))]
     (set (mapcat walk forms))))

@@ -207,23 +207,68 @@ checks (all 94 pass).
 
 ---
 
+## 2027-01-01T18:49Z — P4b: `update-field!` state shorthand (§3.8 shorthand half)
+
+After this entry: `run-all!` green — JVM **484 tests / 3,910 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **367 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on
+every touched path.
+
+- `linker/language-symbols` gains `update-field!`, and
+  `harness/vectors/structural-forms` names it, so the operator/structural
+  partition assertion still holds.
+- `linker` treats the 4th element of `(update-field! rec [selectors…] f & args)`
+  as a callable head (`update-field-callee`): `call-sites` records it, so the
+  linker orders and buffer-checks its callee; `rewrite-calls` replaces the source
+  symbol with the resolved id; and `scoped-call-sites` (hence
+  `external-dependencies`) reads it, so a definition's `:dsp/dependencies` names
+  the helper.
+- `capture/reference-symbols` also reads that element, so the alias/refer
+  snapshot covers a helper named in `update-field!`'s callable position — the
+  half that would otherwise leave an aliased `f` unresolvable.
+- `ir/lowering` gains `lower-update-field!`: it binds each selector index to a
+  fresh local once, reads the leaf, lowers `(f current extra…)` (a builtin or
+  operator as an ordinary form, a user helper as `dsp/call`), and stores the
+  result through the same checks as `set-field!` (`:constant` records and type
+  mismatches refused). The shorthand returns `:void`.
+- New `tests/update_field.clj` (registered in `harness/suites` and
+  `tests/suite`) covers an operator `f` on float and int fields, a builtin `f`
+  (`clamp`) resolving its float and int overloads, a user helper `f` reached
+  through a namespace alias (its `:dsp/dependencies` and link-graph entry pinned,
+  and it runs as a real call on interpreter and JVM), a dynamic record index
+  evaluated once, a nested field path, the refusals, and that the IR lowers for
+  JavaScript and Wasm.
+
+**Failure shown (R5).** Removing the index pre-binding made
+`a-dynamic-index-is-evaluated-once` fail on both interpreter and JVM — the
+`touches` counter advanced twice per frame, `[2.0 4.0 6.0]` instead of
+`[1.0 2.0 3.0]` — and the implementation was then restored.
+
+**Not done in P4b.** Browser (JavaScript/Wasm) *runtime* coverage for
+`update-field!`; `tests/update_field.clj` only compiles the IR for those targets.
+The §3.5 constant walker P1b adds must also read `update-field!`'s callable `f`,
+so a `def` constant is never captured there.
+
+---
+
 ## HANDOFF
 
-**Next:** P4b — `update-field!` state shorthand (§3.8 shorthand half). It needs
-the capture/linker callable-`f` handling, so it is natural to do it together
-with P1b (ordinary `def` constants), which needs the same value-position walk.
+**Next:** P1b — ordinary `def` scalar constants (§3.5). It needs the multi-world
+value-position walk, and its constant walker must skip `update-field!`'s
+callable `f` (P4b just taught the capture and linker about that position).
 
-**Then:** P1b — ordinary `def` scalar constants (§3.5), and P5 — user macro
-expansion (§3.7). Both need the multi-world capture plumbing.
+**Then:** P5 — user macro expansion (§3.7), which also needs the multi-world
+capture plumbing.
 
-**Also owed:** browser (JavaScript/Wasm) runtime coverage for every phase so
-far — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, and
-P4a's derived builtins. `run-all!` has not been run this session; the JVM tests
-only compile the IR for JavaScript and Wasm.
+**Also owed:** browser (JavaScript/Wasm) runtime *checks* for every phase so far
+— P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
+derived builtins, and P4b's `update-field!`. The JVM tests for those phases only
+compile the IR for JavaScript and Wasm; the page run is green, but it carries no
+case that exercises these forms on the two browser targets.
 
-**Verified state:** `run-all!` is green at 477/3,888 (JVM), 94/94 (page), 62/62
-(js), 65/65 (wasm), parity complete and coverage total. The earlier `:passed?
-false` was the worklet silence (`DSP-T6`), load noise in the JVM allocation
-budget, and a runtime zero-allocation arm that measured V8 heap paging — the last
-now fixed by counting typed-array allocations in the page and scanning the served
-adapter, with the browser engine recorded (`DSP-T12` has the detail).
+**Verified state.** `run-all!` green at **484/3,910** (JVM), **94/94** (page),
+**62/62** (js), **65/65** (wasm), **367 cases, 0 gaps** (parity), coverage
+total; `clj-kondo` and `cljfmt` clean on the touched paths. The browser run
+confirms the shared `.cljc` changes (linker, capture, lowering) still compile and
+behave for JavaScript and Wasm — it does not add a `update-field!` *case* to the
+page (that is the coverage still owed above).

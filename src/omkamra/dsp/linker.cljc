@@ -25,7 +25,7 @@
            data-load data-store data-length
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
-           get-field set-field! copy-record! int->float float->int
+           get-field set-field! update-field! copy-record! int->float float->int
            + - * / = not= < <= > >= and or not
            bit-and bit-or bit-xor bit-not
            bit-shift-left bit-shift-right unsigned-bit-shift-right
@@ -205,6 +205,23 @@
   [form]
   (and (= 'with-buffers (first form)) (= 3 (count form))))
 
+(defn- update-field-form?
+  "`(update-field! <record> [selectors…] <f> & args)`: `f` is a callable head even
+  though it does not stand in call position, so the linker resolves it like one."
+  [form]
+  (and (seq? form)
+       (= 'update-field! (first form))
+       (>= (count form) 4)))
+
+(defn- update-field-callee
+  "The callable head `f` of an `update-field!` form, when it is a symbol the
+  linker must resolve; a builtin or operator is the language's own and is left."
+  [form]
+  (when (update-field-form? form)
+    (let [f (nth form 3)]
+      (when (and (symbol? f) (not (contains? language-symbols f)))
+        f))))
+
 (defn- call-sites
   "Return call-head symbols in deterministic source order, with paths.
 
@@ -219,6 +236,10 @@
                 (seq? form)
                 (let [out (if (callable-form? record-names form)
                             (conj out {:symbol (first form) :path path :form form
+                                       :buffered? buffered?})
+                            out)
+                      out (if-let [f (update-field-callee form)]
+                            (conj out {:symbol f :path (conj path 3) :form form
                                        :buffered? buffered?})
                             out)
                       buffered-child (when (with-buffers-form? form) 2)]
@@ -330,6 +351,11 @@
                                  (not (contains? language-symbols head))
                                  (not (contains? lexical head)))
                           (conj out {:symbol head :form form})
+                          out)
+                    out (if-let [f (update-field-callee form)]
+                          (if (contains? lexical f)
+                            out
+                            (conj out {:symbol f :form form}))
                           out)]
                 (cond
                   ;; A `let` is sequential: an init expression sees the bindings
@@ -525,10 +551,20 @@
               (cond
                 (seq? form)
                 (let [buffered-child (when (with-buffers-form? form) 2)
-                      items (map-indexed (fn [index item]
-                                           (rewrite item (conj path index)
-                                                    (= index buffered-child)))
-                                         form)]
+                      items (vec (map-indexed (fn [index item]
+                                                (rewrite item (conj path index)
+                                                         (= index buffered-child)))
+                                              form))
+                      ;; `update-field!`'s function argument is a callable head:
+                      ;; replace the source symbol with the resolved id so
+                      ;; lowering can build the call it names.
+                      items (if-let [f (update-field-callee form)]
+                              (let [[id _] (resolve-call {:symbol f
+                                                          :path (conj path 3)
+                                                          :form form
+                                                          :buffered? buffered?})]
+                                (assoc items 3 id))
+                              items)]
                   (if (callable-form? record-names form)
                     (let [[id _] (resolve-call {:symbol (first form)
                                                 :path path

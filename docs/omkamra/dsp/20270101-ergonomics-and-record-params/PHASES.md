@@ -101,15 +101,21 @@ passes and the new vectors agree on interpreter and JVM at `:f32` and `:f64`.
 **Still owed for P4a:** the browser run that proves the new vectors agree on
 JavaScript and Wasm.
 
-## P4b — `update-field!` state shorthand (§3.8, shorthand half)
+## P4b — `update-field!` state shorthand (§3.8, shorthand half) *(done)*
 
 `(update-field! rec [selectors…] f & args)`, with `f` treated as a callable head
 by capture, `external-dependencies`, `call-sites` and `rewrite-calls`; selector
 index expressions evaluated once; `:constant true` records rejected. Register in
 `linker/language-symbols` and `harness/vectors/structural-forms`.
 
-**Gate:** JVM suite green; `update-field!` evaluates dynamic record indices once
-and rejects constant records; `f` capture/rewrite tested.
+**Gate (met):** JVM suite green (484/3,910); `update-field!` evaluates dynamic
+record indices once and rejects constant records; `f` capture/rewrite tested on
+an aliased helper (its `:dsp/dependencies` and link-graph entry pinned). The R5
+failure was shown by removing the index pre-binding.
+
+**Still owed for P4b:** browser (JavaScript/Wasm) runtime coverage;
+`tests/update_field.clj` only compiles the IR for those targets. The `:dsp/dependencies`
+constant walker P1b adds must not capture `update-field!`'s callable `f`.
 
 ## P5 — User macro expansion (§3.7)
 
