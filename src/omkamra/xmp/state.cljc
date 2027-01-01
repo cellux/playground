@@ -267,6 +267,21 @@
    {:name bidir-adjust :type :int :init 0}
    {:name time-ms :type :float :init 0.0}])
 
+(layout/defstruct lfo-state
+  "One low-frequency oscillator (`libxmp`'s `struct lfo`): the phase that walks
+  the waveform table, the rate it walks at, the depth the table value is scaled
+  by, the waveform, and the parameter a later zero recalls.
+
+  A voice's `vib`, `trem`, `panb` and `insvib` are four of these, so one helper
+  reads or advances any of them by taking the nested record directly (`§3.11`
+  step 5). `panb` and `insvib` never use `memory`; the shared shape costs each of
+  them one int per voice and buys one LFO helper instead of four."
+  [{:name phase :type :int :init 0}
+   {:name rate :type :int :init 0}
+   {:name depth :type :int :init 0}
+   {:name type :type :int :init 0}
+   {:name memory :type :int :init 0}])
+
 (layout/defstruct voice-state
   [{:name active :type :int :init 0}
                      ;; The NNA action (or DCA) this voice will perform when the
@@ -404,19 +419,11 @@
    {:name porta-dir :type :int :init 0}
    {:name porta-memory :type :int :init 0}
                      ;; The two low-frequency oscillators (P13b2): vibrato moves
-                     ;; the period, tremolo the volume, and each has its own
-                     ;; phase, rate, depth, waveform and memory — `libxmp`'s
-                     ;; `struct lfo`, plus the memory a zero parameter recalls.
-   {:name vib-phase :type :int :init 0}
-   {:name vib-rate :type :int :init 0}
-   {:name vib-depth :type :int :init 0}
-   {:name vib-type :type :int :init 0}
-   {:name vib-memory :type :int :init 0}
-   {:name trem-phase :type :int :init 0}
-   {:name trem-rate :type :int :init 0}
-   {:name trem-depth :type :int :init 0}
-   {:name trem-type :type :int :init 0}
-   {:name trem-memory :type :int :init 0}
+                     ;; the period, tremolo the volume, and each is a nested
+                     ;; `lfo-state` — `libxmp`'s `struct lfo`, plus the memory a
+                     ;; zero parameter recalls.
+   {:name vib :struct lfo-state}
+   {:name trem :struct lfo-state}
                      ;; The volume, pan and global-volume slides (P13b3/P13b4):
                      ;; a plain slide moves on every tick but a row's first, a
                      ;; fine one only there, and each remembers its last
@@ -432,10 +439,9 @@
    {:name pan-slide :type :int :init 0}
    {:name pan-fslide :type :int :init 0}
    {:name pan-memory :type :int :init 0}
-   {:name panb-phase :type :int :init 0}
-   {:name panb-rate :type :int :init 0}
-   {:name panb-depth :type :int :init 0}
-   {:name panb-type :type :int :init 0}
+                     ;; The panbrello (P13b4) is the third oscillator; its
+                     ;; memory is unused but it shares the `lfo-state` shape.
+   {:name panb :struct lfo-state}
                      ;; The retrigger and the tremor, which are counters rather
                      ;; than slides: both run down and act when they reach zero.
    {:name retrig-count :type :int :init 0}
@@ -505,11 +511,9 @@
    {:name keyoff :type :int :init 0}
                      ;; The instrument's own vibrato (`xc->insvib`): an LFO with
                      ;; its own waveform, depth, rate and *sweep*, which ramps
-                     ;; the depth up after a note starts.
-   {:name insvib-phase :type :int :init 0}
-   {:name insvib-type :type :int :init 0}
-   {:name insvib-depth :type :int :init 0}
-   {:name insvib-rate :type :int :init 0}
+                     ;; the depth up after a note starts. The sweep is not part
+                     ;; of the oscillator, so it stays a field of the voice.
+   {:name insvib :struct lfo-state}
    {:name insvib-sweep :type :int :init 0}
                      ;; The random swing a note drew: a volume variation in
                      ;; percent and a pan variation in eighths of the pan range

@@ -261,15 +261,24 @@ on interpreter and JVM; XMP suite green **202/3,764**; the `:omkamra.xmp`
 browser build compiles (176 files, 5 compiled, 0 warnings); `clj-kondo`/`cljfmt`
 clean. `state.cljc` still requires only `omkamra.dsp.layout` (`D77`).
 
-### P10b — nested `lfo-state` and `filter-state` shapes (§3.11 step 1, nesting)
+### P10b — nested `lfo-state` shapes (§3.11 step 1, nesting) *(done)*
 
-Add `lfo-state` (the four shared fields `phase`/`rate`/`depth`/`type`) and
-`filter-state`, and make `voice-state` embed `vib`/`trem`/`panb`/`insvib` as
-nested `lfo-state` sub-records — the LFO memory/sweep fields this leaves flat is
-a decision to record. Update the flat `vib-*`/`trem-*`/`panb-*`/`insvib-*`
-accesses and the `:voices.vib.phase`-style key paths in `kernel_test.clj` and
-`tests/reference.clj`. Corpus values are offset-independent, so the parity
-baseline still holds.
+`lfo-state` (the shared `phase`/`rate`/`depth`/`type` plus the recall `memory`,
+`D6`) is defined in `omkamra.xmp.state`, and `voice-state` embeds
+`vib`/`trem`/`panb`/`insvib` as nested `lfo-state` sub-records; `insvib-sweep`
+stays a field of the voice. The 46 flat field accesses in `voices.cljc` became
+`(get-field voices chn :vib :phase)`-style paths. No test key path needed to
+change: the suite reads `:voices.final-period`/`:row-pos`/`…filter-cutoff`, not
+an LFO field.
+
+**Gate (met):** XMP suite green **202/3,764**; `:omkamra.xmp` browser build
+compiles (176 files, 7 compiled, **0 warnings**); `clj-kondo`/`cljfmt` clean;
+`record-offsets` 227 → 229 leaves (the two spare `memory` cells, `D6`).
+
+**Still owed for P10b:** `filter-state`. Its fields are heterogeneous (the
+`xc->filter` configuration, `libxmp_filter_setup`'s coefficients, and the two
+poles per side), so its shape is its own decision; it is folded into P10f, where
+the `filter-side` state update is deduplicated.
 
 ### P10c — `sequencer.cljc` record parameters (§3.11 step 2)
 
@@ -284,6 +293,9 @@ The 9 `^:process-scoped` sequencer helpers (`begin!`, `apply-speed`,
 ### P10e — `voices.cljc` record parameters (§3.11 step 2)
 
 ### P10f — magic numbers, control flow, duplication (§3.11 steps 3–5)
+
+Includes the deferred `filter-state` shape (P10b) and the `filter-side`
+deduplication.
 
 ### P10g — the P10 gate (§3.11, §5)
 

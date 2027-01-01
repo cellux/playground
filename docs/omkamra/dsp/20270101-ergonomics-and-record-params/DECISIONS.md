@@ -122,3 +122,34 @@ one-time header-version bump and nothing a target's storage has to know.
 `omkamra.xmp.tests.instance/record-offsets` and `state-reader` (`§3.10`) are the
 ABI-neutral reader built on the same shape, so a test reads a nested struct field
 (`:voices.vib.phase`) it could not name before.
+
+---
+
+## D6 — `lfo-state` carries the LFO memory, shared by all four oscillators
+
+`§3.11` nests a voice's `vib`/`trem`/`panb`/`insvib` as `lfo-state` sub-records.
+`lfo-state` holds **five** fields — `phase`, `rate`, `depth`, `type` and
+`memory` — not the four the plan names. The memory is the parameter a zero later
+recalls; putting it in the struct means the effect-memory helper reads the same
+record `advance-lfo`/`set-lfo` do, which is what makes the `§3.11`-step-5
+collapse of the LFO helpers one helper instead of several with a second argument.
+
+The cost is two unused cells: `panb` and `insvib` never recall a memory, so each
+carries one `:int` per voice it does not read (the voice array grows by two
+fields; `record-offsets` went 227 → 229 leaves). The alternative — four fields
+with `vib-memory`/`trem-memory` left flat on `voice-state` — would make the two
+oscillators that match `libxmp`'s `struct lfo` exactly the two whose helpers
+still need that extra argument. The order within `lfo-state` is
+`phase`/`rate`/`depth`/`type`; `insvib` used
+`phase`/`type`/`depth`/`rate`, so its leaves are reordered (values are
+position-independent, so corpus parity is unaffected). `insvib-sweep` stays a
+field of the voice either way: a sweep is not part of the oscillator but the
+instrument's ramp of its depth.
+
+These shapes are declared with `omkamra.dsp.layout/defstruct`, not
+`omkamra.dsp/defstruct`, for the reason in `D4`: `omkamra.xmp.state` is required
+by `omkamra.xmp.pack`, so it must pull no compiler into a player bundle
+(`D77`). `layout/defstruct` emits the same `:dsp/kind :struct` descriptor; it
+differs only in not baking `:dsp/dependencies` for nested structs, which is
+unnecessary because `lfo-state` and `voice-state` are static members of the same
+namespace and resolve through the shape's `:source :namespace`.

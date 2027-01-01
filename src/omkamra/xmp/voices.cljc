@@ -904,14 +904,14 @@
           ;; with it, so a vibrato on a new note starts in phase rather than
           ;; wherever the last one left it. The *waveform* is not reset with
           ;; them — a tracker sets that once and plays.
-          (set-field! voices chn :vib-phase 0)
-          (set-field! voices chn :trem-phase 0)
+          (set-field! voices chn :vib :phase 0)
+          (set-field! voices chn :trem :phase 0)
 
           ;; Instrument vibrato carries its phase; the note sets its wave,
           ;; depth and sweep, and the rate the reference quarters.
-          (set-field! voices chn :insvib-type (data-field :subinstruments base :vibrato-waveform))
-          (set-field! voices chn :insvib-depth (data-field :subinstruments base :vibrato-depth))
-          (set-field! voices chn :insvib-rate
+          (set-field! voices chn :insvib :type (data-field :subinstruments base :vibrato-waveform))
+          (set-field! voices chn :insvib :depth (data-field :subinstruments base :vibrato-depth))
+          (set-field! voices chn :insvib :rate
                       (bit-shift-right (+ (data-field :subinstruments base :vibrato-rate) 2) 2))
           (set-field! voices chn :insvib-sweep (data-field :subinstruments base :vibrato-sweep))
           ;; The random swing this note drew, if its subinstrument asks for one:
@@ -1509,11 +1509,11 @@
   The oscillator is read before it moves, which is the reference's order."
   {:return-type :float}
   [{:name chn :type :int}]
-  (/ (int->float (* (get-field voices chn :insvib-depth)
-                    (lfo-modulation (get-field voices chn :insvib-phase)
-                                    (get-field voices chn :insvib-type)
+  (/ (int->float (* (get-field voices chn :insvib :depth)
+                    (lfo-modulation (get-field voices chn :insvib :phase)
+                                    (get-field voices chn :insvib :type)
                                     1
-                                    (get-field voices chn :insvib-rate)
+                                    (get-field voices chn :insvib :rate)
                                     1)))
      (* 4096.0 (+ 1.0 (int->float (get-field voices chn :insvib-sweep))))))
 
@@ -1522,11 +1522,11 @@
   table's 64 entries. `which` is 0 for vibrato, 1 for tremolo."
   [{:name chn :type :int} {:name which :type :int} {:name rate :type :int}]
   (if (= 0 which)
-    (do (set-field! voices chn :vib-phase
-                    (bit-and (+ (get-field voices chn :vib-phase) rate) 63))
+    (do (set-field! voices chn :vib :phase
+                    (bit-and (+ (get-field voices chn :vib :phase) rate) 63))
         0.0)
-    (do (set-field! voices chn :trem-phase
-                    (bit-and (+ (get-field voices chn :trem-phase) rate) 63))
+    (do (set-field! voices chn :trem :phase
+                    (bit-and (+ (get-field voices chn :trem :phase) rate) 63))
         0.0)))
 
 (dsp/defn ^:process-scoped vibrato-offset
@@ -1545,16 +1545,16 @@
                     ;; moves *afterwards* (`libxmp`'s `lfo_get` then `lfo_update`),
                     ;; which is why the second tick of a vibrato row is its first
                     ;; modulated one.
-                    (lfo-modulation (get-field voices chn :vib-phase)
-                                    (get-field voices chn :vib-type)
-                                    (get-field voices chn :vib-depth)
-                                    (get-field voices chn :vib-rate)
+                    (lfo-modulation (get-field voices chn :vib :phase)
+                                    (get-field voices chn :vib :type)
+                                    (get-field voices chn :vib :depth)
+                                    (get-field voices chn :vib :rate)
                                     1)
                     0)]
         (do
           ;; The advance answers to a different quirk than the value does
           ;; (`!first || VIBALL`, which is IT's and P13c's).
-          (if (or (= 0 first) (:quirk-vib-in-all player)) (advance-lfo chn 0 (get-field voices chn :vib-rate)) 0.0)
+          (if (or (= 0 first) (:quirk-vib-in-all player)) (advance-lfo chn 0 (get-field voices chn :vib :rate)) 0.0)
           (let [vib (float->int (/ (int->float value) (if (:quirk-vib-half player) 1024.0 512.0)))]
             (if (:quirk-vib-inverse player) (- 0 vib) vib))))
       0)))
@@ -1568,14 +1568,14 @@
   (let [protracker (if (:quirk-protractor player) 1 0)]
     (if (= 1 (flag-set? chn 32))
       (let [value (if (or (= 0 first) (= 0 protracker))
-                    (lfo-modulation (get-field voices chn :trem-phase)
-                                    (get-field voices chn :trem-type)
-                                    (get-field voices chn :trem-depth)
-                                    (get-field voices chn :trem-rate)
+                    (lfo-modulation (get-field voices chn :trem :phase)
+                                    (get-field voices chn :trem :type)
+                                    (get-field voices chn :trem :depth)
+                                    (get-field voices chn :trem :rate)
                                     0)
                     0)]
         (do
-          (if (or (= 0 first) (:quirk-vib-in-all player)) (advance-lfo chn 1 (get-field voices chn :trem-rate)) 0.0)
+          (if (or (= 0 first) (:quirk-vib-in-all player)) (advance-lfo chn 1 (get-field voices chn :trem :rate)) 0.0)
           (float->int (/ (int->float value) 64.0))))
       0)))
 
@@ -1589,16 +1589,16 @@
   {:return-type :int}
   [{:name chn :type :int} {:name first :type :int}]
   (if (= 1 (flag-set? chn 524288))
-    (let [value (lfo-modulation (get-field voices chn :panb-phase)
-                                (get-field voices chn :panb-type)
-                                (get-field voices chn :panb-depth)
-                                (get-field voices chn :panb-rate)
+    (let [value (lfo-modulation (get-field voices chn :panb :phase)
+                                (get-field voices chn :panb :type)
+                                (get-field voices chn :panb :depth)
+                                (get-field voices chn :panb :rate)
                                 0)]
       (do
         (if (= 1 first)
-          (do (set-field! voices chn :panb-phase
-                          (bit-and (+ (get-field voices chn :panb-phase)
-                                      (get-field voices chn :panb-rate))
+          (do (set-field! voices chn :panb :phase
+                          (bit-and (+ (get-field voices chn :panb :phase)
+                                      (get-field voices chn :panb :rate))
                                    63))
               0.0)
           0.0)
@@ -1615,22 +1615,22 @@
   (if (= 0 which)
     (do
       (if (< 0 depth)
-        (do (set-field! voices chn :vib-depth (* scale depth)) 0.0)
+        (do (set-field! voices chn :vib :depth (* scale depth)) 0.0)
         0.0)
       (if (< 0 rate)
-        (do (set-field! voices chn :vib-rate rate) 0.0)
+        (do (set-field! voices chn :vib :rate rate) 0.0)
         0.0)
       0.0)
     (if (= 2 which)
-      (do (if (< 0 depth) (do (set-field! voices chn :panb-depth (* scale depth)) 0) 0)
-          (if (< 0 rate) (do (set-field! voices chn :panb-rate rate) 0) 0)
+      (do (if (< 0 depth) (do (set-field! voices chn :panb :depth (* scale depth)) 0) 0)
+          (if (< 0 rate) (do (set-field! voices chn :panb :rate rate) 0) 0)
           0.0)
       (do
         (if (< 0 depth)
-          (do (set-field! voices chn :trem-depth (* scale depth)) 0.0)
+          (do (set-field! voices chn :trem :depth (* scale depth)) 0.0)
           0.0)
         (if (< 0 rate)
-          (do (set-field! voices chn :trem-rate rate) 0.0)
+          (do (set-field! voices chn :trem :rate rate) 0.0)
           0.0)
         0.0))))
 
@@ -1640,26 +1640,26 @@
   own and not part of the row's flags."
   [{:name chn :type :int} {:name which :type :int} {:name waveform :type :int}]
   (if (= 0 which)
-    (do (set-field! voices chn :vib-type (bit-and waveform 3)) 0.0)
+    (do (set-field! voices chn :vib :type (bit-and waveform 3)) 0.0)
     (if (= 2 which)
-      (do (set-field! voices chn :panb-type (bit-and waveform 3)) 0.0)
-      (do (set-field! voices chn :trem-type (bit-and waveform 3)) 0.0))))
+      (do (set-field! voices chn :panb :type (bit-and waveform 3)) 0.0)
+      (do (set-field! voices chn :trem :type (bit-and waveform 3)) 0.0))))
 
 (dsp/defn ^:process-scoped recall-vibrato
   "`FX_VIBRATO`'s parameter, or the remembered one."
   {:return-type :int}
   [{:name chn :type :int} {:name fxp :type :int}]
   (if (= 0 fxp)
-    (get-field voices chn :vib-memory)
-    (do (set-field! voices chn :vib-memory fxp) fxp)))
+    (get-field voices chn :vib :memory)
+    (do (set-field! voices chn :vib :memory fxp) fxp)))
 
 (dsp/defn ^:process-scoped recall-tremolo
   "`FX_TREMOLO`'s parameter, or the remembered one."
   {:return-type :int}
   [{:name chn :type :int} {:name fxp :type :int}]
   (if (= 0 fxp)
-    (get-field voices chn :trem-memory)
-    (do (set-field! voices chn :trem-memory fxp) fxp)))
+    (get-field voices chn :trem :memory)
+    (do (set-field! voices chn :trem :memory fxp) fxp)))
 
 (dsp/defn ^:process-scoped filter-coefficients
   "`libxmp_filter_setup`: the three coefficients of IT's resonant two-pole
@@ -1733,9 +1733,9 @@
                                    (if (= 0 (bit-and flags 512)) 0 1)))
       (let [arp (arpeggio-value chn)
             insvib (insvib-offset chn)
-            _sweep (do (set-field! voices chn :insvib-phase
-                                   (bit-and (+ (get-field voices chn :insvib-phase)
-                                               (get-field voices chn :insvib-rate))
+            _sweep (do (set-field! voices chn :insvib :phase
+                                   (bit-and (+ (get-field voices chn :insvib :phase)
+                                               (get-field voices chn :insvib :rate))
                                             63))
                        (set-field! voices chn :insvib-sweep
                                    (if (< 1 (get-field voices chn :insvib-sweep))

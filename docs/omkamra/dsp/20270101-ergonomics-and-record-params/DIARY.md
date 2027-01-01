@@ -827,24 +827,54 @@ resolved it (the transient, not a source problem).
 
 ---
 
+## 2027-01-02T02:05Z — P10b: nested `lfo-state`; `D6`
+
+`voice-state` now embeds its four oscillators as nested `lfo-state`
+sub-records, which is what will let one helper read or advance any of them
+(`§3.11` step 5). The shape decision (`D6`): `lfo-state` carries **five** fields
+— `phase`/`rate`/`depth`/`type` plus the recall `memory` — so the two spare
+cells this costs (`panb` and `insvib` never recall) are bought back as one LFO
+helper instead of four with a second argument.
+
+- **`omkamra.xmp.state`** gains `lfo-state` and replaces each family's flat
+  fields with `{:name vib :struct lfo-state}` and the same for `trem`/`panb`/
+  `insvib`; `insvib-sweep` stays a field of the voice (a sweep is the
+  instrument's ramp of the depth, not part of the oscillator).
+- **46 field accesses in `voices.cljc`** became nested paths
+  (`(get-field voices chn :vib :phase)`, `(set-field! voices chn :vib :memory …)`, …).
+  No other namespace referenced these fields, and no test reads them: the suite's
+  `:voices.…` paths are `final-period`/`row-pos`/`filter-*`, so the plan's
+  expected `kernel_test.clj`/`reference.clj` edits were not needed.
+- **`record-offsets`** went 227 → 229 leaves: `:voices.vib.phase`,
+  `:voices.vib.memory`, `:voices.panb.memory` and `:voices.insvib-sweep` all
+  resolve. The two new leaves are the spare `memory` fields (`D6`).
+- **Gate:** XMP suite green **202 tests / 3,764 assertions / 0 failures**; the
+  `:omkamra.xmp` Shadow build compiles (176 files, 7 compiled, **0 warnings**);
+  `clj-kondo`/`cljfmt` clean on both touched paths.
+- **Mechanism verified first.** A scratch `layout/defstruct` nesting another
+  from the same namespace, used as `:state` and read through `(get-field o :vib
+  :phase)`, compiled and ran on `:interpreter` before the real edit — the
+  same-namespace resolution `D4` anticipates.
+
+**Not done in P10b.** `filter-state` (its heterogeneous fields are a separate
+shape; folded into P10f) and all helper conversions (P10c–P10e).
+
+---
+
 ## HANDOFF
 
 *(Single handoff. The four per-phase handoff sections that had accumulated
 between entries — `## HANDOFF`, `after P8b`, `after P9`, `after P8c` — were
 consolidated into this one; no pending item was dropped.)*
 
-**Next:** P10b — nested `lfo-state`/`filter-state` shapes (§3.11 step 1,
-nesting). P10 was broken into P10a–P10g in `PHASES.md`; **P10a is done** (the
-kernel's `:state` now declares `state/player-state` and `state/voice-state`,
-the prerequisite for any helper to take a `:struct` parameter). The remainder,
-in order:
+**Next:** P10c — `sequencer.cljc`'s 9 `^:process-scoped` helpers become
+`player`/`voices` `:struct` parameters. P10 was broken into P10a–P10g in
+`PHASES.md`; **P10a and P10b are done** (the kernel's `:state` declares
+`state/player-state`/`state/voice-state`, and `voice-state` embeds
+`vib`/`trem`/`panb`/`insvib` as nested `lfo-state` per `D6`). The remainder, in
+order:
 
-- **P10b** — add `lfo-state` (`phase`/`rate`/`depth`/`type`) and `filter-state`,
-  and make `voice-state` embed `vib`/`trem`/`panb`/`insvib` as nested
-  `lfo-state` sub-records; decide and record where the LFO memory/sweep fields
-  live. Update the `:voices.vib.phase`-style key paths (`kernel_test.clj`,
-  `tests/reference.clj`); `state` must still require only `omkamra.dsp.layout`.
-- **P10c–P10e** — convert the 146 `^:process-scoped` helpers to
+- **P10c–P10e** — convert the 145 `^:process-scoped` helpers to
   `:struct`/`[:struct]` parameters — `sequencer.cljc` (9), `mixer.cljc` (18),
   `voices.cljc` (117). P10c pulls in the `voices` helpers the sequencer calls.
 - **P10f** — magic numbers, `trunc-div`, flag ops, `if`-chains and duplication
@@ -866,10 +896,10 @@ reference-instrument, compiler-equivalence, and testbed checks), which is the
 pattern the others can follow.
 
 **Verified state.** XMP JVM suite **202/3,764 / 0 failures** (re-run green after
-P10a; its four-target compile test now runs in parallel); `:omkamra.xmp` browser
-build compiles with 0 warnings; the kernel's ABI is byte-identical to the
-pre-P10a snapshot but for the new `:struct` key (see the P10a entry); kernel
-compiles for all
+P10b; its four-target compile test now runs in parallel); `:omkamra.xmp` browser
+build compiles with 0 warnings after both slices; the kernel's `record-offsets`
+now counts 229 leaves (227 before P10a, `+2` for the spare LFO `memory` cells of
+P10b — see the P10a/P10b entries); kernel compiles for all
 four targets; `clj-kondo`/`cljfmt` clean on touched paths. The DSP `run-all!` was
 last green at P9 — **549/4,096** (JVM), **96/96** (page), **63/63** (js),
 **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage **96, 0 unowned** — and
