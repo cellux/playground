@@ -138,6 +138,11 @@
     [:fields {:optional true} any?]
     ;; A constant table is materialized at initialization and never written.
     [:constant {:optional true} boolean?]
+    ;; A state slot naming a `dsp/defstruct`, resolved by the linker. It survives
+    ;; a raw `normalize` unresolved (the linker resolves it *before* normalizing
+    ;; a linked definition), so a compiler front end that normalizes a captured
+    ;; descriptor can do so without resolving first (`§3.1`).
+    [:struct {:optional true} Reference]
     ;; Set by the linker when a `:struct` reference is inlined.
     [:struct-name {:optional true} symbol?]]])
 
@@ -433,15 +438,31 @@
     (let [field-name (keyword (name (:name field)))]
       (when (contains? field :next)
         (fail "DSP record fields do not take :next" source (conj path :next)))
-      (if (contains? field :fields)
+      (cond
+        ;; A field that names another `dsp/defstruct` keeps the reference (and
+        ;; the resolved `:struct-name`, once the linker has inlined it) for the
+        ;; linker's recursive resolution (`§3.1`). A field the linker already
+        ;; expanded carries `:fields` and `:struct-name` together.
+        (contains? field :struct)
+        (do
+          (when (contains? field :size)
+            (fail "DSP struct fields cannot declare :size"
+                  source (conj path :size) {:field field-name}))
+          (cond-> {:name field-name :struct (:struct field)}
+            (:struct-name field) (assoc :struct-name (:struct-name field))))
+
+        (contains? field :fields)
         (do
           (when (contains? field :size)
             (fail "DSP nested record fields cannot declare :size"
                   source (conj path :size) {:field field-name}))
-          {:name field-name
-           :fields (mapv (fn [child index]
-                           (normalize-field child source (conj path :fields index)))
-                         (:fields field) (range))})
+          (cond-> {:name field-name
+                   :fields (mapv (fn [child index]
+                                   (normalize-field child source (conj path :fields index)))
+                                 (:fields field) (range))}
+            (:struct-name field) (assoc :struct-name (:struct-name field))))
+
+        :else
         (let [type (or (:type field) :float)
               size (or (:size field) 1)]
           (when-not (and (integer? size) (pos? size))
@@ -488,8 +509,19 @@
 (defn- normalize-state
   [state source path]
   (let [state (if (symbol? state) {:name state} state)]
-    (if (contains? state :fields)
+    (cond
+      ;; A state slot naming a `dsp/defstruct` is kept as an unresolved reference:
+      ;; the linker expands it into `:fields`/`:struct-name` before a *linked*
+      ;; definition is normalized, and a raw capture normalizes through unchanged
+      ;; (`§3.1`).
+      (contains? state :struct)
+      (cond-> {:name (:name state) :struct (:struct state)}
+        (:constant state) (assoc :constant true))
+
+      (contains? state :fields)
       (normalize-record state source path)
+
+      :else
       (let [type (or (:type state) :float)
             size (or (:size state) 1)
             supplied-init? (contains? state :init)
@@ -558,6 +590,11 @@
              :fields (mapv (fn [field index]
                              (normalize-field field source [:fields index]))
                            fields (range))}
+      ;; The linker resolves a nested `:struct` reference through the *defining*
+      ;; struct's own namespace, so its resolution snapshot and source survive
+      ;; normalization (`§3.1`).
+      (:source value) (assoc :source (:source value))
+      (:resolution value) (assoc :resolution (:resolution value))
       ;; Struct options are defaults for the state slots that reference it.
       (:constant value) (assoc :constant true))))
 

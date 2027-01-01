@@ -326,6 +326,16 @@
       [{:name x1 :type :float :init 0.0} ; explicit field descriptors
        {:name taps :fields [{:name a} {:name b}]}])
 
+  A field may itself name another `dsp/defstruct`, so one shape composes
+  another; the linker resolves the reference recursively using the declaring
+  namespace and inlines the fields, refusing a cycle:
+
+    (dsp/defstruct lfo-state [phase rate])
+
+    (dsp/defstruct voice-state
+      [{:name lfo :struct lfo-state}
+       {:name gain :type :float :init 0.0}])
+
   A process state declaration references the Var with `{:name z :struct
   biquad-state}`; the linker resolves the reference using the declaring
   namespace and inlines the fields. The description is portable data so a
@@ -334,9 +344,11 @@
        (when-not (capture/valid-definition-name? name)
          (macro-fail "dsp/defstruct name must be a non-blank symbol"
                      &form [:name] {:name name}))
-       (let [[ns-name] (capture-site &env)]
+       (let [[ns-name aliases refers] (capture-site &env)]
          (list 'def name
-               (list 'quote (capture/capture-struct name &form ns-name args)))))
+               (capture-definition-form
+                &env
+                (capture/capture-struct name &form ns-name aliases refers args)))))
 
      (clojure.core/defmacro def
        "Bind `name` to a DSP definition produced by a transformer.

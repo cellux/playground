@@ -90,7 +90,8 @@
     (list 'quote descriptor)))
 
 (defmacro defstruct [name & args]
-  (let [descriptor (capture/struct name &form (ns-name *ns*) args)]
+  (let [descriptor (capture/struct name &form (ns-name *ns*)
+                                  (support/aliases) (support/refers) args)]
     (capture/register! descriptor)
     (list 'def name (list 'quote descriptor))))
 

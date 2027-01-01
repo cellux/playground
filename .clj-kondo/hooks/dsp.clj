@@ -48,12 +48,20 @@
                            (references-node node true)])}))
 
 (clojure.core/defn dsp-defstruct
-  "A DSP struct is a normal var definition; its fields are embedded data."
+  "A DSP struct is a normal var definition; its field vector is embedded data,
+  but the symbols it names — a nested `:struct` reference, a constant initializer
+  — are real references, so clj-kondo must see them to know the definition site's
+  aliases and refers are used (`§3.1`)."
   [{:keys [node]}]
-  (let [[_ name] (api/sexpr node)]
+  (let [[_ name] (api/sexpr node)
+        {:keys [opts params]} (split-header node true)
+        references (with-meta
+                     (api/vector-node
+                      (vec (concat (when opts [opts]) (when params [params]))))
+                     {:clj-kondo/ignore true})]
     {:node (api/list-node [(api/token-node 'def)
                            (api/token-node name)
-                           (api/token-node nil)])}))
+                           references])}))
 
 (clojure.core/defn dsp-fn
   "An anonymous DSP definition is a value whose options map and body are embedded

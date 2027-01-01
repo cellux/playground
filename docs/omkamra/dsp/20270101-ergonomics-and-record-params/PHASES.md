@@ -142,14 +142,22 @@ R5 failures were shown for the depth cap and for the unsupported-special-form
 diagnostic. A Shadow macro-cache staleness (`T6`) was cleared with
 `clean-build!`.
 
-## P6 — Recursive `dsp/defstruct` composition (§3.1)
+## P6 — Recursive `dsp/defstruct` composition (§3.1) *(done)*
 
 `dsp/defstruct` captures `:resolution` and emits `:dsp/dependencies`; nested
 `:struct` fields resolved recursively by the linker; cycle detection;
 `:struct-name` preserved through normalization/lowering.
 
-**Gate:** JVM suite green; cross-namespace nesting works on JVM, CLJS, and SCI;
-cycles refused.
+**Gate (met):** `run-all!` green (517/3,999 JVM, 94/94 page, 62/62 js, 65/65
+wasm, 369 cases, 0 gaps); `tests/structs.clj` covers cross-namespace nesting,
+an inline nested record, a constant field `:init`, cycles, a missing nested
+struct, the SCI path, and the ClojureScript analyzer-alias resolution; cycles
+refused.
+
+**Still owed for P6:** the `:struct` references in `:params` (`{:name p :struct
+s}` / `{:name vs :struct [s]}`) and `:process :data`, which the plan's §3.1 lists;
+they have no schema or lowering meaning until P7 (record parameters) and P8
+(typed data views), so they are collected with those phases.
 
 ## P7 — `defstruct`-typed record/record-array parameters (§3.2)
 

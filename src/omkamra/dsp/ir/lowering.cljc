@@ -2530,6 +2530,21 @@
   [path]
   (str/join "_" (map #(if (keyword? %) (name %) (str %)) path)))
 
+(defn- record-sub-records
+  "The nested sub-record paths of a record field tree, each with the struct name
+  it was resolved from (nil for an anonymous inline record).
+
+  A sub-record is not a leaf: `record-leaves` flattens straight through it, so
+  this is the metadata that lets a later accessor see that `(:vib v)` names a
+  `lfo-state` and not a scalar (`§3.1`)."
+  [fields prefix]
+  (mapcat (fn [field]
+            (let [path (conj prefix (:name field))]
+              (when (contains? field :fields)
+                (cons [path (:struct-name field)]
+                      (record-sub-records (:fields field) path)))))
+          fields))
+
 (defn- record-leaf-name
   [record-name path]
   (symbol (str (name record-name) "." (str/join "." (map name path)))))
@@ -2582,11 +2597,13 @@
                 [[] offset []]
                 leaves)
         leaf-index (into {} (map (fn [leaf] [(:path leaf) leaf])) leaf-list)
+        sub-records (into {} (record-sub-records (:fields state) []))
         binding (cond-> {:name (:name state)
                          :kind :record
                          :size n
                          :leaves leaf-list
                          :leaf-index leaf-index}
+                  (seq sub-records) (assoc :sub-records sub-records)
                   (:constant state) (assoc :constant true)
                   (:struct-name state) (assoc :struct-name (:struct-name state)))]
     [slots offset' binding]))
@@ -2611,7 +2628,8 @@
                  (into slots record-slots)
                  (assoc bindings (:name state) binding)
                  (conj records (select-keys binding
-                                            [:name :size :constant :struct-name :leaves]))))
+                                            [:name :size :constant :struct-name
+                                             :sub-records :leaves]))))
         (let [size (or (:size state) 1)
               entry (assoc state :index offset)]
           (recur (rest remaining) (+ offset size)

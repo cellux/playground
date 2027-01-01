@@ -274,6 +274,31 @@
                             (value-symbols seeds [(:next state)]))))
           states)))
 
+(defn- field-tree-struct-references
+  "The `:struct` reference symbols anywhere in a struct field tree.
+
+  A field is a bare field descriptor or a nested record (`:fields`); both may
+  name another `dsp/defstruct`, so the walk is recursive."
+  [fields]
+  (into []
+        (mapcat (fn [field]
+                  (concat (when-let [reference (:struct field)] [reference])
+                          (when (contains? field :fields)
+                            (field-tree-struct-references (:fields field))))))
+        fields))
+
+(defn- field-tree-value-symbols
+  "The value-position symbols a struct field tree may read as constants: each leaf
+  field's `:init`/`:size`, never a field name or a `:struct` reference."
+  [fields]
+  (into #{}
+        (mapcat (fn [field]
+                  (if (contains? field :fields)
+                    (field-tree-value-symbols (:fields field))
+                    (into (value-symbols [] [(:init field)])
+                          (value-symbols [] [(:size field)])))))
+        fields))
+
 (def ^:private macro-expansion-limit
   "The deepest one macro site may expand before the front end refuses it. A
   macro that expands to itself, or a cycle of them, would otherwise recurse until
@@ -484,8 +509,13 @@
 
   The shape is `name doc? opts-map? [fields]` (N7), so the options map precedes
   the field vector. Each field is a bare symbol (a `:float` with `0.0` init) or a
-  `{:name … :type … :init …}` map."
-  [name form ns-name args]
+  `{:name … :type … :init …}` map; a field may also name another `dsp/defstruct`
+  with `:struct` or nest an inline record with `:fields`.
+
+  `aliases`/`refers` are the definition site's resolved names, the same maps
+  `capture-function` takes, so a nested `:struct` reference or a `def` constant
+  resolves through the defining namespace (`§3.1`)."
+  [name form ns-name aliases refers args]
   (let [source (source-of form ns-name)
         [doc args] (if (string? (first args))
                      [(first args) (next args)]
@@ -507,15 +537,20 @@
                          (if (symbol? field)
                            {:name field :type :float :init 0.0}
                            field))
-                       fields)]
+                       fields)
+          ;; A struct field's `:init`/`:size` may name a constant, and a field may
+          ;; name a nested struct; the linker substitutes the one and resolves
+          ;; the other once the struct carries a `:resolution` snapshot (§3.1).
+          value-symbols (field-tree-value-symbols fields)
+          references (into (reference-candidates
+                            (concat (field-tree-struct-references fields) fields))
+                           value-symbols)]
       (merge (cond-> {:dsp/kind :struct
                       :name name
                       :fields fields
                       :source source
-                      ;; A struct field's `:init`/`:size` may name a constant;
-                      ;; the linker substitutes it once a struct carries a
-                      ;; `:resolution` snapshot (P6).
-                      :dsp/value-symbols (constant-candidates [] fields [])}
+                      :dsp/value-symbols value-symbols
+                      :resolution (resolution references aliases refers)}
                doc (assoc :doc doc))
              options))))
 

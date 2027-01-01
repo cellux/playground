@@ -61,6 +61,8 @@
 
 (declare resolve-structs)
 (declare substitute-definition)
+(declare external-function-dependencies)
+(declare field-tree-struct-references)
 
 (defn- constant-entry?
   "True when a dependency value is an ordinary-`def` scalar constant box."
@@ -323,6 +325,57 @@
       (when-let [[_ value] (resolve-id id)]
         (descriptor/normalize-struct value))))
 
+(defn- unwrap-reference
+  "A struct reference as written: a symbol, or a quoted symbol."
+  [reference]
+  (if (and (seq? reference) (= 'quote (first reference)) (= 2 (count reference)))
+    (second reference)
+    reference))
+
+(declare resolve-struct-fields)
+
+(defn- resolve-struct-field
+  "Recursively inline the nested `:struct` references in one field of `owner`.
+
+  `owner` is the struct whose `:resolution`/`:source` names the field's
+  namespace; `path` is the chain of struct ids currently being expanded, for
+  cycle detection (`§3.1`)."
+  [structs resolve-id owner field path]
+  (cond
+    (contains? field :struct)
+    (let [id (resolve-symbol-id owner (unwrap-reference (:struct field)))
+          resolved (resolve-struct-fields structs resolve-id id path)]
+      (-> field
+          (dissoc :struct)
+          (assoc :struct-name id :fields (:fields resolved))))
+
+    (contains? field :fields)
+    (update field :fields
+            (fn [fields]
+              (mapv (fn [child] (resolve-struct-field structs resolve-id owner child path))
+                    fields)))
+
+    :else field))
+
+(defn- resolve-struct-fields
+  "Fully expand the struct `id`: look it up, then inline every nested `:struct`
+  field recursively. A struct that embeds itself, directly or through a chain,
+  is refused as `:invalid-definition` naming the cycle."
+  [structs resolve-id id path]
+  (when (some #{id} path)
+    (fail "DSP struct definitions contain a cycle"
+          {:struct-name id
+           :dsp/cycle (conj (vec path) id)}))
+  (let [resolved (or (resolve-struct-var structs resolve-id id)
+                     (fail "DSP :struct refers to a missing struct"
+                           {:resolved-id id}))]
+    (update resolved :fields
+            (fn [fields]
+              (mapv (fn [field]
+                      (resolve-struct-field structs resolve-id resolved field
+                                            (conj path id)))
+                    fields)))))
+
 (def ^:private logical-return-types #{:float :int :boolean :void})
 
 (defn- tuple-return-type?
@@ -339,13 +392,6 @@
   (if (vector? return-type)
     {:count (second return-type) :element (or (nth return-type 2) :float)}
     {:count (:count return-type) :element (or (:element return-type) :float)}))
-
-(defn- unwrap-reference
-  "A struct reference as written: a symbol, or a quoted symbol."
-  [reference]
-  (if (and (seq? reference) (= 'quote (first reference)) (= 2 (count reference)))
-    (second reference)
-    reference))
 
 (defn- binding-pattern-names
   "The names a `let` binding pattern binds, destructuring included."
@@ -620,12 +666,37 @@
 
   `reference-symbol` is the fully-qualified symbol a macro emits as a real
   reference. Callees are the body's and every state `:next`'s call heads;
-  structs are the `:struct` state references and a record `:return-type`. A
-  reference is left out when it is a language symbol, a lexical binding
-  (parameter, `let` pattern, `with-buffers` name, or state name), a field-access
-  head, or the definition itself — a self-reference is never a dependency, so
-  recursion still fails at link time with `:cyclic-dependency` rather than at
-  `def` time with an unbound Var."
+  structs are the `:struct` state references, a record `:return-type`, and — for
+  a `dsp/defstruct` itself — the nested `:struct` references in its field tree
+  (`§3.1`). A reference is left out when it is a language symbol, a lexical
+  binding (parameter, `let` pattern, `with-buffers` name, or state name), a
+  field-access head, or the definition itself — a self-reference is never a
+  dependency, so recursion still fails at link time with `:cyclic-dependency`
+  rather than at `def` time with an unbound Var."
+  [definition]
+  (if (= :struct (:dsp/kind definition))
+    (let [self-id (definition-id definition)
+          emit (fn [id]
+                 (when (and (symbol? id) (not= id self-id))
+                   [id id]))]
+      (into (array-map)
+            (sort-by (comp pr-str first)
+                     (keep (fn [reference]
+                             (emit (resolve-symbol-id definition
+                                                      (unwrap-reference reference))))
+                           (field-tree-struct-references (:fields definition))))))
+    (external-function-dependencies definition)))
+
+(defn- field-tree-struct-references
+  "The `:struct` reference symbols anywhere in a struct field tree (`§3.1`)."
+  [fields]
+  (mapcat (fn [field]
+            (concat (when-let [reference (:struct field)] [reference])
+                    (when (contains? field :fields)
+                      (field-tree-struct-references (:fields field)))))
+          fields))
+
+(defn- external-function-dependencies
   [definition]
   (let [record-names (state-record-names definition)
         lexical (set (concat (map #(if (symbol? %) % (:name %)) (:params definition))
@@ -697,14 +768,15 @@
 
       :else
       (let [reference (unwrap-reference return-type)
-            id (resolve-symbol-id definition reference)
-            resolved (or (resolve-struct-var structs resolve-id id)
-                         (fail "DSP :return-type refers to a missing struct"
-                               (merge (source-data definition [:return-type] return-type)
-                                      {:reference reference :resolved-id id})))]
-        (assoc definition
-               :return-type :record
-               :return-record {:struct-name id :fields (:fields resolved)})))))
+            id (resolve-symbol-id definition reference)]
+        (when-not (resolve-struct-var structs resolve-id id)
+          (fail "DSP :return-type refers to a missing struct"
+                (merge (source-data definition [:return-type] return-type)
+                       {:reference reference :resolved-id id})))
+        (let [resolved (resolve-struct-fields structs resolve-id id [])]
+          (assoc definition
+                 :return-type :record
+                 :return-record {:struct-name id :fields (:fields resolved)}))))))
 
 (defn- resolve-structs
   "Inline `:struct <symbol>` state references with the struct's fields.
@@ -722,17 +794,18 @@
          (mapv (fn [state]
                  (if-let [reference (:struct state)]
                    (let [reference (unwrap-reference reference)
-                         id (resolve-symbol-id definition reference)
-                         resolved (or (resolve-struct-var structs resolve-id id)
-                                      (fail "DSP :struct refers to a missing struct"
-                                            (merge (source-data definition [:state] state)
-                                                   {:reference reference
-                                                    :resolved-id id})))]
-                     ;; Struct options are defaults for the state slot.
-                     (-> (merge (select-keys resolved [:constant]) state)
-                         (dissoc :struct)
-                         (assoc :struct-name id
-                                :fields (:fields resolved))))
+                         id (resolve-symbol-id definition reference)]
+                     (when-not (resolve-struct-var structs resolve-id id)
+                       (fail "DSP :struct refers to a missing struct"
+                             (merge (source-data definition [:state] state)
+                                    {:reference reference
+                                     :resolved-id id})))
+                     (let [resolved (resolve-struct-fields structs resolve-id id [])]
+                       ;; Struct options are defaults for the state slot.
+                       (-> (merge (select-keys resolved [:constant]) state)
+                           (dissoc :struct)
+                           (assoc :struct-name id
+                                  :fields (:fields resolved)))))
                    state))
                states)))
       definition)))

@@ -46,6 +46,15 @@
 ;; and their shapes; the thin `*-voice` wrappers and the composition proofs that
 ;; used to sit beside them live here.
 
+(dsp/defstruct nested-history
+  "A record shape that embeds the library's one-pole shape in a field (`§3.1`).
+
+  Both worlds capture this `.cljc` struct with their own `dsp/defstruct` macro,
+  so a catalog case that uses it proves recursive resolution in the JVM's
+  namespace lookup and in the page's seeded registry alike."
+  [{:name pole :struct omkamra.dsp.library.filter/one-pole-state}
+   {:name last :type :float :init 0.0}])
+
 (dsp/defn one-pole-record
   "The one-pole, with its state held in a named record rather than a bare slot.
   Field access uses `(:field record)` to read and `(set! (:field record) value)`

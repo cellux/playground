@@ -42,6 +42,7 @@
             [omkamra.dsp.tests.void]
             [omkamra.dsp.tests.update-field]
             [omkamra.dsp.tests.constants]
+            [omkamra.dsp.tests.structs]
             [omkamra.dsp.tests.macros]
             [omkamra.dsp.tests.ir]
             [omkamra.dsp.tests.js]

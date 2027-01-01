@@ -44,3 +44,28 @@ deliberate. The bare names are already reserved by `linker/language-symbols`;
 extending the reservation to qualified spellings removes a class of confusing
 failures where a template compiles to nothing like what it looks like. A helper
 the language does not own (`my.ns/clip`, `dsp/call`) is left qualified.
+
+---
+
+## D3 — A resolved sub-record keeps its struct name in the record binding
+
+`§3.1` makes a `dsp/defstruct` composable: a field may itself name a struct, and
+the linker expands the reference into `:fields` plus the resolved
+`:struct-name`. The lowered record binding (`ir/lowering`'s `expand-record`) has
+to keep that fact, but a sub-record is *not* a leaf — `record-leaves` flattens
+straight through it — so the flattened leaf list alone cannot say that `(:vib
+v)` names a `lfo-state` rather than a scalar.
+
+The binding therefore carries a `:sub-records` map, `{path struct-name}`, beside
+`:leaf-index` (a path with no struct name is an anonymous inline `:fields`
+record). This is not only for diagnostics: `§3.2` must match a projected
+sub-record argument against a `:struct`-typed parameter, and that check needs the
+name, not just the path. The map travels in the IR's `:records` reading too, so
+the two worlds' lowering can be compared on it.
+
+The other half of the same choice is that a *raw* `descriptor/normalize` keeps an
+unresolved `:struct` state reference (`StateSource` gained the key). The linker
+resolves before a *linked* definition is normalized, but a harness that
+normalizes a captured descriptor — the browser compiler-equivalence check does —
+would otherwise be unable to normalize a definition whose state names a struct at
+all, and could not compare the two worlds' captures.

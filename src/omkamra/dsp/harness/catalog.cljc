@@ -799,6 +799,30 @@
                    :definition-var 'omkamra.dsp.harness.library-fixtures/one-pole-record
                    :controls [0.5]
                    :input-samples sine-input-samples})
+    ;; §3.1: a record whose struct embeds another struct. The shape is a `.cljc`
+    ;; fixture, so the page captures it with its own `dsp/defstruct` macro and
+    ;; resolves the reference from its seeded registry, while the JVM resolves it
+    ;; through a Var — the same definition from two macro captures, compared by
+    ;; the compiler equivalence check. The body reads and writes the nested
+    ;; sub-record by path.
+    {:id :nested-struct-record
+     :entry :process
+     :definition
+     {:dsp/kind :function
+      :name 'nested-struct-record
+      :params ['sample 'coefficient]
+      :return-type :float
+      :state [{:name 'history
+               :struct 'omkamra.dsp.harness.library-fixtures/nested-history}]
+      :body ['(let [previous (get-field history :pole :previous)]
+                (do
+                  (set-field! history :pole :previous
+                              (+ sample (* coefficient previous)))
+                  (set! (:last history) sample)
+                  previous))]}
+     :precisions [:f32 :f64]
+     :controls [0.5]
+     :input-samples sine-input-samples}
     ;; P5: circular-buffer delay lines. The vectors cover zero delay, a small
     ;; fractional delay, a delay that wraps the 64-sample buffer over the run,
     ;; and an allpass-interpolated fractional tap.

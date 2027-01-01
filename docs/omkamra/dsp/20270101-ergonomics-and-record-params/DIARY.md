@@ -417,22 +417,93 @@ the parameter fixed it.
 
 ---
 
+## 2027-01-01T20:02Z — P6: recursive `dsp/defstruct` composition (§3.1)
+
+After this entry: `run-all!` green — JVM **517 tests / 3,999 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **369 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on
+every touched path.
+
+- `capture/capture-struct` now takes the definition site's `aliases`/`refers`
+  and records a `:resolution` snapshot, exactly as `capture-function` does, so a
+  nested `:struct` reference resolves through the *defining* struct's namespace.
+  Its value symbols come from a field-tree walk that reads each leaf's
+  `:init`/`:size` and never a field name or a `:struct` reference, so a struct
+  reference is not mistaken for a constant.
+- `dsp/defstruct` (the JVM/ClojureScript macro) now goes through
+  `capture-definition-form` like `dsp/defn`, so it emits `:dsp/dependencies` for
+  the nested structs and constants it names; `linker/external-dependencies`
+  walks a struct's field tree for that. SCI's bootstrap `defstruct` passes
+  SCI's own alias/refer maps.
+- `linker/resolve-structs` resolves recursively: `resolve-struct-fields` looks a
+  struct up (the supplied index, then the resolver), expands every `:struct`
+  field through `resolve-struct-field`, and carries the resolved `:struct-name`
+  and `:fields` down. A chain that reaches an id already on the expansion path is
+  refused as `:invalid-definition` with `:dsp/cycle`.
+- `descriptor/normalize-field` accepts a `:struct` field (keeping the reference
+  and any `:struct-name`) alongside the existing `:fields` case; a state slot
+  keeps an unresolved `:struct` through a raw `normalize` (`StateSource` gained the
+  key), because a front end normalizes a *captured* descriptor before the linker
+  resolves it.
+- `normalize-struct` preserves the struct's `:source`/`:resolution`, so a nested
+  reference is resolved in the right namespace after normalization.
+- `ir/lowering` keeps nested sub-record metadata: `expand-record` adds
+  `:sub-records`, a `{path struct-name}` map beside `:leaf-index`, and includes it
+  in the IR's `:records` reading. A nested sub-record is not a leaf, so this is
+  what lets a later caller see that `(:vib v)` names a struct and not a scalar.
+- `.clj-kondo/hooks/dsp.clj`'s `dsp-defstruct` hook now presents the field
+  vector (and options map) as references, so a nested `:struct`/constant symbol
+  marks its alias or refer used instead of reading as an unused require.
+- New `tests/structs.clj` (registered in `harness/suites` and `tests/suite`),
+  with `tests/struct_support.clj` and `tests/struct_nesting.clj` as the
+  cross-namespace fixtures: nesting through an alias, an inline `:fields` record
+  that itself names a struct, a constant field `:init`, the preserved
+  `:struct-name`/`:sub-records` in the lowered IR, JavaScript/Wasm lowering, the
+  SCI source path, cycles, a missing nested struct, and the ClojureScript
+  analyzer-alias resolution (with `:dsp/value-symbols` empty for a `:struct`).
+- `harness/library_fixtures.cljc` gains `nested-history`, a `.cljc` struct
+  embedding the library's `one-pole-state`, and `harness/catalog.cljc` an inline
+  `:nested-struct-record` case whose body reads and writes the nested sub-record
+  by path. The page's compiler-equivalence check compiles that case with the
+  page's *own* capture of `nested-history`, so the cross-namespace nested-struct
+  path is verified in the browser and compared with the JVM.
+
+**Failure shown (R5).** Removing the cycle guard made
+`a-struct-cycle-is-refused` recurse until the stack ran out; restoring it passed.
+Making `resolve-struct-field` leave a `:struct` field unresolved failed six of
+`tests/structs.clj`'s checks (`a-missing-nested-struct-is-refused` reported DSP's
+"unknown DSP logical type" instead of "missing struct"), and restoring it passed.
+Before the change, `descriptor/normalize-struct` silently turned a
+`{:name :lfo :struct lib/lfo-state}` field into `{:name :lfo :type :float :init
+0.0}` — captured directly in the nREPL — which is the failure the resolution
+path closes.
+
+**Not done for P6.** The `:struct` references in `:params`
+(`{:name p :struct s}` / `{:name vs :struct [s]}`) and `:process :data`, which
+§3.1 lists: they take on meaning with P7's record parameters and P8's typed data
+views, so they are collected with those phases. Struct fields that are arrays of
+structs (`:size` with `:struct`) are likewise left to P7.
+
+---
+
 ## HANDOFF
 
-**Next:** P6 — recursive `dsp/defstruct` composition (§3.1). It is the last
-prerequisite for P7 (record/record-array parameters) and P8 (typed `:data`
-views), and it also unlocks constant `:init`/`:size` in struct fields.
+**Next:** P7 — `defstruct`-typed record/record-array parameters (§3.2), which
+adds `:struct s` / `:struct [s]` parameters, `record-at`, the two- and four-arg
+`copy-record!`, demand-driven specialization, and replaces `^:process-scoped`.
+P6 is the prerequisite it was waiting on and is done, including constant
+`:init`/`:size` in struct fields.
 
-**Then:** P7 — `defstruct`-typed record/record-array parameters (§3.2), which
-removes `^:process-scoped`.
+**Then:** P8 — typed `defstruct` views over `:data` regions (§3.9), which is
+where §3.1's `:process :data` struct references are collected.
 
 **Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
 P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
 derived builtins, and P4b's `update-field!`. Their JVM tests only compile the IR
-for JavaScript and Wasm. P1b's constants and P5's macros now *have* browser
-checks (the source and reference-instrument equivalence checks), which is the
-pattern the others can follow.
+for JavaScript and Wasm. P1b's constants, P5's macros, and P6's nested structs
+now *have* browser checks (the source, reference-instrument, and
+compiler-equivalence checks), which is the pattern the others can follow.
 
-**Verified state.** `run-all!` green at **507/3,965** (JVM), **94/94** (page),
-**62/62** (js), **65/65** (wasm), **367 cases, 0 gaps** (parity), coverage
+**Verified state.** `run-all!` green at **517/3,999** (JVM), **94/94** (page),
+**62/62** (js), **65/65** (wasm), **369 cases, 0 gaps** (parity), coverage
 **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
