@@ -630,7 +630,7 @@
                    ;; kernel's `data` object through its `setBuffer` export.
                    :set-data
                    (fn [data-id array]
-                     (.call (.-setBuffer object) object (name data-id) array))
+                     (.call (gobj/get object "setBuffer") object (name data-id) array))
                    :invoke-context
                    (fn [context]
                      (let [{:keys [frames sample-rate controls input output lanes shared]}

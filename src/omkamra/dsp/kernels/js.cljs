@@ -9,7 +9,8 @@
 
   The kernel object also exposes its state arena, which is what makes
   `read-specials!` a single array read rather than a second entry point (D39)."
-  (:require [omkamra.dsp.kernels.mixing :as mixing]
+  (:require [goog.object :as gobj]
+            [omkamra.dsp.kernels.mixing :as mixing]
             [omkamra.dsp.kernels.pool-support :as support]
             [omkamra.dsp.kernels.regions :as regions]
             [omkamra.dsp.numbers :as numbers]
@@ -49,8 +50,8 @@
   `:special-slots` says which logical slot holds each id, and Ext 2's per-class
   packing says where in the float or int arena it lives."
   [object abi]
-  (let [float-arena (.-state object)
-        int-arena (.-stateInt object)
+  (let [float-arena (gobj/get object "state")
+        int-arena (gobj/get object "stateInt")
         float-offsets (arena-class-offsets abi :float)
         int-offsets (arena-class-offsets abi :int)]
     (reduce-kv
@@ -170,15 +171,15 @@
                            ;; The arena's initial values, taken once, before any
                            ;; block runs: a per-slot reset restores one call
                            ;; partition from here (D51).
-                           :initial {:float (.slice (.-state object))
-                                     :int (.slice (.-stateInt object))}
+                           :initial {:float (.slice (gobj/get object "state"))
+                                     :int (.slice (gobj/get object "stateInt"))}
                            :refs (volatile! slots)})))
              (vswap! created inc)
              (let [instance @current
                    {:keys [base size]} (nth partition-ranges slot)
                    object (:object instance)
-                   float-arena (.-state object)
-                   int-arena (.-stateInt object)
+                   float-arena (gobj/get object "state")
+                   int-arena (gobj/get object "stateInt")
                    {:keys [float int]} (:initial instance)
                    restore! (clojure.core/fn [arena initial offsets]
                               (when-let [[start count] (physical-range offsets base size)]
@@ -229,8 +230,8 @@
            (regions/write-region! (:lane-region voice) offset lane-stride values f64?)))
        (read-specials! [_ voice target]
          (let [object (:object voice)
-               float-arena (.-state object)
-               int-arena (.-stateInt object)
+               float-arena (gobj/get object "state")
+               int-arena (gobj/get object "stateInt")
                ;; A fused slot reports its own partition's specials (M6 seam 4); a
                ;; plain voice reports the ABI's.
                declared (if mapping
