@@ -2214,6 +2214,27 @@
           [[] []]
           arguments))
 
+(defn- hoist-fragments
+  "Hoist lowered *argument fragments*, keeping each fragment's own statements.
+
+  `hoist-arguments` takes values, so a caller that passes `(mapv :value args)`
+  drops the statements of any argument that lowered to a compound fragment — an
+  `if`, say, which declares the local its value names. The dropped declare left
+  the call referring to a local that was never emitted (`JVM local has no
+  slot`).
+
+  Each fragment's statements are emitted in argument order, then a value that is
+  still computed is hoisted; a fragment whose value is already a local or a
+  constant contributes just its statements."
+  [env fragments]
+  (reduce (fn [[statements values] fragment]
+            (let [[hoisted-statements hoisted-values]
+                  (hoist-arguments env [(:value fragment)])]
+              [(into statements (concat (:statements fragment) hoisted-statements))
+               (into values hoisted-values)]))
+          [[] []]
+          fragments))
+
 (defn- emit-record-param-call
   [env declared references scalar-args spec-id return-type]
   (let [index-args (into []
@@ -2221,8 +2242,8 @@
                                  (when (and (:struct param) (some? (:index reference)))
                                    (:index reference))))
                          (map vector declared references))
-        [index-statements index-values] (hoist-arguments env (mapv :value index-args))
-        [scalar-statements scalar-values] (hoist-arguments env (mapv :value scalar-args))
+        [index-statements index-values] (hoist-fragments env index-args)
+        [scalar-statements scalar-values] (hoist-fragments env scalar-args)
         callee-effects (get-in @(:record-spec-irs env) [spec-id :effects] #{})
         call {:op :call
               :function-id spec-id

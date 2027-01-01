@@ -212,6 +212,30 @@
     (is (= [3.0 7.0] (render artifact 2))
         "the nested callee and its callee read and advance the same entry state")))
 
+(dsp/defn choose-pair
+  "A record-parameter callee with two scalar arguments - the shape a compound
+  (`if`) argument at the call site exercises (`§3.2`)."
+  {:return-type :float}
+  [{:name c :struct counter-state} {:name a :type :int} {:name b :type :int}]
+  (int->float (+ a b)))
+
+(dsp/defn compound-argument-entry
+  {:state [{:name counter :struct counter-state}]
+   :process {:input false :controls []}}
+  []
+  (choose-pair counter (if (< (:n counter) 1) 3 5) (if (< 0 (:n counter)) 7 9)))
+
+(deftest a-compound-argument-to-a-record-parameter-callee-is-kept
+  ;; An argument that lowers to a compound fragment (`if`) carries statements
+  ;; that declare the local its value names. Dropping them left the call
+  ;; referring to a local with no slot, which every code-generating target
+  ;; refused; the interpreter hid it because it reads locals by name.
+  (doseq [target [:interpreter :jvm]]
+    (let [artifact (dsp/compile #'compound-argument-entry
+                                {:target target :entry :process})]
+      (is (= [12.0 12.0] (render artifact 2))
+          (str (name target) ": both `if` arguments were emitted and evaluated")))))
+
 (deftest a-record-parameter-callee-may-not-be-called-from-a-plain-one
   (is (re-find #"process entry or another record-parameter definition"
                (compile-failure #'nested-call-entry))))
