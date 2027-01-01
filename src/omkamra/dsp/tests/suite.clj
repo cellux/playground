@@ -57,6 +57,7 @@
             [omkamra.dsp.tests.numbers]
             [omkamra.dsp.tests.offline]
             [omkamra.dsp.tests.process]
+            [omkamra.dsp.tests.instance]
             [omkamra.dsp.tests.reference]
             [omkamra.dsp.tests.refusals]
             [omkamra.dsp.tests.sequencer]

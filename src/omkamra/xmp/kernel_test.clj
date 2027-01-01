@@ -1096,14 +1096,14 @@
                (:read-event-type (pack/header packed)))
             (str "the header's own encoding of " event-type))
         (doseq [[other other-field] reader-questions]
-          (is (= (if (= other event-type) 1 0) (at other-field 0))
+          (is (= (= other event-type) (at other-field 0))
               (str "begin! reads a " event-type " as " other))))))
   (testing "a reader the kernel never asks about sets none of them"
     ;; `:med` is a tracker this player does not read, and the header stores
     ;; `event-types`' index for it like any other.
     (let [[at] (begun (assoc (mod/parse fixture) :read-event-type :med))]
       (doseq [[_ field] reader-questions]
-        (is (= 0 (at field 0))))))
+        (is (= false (at field 0))))))
   (testing "each quirk is its own question, and only that one"
     (doseq [[quirk _] quirk-questions]
       (let [module (assoc (mod/parse fixture) :quirks #{quirk})
@@ -1114,7 +1114,7 @@
                (:quirks (pack/header packed)))
             (str "the header's own encoding of " quirk))
         (doseq [[other other-field] quirk-questions]
-          (is (= (if (= other quirk) 1 0) (at other-field 0))
+          (is (= (= other quirk) (at other-field 0))
               (str "begin! reads " quirk " as " other))))))
   (testing "the kernel declares a question for every quirk it asks, and no more"
     (let [declared (->> (instance/record-offsets (instance/kernel :jvm))

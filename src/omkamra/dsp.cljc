@@ -459,6 +459,9 @@
      (defalias reset! instance/reset!)
      (defalias set-data! instance/set-data!)
      (defalias read-exported instance/read-exported)
+     ;; Reading state by field path (§3.10), shared with the xmp tests.
+     (defalias record-offsets instance/record-offsets)
+     (defalias state-reader instance/state-reader)
      ;; A struct-typed data region's layout is `omkamra.dsp.layout`'s, so a host
      ;; packer and the kernel read one shape (§3.9).
      (defalias region-layout layout/region-layout)
@@ -476,6 +479,9 @@
      (def reset! instance/reset!)
      (def set-data! instance/set-data!)
      (def read-exported instance/read-exported)
+     ;; Reading state by field path (§3.10), shared with the xmp tests.
+     (def record-offsets instance/record-offsets)
+     (def state-reader instance/state-reader)
      ;; A struct-typed data region's layout is `omkamra.dsp.layout`'s, so a host
      ;; packer and the kernel read one shape (§3.9).
      (def region-layout layout/region-layout)

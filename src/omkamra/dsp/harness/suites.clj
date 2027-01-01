@@ -77,6 +77,7 @@
     omkamra.dsp.tests.js
     omkamra.dsp.tests.wasm
     omkamra.dsp.tests.process
+    omkamra.dsp.tests.instance
     omkamra.dsp.tests.memory
     omkamra.dsp.tests.telemetry
     omkamra.dsp.tests.sharing

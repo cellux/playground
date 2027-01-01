@@ -30,6 +30,7 @@
   that wants to *be* the interpreter can still ask for it; it just has to read
   the state the same way."
   (:require [omkamra.dsp :as dsp]
+            [omkamra.dsp.instance :as instance]
             [omkamra.xmp.kernel :as kernel]))
 
 (def ^:private instances
@@ -61,66 +62,22 @@
          (swap! instances assoc [target mode] artifact)
          artifact))))
 
+;; Reading a state field out of a kernel is `omkamra.dsp.instance`'s job now
+;; (`§3.10`): one implementation serves every suite and target, handles the
+;; interpreter's primitive arena and the compiled targets' typed arrays, and
+;; returns `:boolean` slots as booleans on both. These are the names the xmp
+;; tests have always called.
+
 (defn record-offsets
-  "Where each record field of one channel lives, by a keyword naming the record
-  and the field: `:voices.pos-int`, `:player.row`. Offsets are *logical* state
-  indices — the interpreter's are its flat array's and the compiled targets' are
-  the layout's keys."
+  "Where each named state field of a kernel lives, by its dotted keyword path:
+  `:voices.pos-int`, `:player.row`. Offsets are *logical* state indices — the
+  interpreter's are its flat array's and the compiled targets' are the layout's
+  keys."
   [artifact]
-  (into {}
-        (for [{:keys [name fields]} (:records (:abi artifact))
-              {:keys [path offset]} fields]
-          ;; `clojure.core/name` spelled out: the destructured `name` is a
-          ;; symbol, and a symbol is callable, so `(name name)` would quietly
-          ;; look `name` up *in* itself and key every field `"nil.nil"`.
-          [(keyword (str (clojure.core/name name) "."
-                         (clojure.core/name (first path))))
-           (long offset)])))
-
-(defn- flat-reader
-  "The interpreter's state: one array, and a logical offset is its index."
-  [state]
-  (fn [logical]
-    (aget ^objects state (int (long logical)))))
-
-(defn- layout-reader
-  "A compiled target's state: one array per storage type, and `:entries` says
-  which one a logical offset is in.
-
-  An entry is a *group* of logical slots — a record array like `:voices` is one
-  entry covering sixty-four of them — so the logical index has to be resolved
-  through the entry that contains it: `:state-index` is the group's first slot
-  and `:index` its first slot in the storage array.
-
-  `aget` rather than a hinted call, because the float array is `float[]` at f32
-  precision and `double[]` at f64, and a reader does not care which it has."
-  [layout state]
-  (let [entries (:entries layout)
-        size (inc (long (reduce (fn [highest {:keys [state-index size]}]
-                                  (max highest (+ (long state-index) (long size))))
-                                0 entries)))
-        is-int (boolean-array size)
-        physical (long-array size)]
-    (doseq [{:keys [state-index size storage index]} entries
-            offset (range (long size))]
-      (let [logical (+ (long state-index) (long offset))]
-        (aset is-int logical (= :int storage))
-        (aset physical logical (+ (long index) (long offset)))))
-    (let [ints (:int state)
-          floats (:float state)]
-      (fn [logical]
-        (let [logical (int (long logical))]
-          (if (aget is-int logical)
-            (aget ints (int (aget physical logical)))
-            (aget floats (int (aget physical logical)))))))))
+  (instance/record-offsets artifact))
 
 (defn reader
   "A reader for one record field of one channel of `artifact`, whichever target
   is behind it: `((reader artifact) :voices.period 0)`."
   [artifact]
-  (let [offsets (record-offsets artifact)
-        read (if-let [layout (:state-layout artifact)]
-               (layout-reader layout (:state artifact))
-               (flat-reader (:state artifact)))]
-    (fn [field channel]
-      (read (+ (long (get offsets field)) (long channel))))))
+  (instance/state-reader artifact))

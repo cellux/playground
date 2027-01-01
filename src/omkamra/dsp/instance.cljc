@@ -27,7 +27,8 @@
   asynchronous, so `omkamra.dsp.hosts.browser` drives those rather than this
   vocabulary. The region helpers below own the one host difference — a JVM
   primitive array against a `js/Float64Array`/`js/Float32Array`."
-  (:refer-clojure :exclude [reset!]))
+  (:refer-clojure :exclude [reset!])
+  (:require [clojure.string :as str]))
 
 (defn- make-region
   "A fresh f32 or f64 region of `length` in the host's own flat array type."
@@ -305,3 +306,207 @@
     (do (set-data data-id array) nil)
     (throw (ex-info "this DSP target does not expose data buffers"
                     {:target (:target holder)}))))
+
+;; ---------------------------------------------------------------------------
+;; Reading state by field path (§3.10)
+;; ---------------------------------------------------------------------------
+;;
+;; A test (or a host) wants to ask a compiled process what a state slot holds —
+;; `:voices.vib.phase`, the row counter — and the answer has to mean the same
+;; thing whichever target is behind it. The ABI says both halves of that: `:state`
+;; names every logical slot in arena order with its size, and `:records` says
+;; which of them are records and how wide one record is. The two targets differ
+;; only in where a logical offset lands — the interpreter's one flat array,
+;; the compiled targets' typed arrays through `:state-layout` — and that
+;; difference is decided once, at reader construction.
+
+(defn- abi-of
+  "The ABI of a compiled artifact or of an instance created from one."
+  [holder]
+  (or (:abi holder) (get-in holder [:artifact :abi])))
+
+(defn- path-segments
+  "A state field path as a vector of keywords: `:voices.vib.phase` and
+  `'voices.vib.phase` are the same four-step path."
+  [field]
+  (mapv keyword (str/split (if (keyword? field) (clojure.core/name field) (str field))
+                           #"\.")))
+
+(defn record-offsets
+  "The logical state offset of every named state slot of an artifact or instance.
+
+  Keyed by the full dotted keyword path, so a nested record field keeps its
+  shape: `:voices.vib.phase`, `:player.row`, `:counter`. A logical offset is the
+  interpreter's flat arena index, which the compiled targets map through their
+  `:state-layout`; a record array's field for record `n` is `offset + n`.
+
+  The ABI's `:state` is the arena in logical order and a record's flat leaves sit
+  in it in declaration order (`§3.1`), so an offset is the running sum of the
+  slot sizes before it; the values deliberately do not carry the index the IR
+  had, and recomputing it here keeps the ABI shape its consumers already assert."
+  [holder]
+  (loop [values (:state (abi-of holder))
+         offset 0
+         out {}]
+    (if-let [{:keys [name size]} (first values)]
+      (recur (rest values)
+             (+ (long offset) (long (or size 1)))
+             (assoc out (keyword (str name)) (long offset)))
+      out)))
+
+(defn- state-slot-paths
+  "Per state slot, its path, offset, type and record/array shape.
+
+  `:stride` is the number of elements one record owns of the slot: 1 for a
+  scalar (or a record's scalar field), and the field's own element count for an
+  array field inside a record array, so an element at record `n` is
+  `offset + n * stride + element` (`§3.2`'s struct-of-arrays folding)."
+  [abi]
+  (let [records (into {} (map (fn [record]
+                                [(first (path-segments (:name record))) record]))
+                      (:records abi))]
+    (loop [values (:state abi)
+           offset 0
+           out {}]
+      (if-let [{:keys [name type size]} (first values)]
+        (let [path (path-segments name)
+              record (get records (first path))
+              record-size (long (or (:size record) 1))
+              slot-size (long (or size 1))
+              array? (and record (> record-size 1))
+              stride (if (and array? (> slot-size record-size))
+                       (quot slot-size record-size)
+                       1)]
+          (recur (rest values)
+                 (+ offset slot-size)
+                 (assoc out path {:offset (long offset)
+                                  :type type
+                                  :array? (boolean array?)
+                                  :stride stride})))
+        out))))
+
+#?(:clj
+   (def ^:private object-array-class (class (object-array 0))))
+#?(:clj
+   (def ^:private float-array-class (class (float-array 0))))
+#?(:clj
+   (def ^:private double-array-class (class (double-array 0))))
+
+(defn- flat-reader
+  "The interpreter's state: one array, and a logical offset is its index.
+
+  The arena is an `Object[]` unless every slot is a float, in which case the
+  interpreter uses a primitive `float[]`/`double[]` (`§3.10` fix 1). The array
+  class is read once here so a primitive `aget` is chosen with no reflection and
+  no per-read dispatch."
+  [state]
+  #?(:clj
+     (let [klass (class state)]
+       (cond
+         (= klass object-array-class)
+         (fn [logical] (aget ^objects state (int (long logical))))
+         (= klass float-array-class)
+         (fn [logical] (aget ^floats state (int (long logical))))
+         (= klass double-array-class)
+         (fn [logical] (aget ^doubles state (int (long logical))))
+         :else
+         (throw (ex-info "this DSP target's state is not a readable arena"
+                         {:state state}))))
+     :cljs
+     (fn [logical] (aget state (int logical)))))
+
+#?(:clj
+   (defn- layout-reader
+     "A compiled target's state: one array per storage type, with `:entries`
+  mapping a logical range to its storage array and offset.
+
+  A `:boolean` slot is stored as an int (`§3.10` fix 2), so the reader returns
+  `true`/`false` uniformly; the interpreter already holds booleans. The physical
+  arrays are primitive and hinted, so no read reflects (`§3.10` fix 3)."
+     [layout state]
+     (let [entries (:entries layout)
+           size (inc (long (reduce (fn [highest {:keys [state-index size]}]
+                                     (max highest (+ (long (or state-index 0))
+                                                     (long (or size 1)))))
+                                   0 entries)))
+           is-float (boolean-array size)
+           is-boolean (boolean-array size)
+           physical (long-array size)]
+       (doseq [{:keys [state-index size storage index type]} entries
+               element (range (long (or size 1)))]
+         (let [logical (+ (long (or state-index 0)) (long element))]
+           (aset is-float logical (= :float storage))
+           (aset is-boolean logical (= :boolean type))
+           (aset physical logical (+ (long (or index 0)) (long element)))))
+       (let [floats (:float state)
+             ints (:int state)
+             f64? (= (class floats) double-array-class)
+             read-int (fn [logical]
+                        (let [value (aget ^ints ints (int (aget physical logical)))]
+                          (if (aget is-boolean logical)
+                            (not (zero? value))
+                            value)))]
+         (if f64?
+           (fn [logical]
+             (let [logical (int (long logical))]
+               (if (aget is-float logical)
+                 (aget ^doubles floats (int (aget physical logical)))
+                 (read-int logical))))
+           (fn [logical]
+             (let [logical (int (long logical))]
+               (if (aget is-float logical)
+                 (aget ^floats floats (int (aget physical logical)))
+                 (read-int logical)))))))))
+
+(defn- logical-reader
+  "The one-target difference: a logical offset to its value in `holder`'s state."
+  [holder]
+  #?(:clj
+     (let [layout (:state-layout holder)]
+       (if (and layout (:entries layout))
+         (layout-reader layout (:state holder))
+         (flat-reader (:state holder))))
+     :cljs
+     (flat-reader (:state holder))))
+
+(defn state-reader
+  "A reader for one artifact or instance's state, by field path.
+
+  Returns a function of one, two or three arguments:
+
+    (r :player.row)              ; a scalar state, or a single record's field
+    (r :voices.vib.phase chn)    ; a record array's field (or nested struct field)
+    (r :voices.taps chn elem)    ; an array field inside a record array
+
+  The one-argument form reads element `0`; the two-argument form folds a record
+  index, and the three-argument form an element within that record, exactly as
+  `:records` lays one out (`offset + chn * stride + elem`). Lookup metadata is
+  computed once here, so a read allocates nothing.
+
+  `:interpreter` and `:jvm` artifacts and every instance of them are fully
+  supported. A `:js`/`:wasm` module's state is not a JVM-style arena — a browser
+  reads it through the target's own exports — so those are a page's business."
+  [holder]
+  (let [paths (state-slot-paths (abi-of holder))
+        read (logical-reader holder)
+        slot! (fn [field]
+                (let [path (path-segments field)]
+                  (or (get paths path)
+                      (throw (ex-info "this DSP process has no such state field"
+                                      {:field field
+                                       :path path
+                                       :known (vec (sort (map (fn [segments]
+                                                                (str/join "."
+                                                                          (map name segments)))
+                                                              (keys paths))))})))))]
+    (fn
+      ([field]
+       (read (:offset (slot! field))))
+      ([field index]
+       (let [{:keys [offset stride]} (slot! field)]
+         (read (+ (long offset) (* (long index) (long stride))))))
+      ([field index element]
+       (let [{:keys [offset stride]} (slot! field)]
+         (read (+ (long offset)
+                  (* (long index) (long stride))
+                  (long element))))))))

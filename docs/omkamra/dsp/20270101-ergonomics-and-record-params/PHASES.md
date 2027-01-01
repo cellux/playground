@@ -211,14 +211,19 @@ dependency check that `omkamra.xmp.pack` pulls no compiler dep.
 `malli`/`squint`/`sci`/`omkamra.dsp.compiler`; all four targets read/write the
 kernel's struct-typed `:data`.
 
-## P9 — ABI-neutral state field reader (§3.10)
+## P9 — ABI-neutral state field reader (§3.10) *(done)*
 
 `omkamra.dsp.instance/record-offsets` and `state-reader`, lifted from
 `omkamra.xmp.tests.instance` with primitive arenas, uniform booleans, no
-reflection; XMP tests delegate.
+reflection; `omkamra.xmp.tests.instance` and `kernel_test.clj` delegate.
 
-**Gate:** JVM suite green; zero reflection on JVM; interpreter and JVM
-artifacts/instances covered.
+**Gate (met):** JVM suite green (549/4,096) and the XMP JVM suite green
+(199/3,745); zero reflection warnings with `*warn-on-reflection* true`; the
+interpreter and JVM artifacts *and* instances covered at both precisions;
+`run-all!` green (page 96/96, js 63/63, wasm 66/66). `tests/instance.clj` covers
+all-float and mixed arenas, scalar state, single records, record arrays, nested
+structs inside a record array, array fields, boolean slots, an unknown field,
+and instance independence.
 
 ## P10 — `omkamra.xmp` proving refactor (§3.11)
 

@@ -721,3 +721,55 @@ P4b's `update-field!` — JVM tests compile their IR for JavaScript and Wasm onl
 **Verified state.** `run-all!` green at **544/4,074** (JVM), **96/96** (page),
 **63/63** (js), **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage
 **96, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
+
+---
+
+## 2027-01-01T23:05Z — P9: an ABI-neutral state field reader (§3.10)
+
+After this entry: DSP JVM suite **549 tests / 4,096 assertions / 0 failures**;
+XMP JVM suite **199 / 3,745 / 0**; `run-all!` green (page 96/96, js 63/63, wasm
+66/66, parity 369 cases, 0 gaps, coverage 96, 0 unowned); `clj-kondo` and
+`cljfmt` clean on every touched path; zero reflection warnings when the namespace
+is compiled with `*warn-on-reflection* true`.
+
+- **`omkamra.dsp.instance/record-offsets`** returns `{dotted-keyword-path offset}`
+  for every named state slot. It walks the ABI's `:state`, which names every
+  logical slot in arena order with its size, so an offset is the running sum and
+  a nested record field keeps its shape (`:voices.vib.phase`, `:player.row`,
+  `:counter`). The ABI deliberately does not carry the IR's `:index` (tests pin
+  its shape), so recomputing it here keeps that contract.
+- **`omkamra.dsp.instance/state-reader`** precomputes per-path metadata and the
+  one target difference, then returns a 1/2/3-arity reader: a scalar or a single
+  record's field (element 0), a record array's field (or nested struct field) at
+  a record index, and an array field inside a record array at
+  `offset + index * stride + element` (`§3.2`'s folding). Both are re-exported
+  from `omkamra.dsp`.
+- **The bug fixes the plan names are the implementation.** A primitive
+  interpreter arena (`float[]`/`double[]` when every slot is a float) is detected
+  once at reader construction and read with a hinted `aget`, so no read reflects
+  (fix 1, 3). A `:boolean` slot reads back as a boolean on both targets — the
+  interpreter already holds booleans, a compiled target stores an int, and the
+  reader's layout knows which (fix 2). The `:js`/`:wasm` status is documented:
+  their state is not a JVM-style arena, so a browser reads it through the
+  target's own exports (fix 4).
+- **`omkamra.xmp.tests.instance`** keeps `kernel` and now delegates
+  `record-offsets`/`reader` to `omkamra.dsp.instance`; its private flat/layout
+  readers are gone. `kernel_test.clj`'s two boolean `at` comparisons became
+  `(= (= other x) (at field 0))` / `(= false (at field 0))`.
+- **`tests/instance.clj`** (registered in `harness/suites` and `tests/suite`)
+  covers both targets and both holders, an all-float interpreter arena at `:f32`
+  and `:f64`, a nested struct and an array field inside a record array, scalar
+  state, a boolean slot, an unknown field, and instance independence.
+
+---
+
+## 2027-01-01T23:10Z — Sidequest: the `-stateInt`/`setBuffer` infer warnings
+
+The testbed build's five `:infer-warning`s on the generated JavaScript kernel's
+fields are gone. `omkamra.dsp.kernels.js` and `omkamra.dsp.hosts.browser` now
+reach `state`, `stateInt` and `setBuffer` through `goog.object/get`, the shape
+the rest of the host already uses for a foreign module's properties
+(`gobj/get module "createKernel"`), instead of an un-hinted `.-` access. The
+build reports `0 warnings`; the shared process matrix still passes on JavaScript
+and Wasm (106 cases each at `:f32` and `:f64`), which exercises `read-exported`
+and `read-specials!`.
