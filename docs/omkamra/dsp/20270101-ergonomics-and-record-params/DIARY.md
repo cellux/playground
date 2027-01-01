@@ -486,13 +486,71 @@ structs (`:size` with `:struct`) are likewise left to P7.
 
 ---
 
+## 2027-01-01T20:19Z — P7 (in progress): record/record-array parameters (§3.2)
+
+**Not yet a finished phase.** The feature and its JVM tests are in place and the
+JVM suite is green; the migration and removal stages below are still owed.
+
+After this entry: JVM suite **532 tests / 4,029 assertions / 0 failures / 0
+errors** (the P7 core adds `tests/records.clj`'s 15 tests); `clj-kondo` and
+`cljfmt` clean on every touched path. A full `run-all!` is owed once the browser
+side is exercised.
+
+- **Front end.** `descriptor/normalize-param` accepts `{:name p :struct s}` and
+  `{:name vs :struct [s]}`, canonicalizing to `:struct` + `:array?`; a malformed
+  value (`[]`, `[a b]`) is refused. `capture-function` collects a parameter's
+  `:struct` reference into `:resolution`; `linker/external-dependencies` emits it
+  as a dependency; `linker/resolve-param-structs` resolves it to `:struct-name`
+  and sets `:array?`. `record-at` joins `language-symbols` and
+  `harness/vectors/structural-forms`.
+- **Field access.** `ir/lowering`'s record bindings gained `:state-id`, `:root`,
+  `:path`, `:array?`, and `:single?`; `field-leaf!`/`leaf-load`/`leaf-store`
+  learned a *view*: a record parameter is a view of the entry's own record, with
+  the record index its call-site argument fixed. `fold-index` folds a record and
+  element index into one flat element index, so the backends see exactly what
+  they always did.
+- **Demand-driven specialization.** A `:struct`-parameter definition is held out
+  of the bottom-up `lower-definitions` (it has no standalone IR) and lowered on
+  demand when a call site fixes its views. `lower-record-param-call` parses each
+  record argument into a reference (a symbol, `(record-at arr i)`, `(:sub rec)`,
+  or `(get-field arr i :sub …)`), keys the specialization by `[callee root path
+  index? single?]`, assigns a deterministic `ns/fn$specN` id, and lowers the
+  specialization with the entry's state as its layout (base zero) and one hidden
+  `:int` local per dynamic element index. Distinct call sites that share a view
+  share one callable; distinct roots do not.
+- **`copy-record!`** now takes a record pair (`(copy-record! dst src)`, with
+  either side a view such as `(record-at voices i)`) as well as the two-index
+  array form; both are expanded into per-leaf stores.
+- **The restrictions** the plan pins are enforced: a `:struct`-parameter
+  definition may not declare its own state, may not return a record, and may not
+  call a stateful module; it may be called only from the process entry or another
+  such definition; a passed record's `:struct-name` and array-ness must match the
+  parameter's.
+- New `tests/records.clj` (registered in `harness/suites` and `tests/suite`)
+  covers a single-record parameter, a nested sub-record, a record-array element
+  through a dynamic index, `record-at`, one specialization per view (and two for
+  two roots), both `copy-record!` arities, JavaScript/Wasm lowering, and the six
+  refusals. `tests/memory.clj`'s malformed-`copy-record!` arity message is
+  updated because the form now has two accepted shapes.
+
+**Still owed for P7.** The migration and removal the phase's gate names:
+`tests/sharing.clj`'s six tests and the testbed's sharing checks still use
+`^:process-scoped`; `^:process-scoped` must therefore keep working (it does) until
+`omkamra.xmp` migrates in P10, and only then is the support removed from
+`capture`/`descriptor`/`lowering`/`inline` (including `entry-state-hint`, which
+should point at a `:struct` parameter). Also owed: a browser check that
+*exercises* a record-parameter specialization in the page, and `ir/inline`'s
+inlining of calls inside `:element-index` (`§3.2`), which no current case reaches.
+
+---
+
 ## HANDOFF
 
-**Next:** P7 — `defstruct`-typed record/record-array parameters (§3.2), which
-adds `:struct s` / `:struct [s]` parameters, `record-at`, the two- and four-arg
-`copy-record!`, demand-driven specialization, and replaces `^:process-scoped`.
-P6 is the prerequisite it was waiting on and is done, including constant
-`:init`/`:size` in struct fields.
+**Next:** finish P7 — migrate `tests/sharing.clj` and the testbed's sharing checks
+to `:struct` parameters (zero `^:process-scoped` in `src/omkamra/dsp`), add a
+browser check that runs a record-parameter specialization in the page, and
+`ir/inline`'s `:element-index` inlining. `omkamra.xmp`'s migration and the removal
+of `^:process-scoped` support are P10/P11.
 
 **Then:** P8 — typed `defstruct` views over `:data` regions (§3.9), which is
 where §3.1's `:process :data` struct references are collected.

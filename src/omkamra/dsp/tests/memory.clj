@@ -665,7 +665,7 @@
                         {:entry :process})))
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo
-           #"copy-record! requires a target record and index"
+           #"copy-record! takes a target and source record"
            (dsp/compile (assoc-in definition [:body 0]
                                   '(copy-record! voices 0 voices))
                         {:entry :process}))))))

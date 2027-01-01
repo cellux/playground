@@ -205,7 +205,8 @@
          lower-place-store! reject-constant-store! rebase-slots rebase-records
          record-leaves tuple-param? lower-record-value value-record-binding
          process-buffers process-input? audio-channels-in annotate-buffer-channeling
-         lane-frame-capacity process-diagnostics)
+         lane-frame-capacity process-diagnostics
+         lower* lower-plain-call lower-record-param-call)
 
 (defn- callee-diagnostics
   "The diagnostics of the retained callees, each tagged with its definition.
@@ -1762,22 +1763,22 @@
   (when (= :const (get-in index [:value :op]))
     (get-in index [:value :value])))
 
-(defn- strided-index
-  "Fold a record index and an element index into one flat element index.
+(defn- fold-index
+  "Fold a lowered record index and a lowered element index into one flat element
+  index.
 
   An array of records that owns an array field is laid out strided: record `i`
   owns `stride` slots, so element `k` of record `i` sits at `i * stride + k`.
-  Folding here is what keeps the backends unchanged — a leaf still has one
-  constant base offset and one element index. Both dimensions are checked when
-  they are constant; a dynamic one is the interpreter's development-time check."
-  [form env binding leaf record-index element-index]
+  Folding here keeps the backends unchanged — a leaf still has one constant base
+  offset and one element index. A record parameter's view (`§3.2`) folds the
+  record index the caller's argument selected the same way, so a callee needs no
+  new addressing form. Both dimensions are checked when they are constant; a
+  dynamic one is the interpreter's development-time check."
+  [form binding leaf record-index element-index]
   (let [stride (long (field-element-count true leaf))
         records (long (:size binding))
-        record (lower-index form env record-index)
-        element (lower-index form env element-index)
-        record-value (constant-index record)
-        element-value (constant-index element)
-        statements (vec (concat (:statements record) (:statements element)))]
+        record-value (constant-index record-index)
+        element-value (constant-index element-index)]
     (when (and record-value (or (neg? record-value) (>= record-value records)))
       (fail "DSP record index is outside the declared range"
             {:form form :state (:name binding) :record-index record-value
@@ -1786,7 +1787,7 @@
       (fail "DSP array index is outside the declared range"
             {:form form :state (:name binding) :element-index element-value
              :size stride}))
-    (fragment statements
+    (fragment (vec (concat (:statements record-index) (:statements element-index)))
               (if (and record-value element-value)
                 ;; A fully constant access stays constant, so the host sees an
                 ;; index and the access never reports a dynamic diagnostic.
@@ -1794,10 +1795,10 @@
                  :value (+ (* record-value stride) element-value)}
                 {:op :binary :operator :+
                  :left {:op :binary :operator :*
-                        :left (:value record)
+                        :left (:value record-index)
                         :right {:op :const :type :int :value stride}
                         :type :int}
-                 :right (:value element)
+                 :right (:value element-index)
                  :type :int}))))
 
 (defn- field-leaf!
@@ -1807,26 +1808,41 @@
   record owning an array field the element index is the flat index and no element
   index is an array place (see `leaf-array-ref`); for an array of records the
   record index selects the record, and an array field takes both indices, folded
-  by `strided-index`. Returns `{:leaf ... :index ...}`, or `{:place? true}` for an
-  array place."
+  by `fold-index`.
+
+  A record/record-array parameter (`§3.2`) is a *view* of the entry's own record:
+  `:single?` says it names one record, so no explicit record index is accepted and
+  the record index is the view's own `:index` — the element the caller's argument
+  selected. `:array?` still comes from the root, so a view of an array element
+  addresses the same strided leaves the entry does. Returns `{:leaf ... :index
+  ...}`, or `{:place? true}` for an array place."
   [form env binding parsed]
   (let [path (:path parsed)
         leaf (get (:leaf-index binding) path)]
     (when-not leaf
       (fail "DSP field path does not exist in the record"
             {:form form :state (:name binding) :path path}))
-    (let [record-array? (> (or (:size binding) 1) 1)
+    (let [record-array? (boolean (:array? binding))
+          single? (boolean (:single? binding))
           array-field? (> (field-element-count record-array? leaf) 1)
-          record-index (:record-index parsed)
-          element-index (:element-index parsed)]
-      (when (and (not record-array?) record-index)
+          explicit-record-index (:record-index parsed)
+          element-index (:element-index parsed)
+          record-index (cond
+                         single? (:index binding)
+                         (and record-array? explicit-record-index)
+                         (lower-index form env explicit-record-index)
+                         :else nil)]
+      (when (and single? explicit-record-index)
+        (fail "a record parameter is a single record, not an array"
+              {:form form :state (:name binding) :path path}))
+      (when (and (not record-array?) explicit-record-index)
         (fail "a scalar record has no record index"
+              {:form form :state (:name binding) :path path}))
+      (when (and record-array? (not single?) (nil? explicit-record-index))
+        (fail "a record array's field needs a record index"
               {:form form :state (:name binding) :path path}))
       (when (and element-index (not array-field?))
         (fail "scalar field access does not take an element index"
-              {:form form :state (:name binding) :path path}))
-      (when (and record-array? (nil? record-index))
-        (fail "a record array's field needs a record index"
               {:form form :state (:name binding) :path path}))
       (when (and record-array? array-field? (nil? element-index))
         (fail "a record array's array field needs an element index"
@@ -1834,8 +1850,9 @@
       (cond
         ;; An array of records owning an array field: both indices, folded.
         (and record-array? array-field?)
-        {:leaf leaf :index (strided-index form env binding leaf
-                                          record-index element-index)}
+        {:leaf leaf
+         :index (fold-index form binding leaf record-index
+                            (lower-index form env element-index))}
 
         ;; A scalar record owning an array field: no element index is the whole
         ;; field as a place.
@@ -1846,7 +1863,7 @@
 
         ;; An array of records with a scalar field: the record index is flat.
         record-array?
-        {:leaf leaf :index (lower-index form env record-index)}
+        {:leaf leaf :index record-index}
 
         ;; A scalar field: there is no index to speak of.
         :else {:leaf leaf}))))
@@ -1856,7 +1873,7 @@
   [binding {:keys [leaf index]}]
   (fragment (:statements index)
             {:op :state-load
-             :state-id (:name binding)
+             :state-id (or (:state-id binding) (:name binding))
              :index (:offset leaf)
              :element-index (:value index)
              :size (:size leaf)
@@ -1869,7 +1886,7 @@
   (void-fragment
    (concat (:statements index) (:statements value)
            [{:op :state-store
-             :state-id (:name binding)
+             :state-id (or (:state-id binding) (:name binding))
              :index (:offset leaf)
              :element-index (:value index)
              :size (:size leaf)
@@ -1881,9 +1898,306 @@
   "An `:array-ref` place for a record's array field."
   [binding leaf]
   {:op :array-ref :type :array :region :state
-   :state-id (:name binding)
+   :state-id (or (:state-id binding) (:name binding))
    :base (:offset leaf) :element (:type leaf) :size (:size leaf)
    :constant (boolean (:constant binding))})
+
+;; ---------------------------------------------------------------------------
+;; Record/record-array parameters (§3.2)
+;; ---------------------------------------------------------------------------
+
+(defn- struct-name-at
+  "The struct name a record binding's relative `path` names, or nil.
+
+  The binding's own struct for the empty path, and a nested sub-record's
+  otherwise (`§3.1`)."
+  [binding path]
+  (if (seq path)
+    (get (:sub-records binding) (vec path))
+    (:struct-name binding)))
+
+(defn- repath-record-binding
+  "The view of `binding` restricted to the sub-record `path`.
+
+  `binding` is an entry record binding whose leaves carry arena-relative offsets;
+  the view re-paths the leaves and sub-records under `path` so a callee reads
+  `(:field p)` where the entry reads `(:field root)` (`§3.2`)."
+  [form binding path]
+  (if (empty? path)
+    binding
+    (let [n (count path)
+          under? (fn [leaf-path]
+                   (and (>= (count leaf-path) n)
+                        (= path (subvec (vec leaf-path) 0 n))))
+          leaves (into []
+                       (keep (fn [leaf]
+                               (when (under? (:path leaf))
+                                 (assoc leaf :path (subvec (vec (:path leaf)) n)))))
+                       (:leaves binding))
+          sub-records (into {}
+                            (keep (fn [[sub-path struct-name]]
+                                    (let [sub-path (vec sub-path)]
+                                      (when (and (> (count sub-path) n)
+                                                 (= path (subvec sub-path 0 n)))
+                                        [(subvec sub-path n) struct-name]))))
+                            (:sub-records binding))]
+      (when (empty? leaves)
+        (fail "DSP record reference names a missing sub-record"
+              {:form form :state (:name binding) :path (vec path)}))
+      (assoc binding
+             :path (vec path)
+             :leaves leaves
+             :leaf-index (into {} (map (fn [leaf] [(:path leaf) leaf])) leaves)
+             :sub-records sub-records
+             :struct-name (struct-name-at binding path)))))
+
+(defn- record-param-binding
+  "The binding a record/record-array parameter sees.
+
+  `entry-binding` is the entry record the view is founded on, `path` the
+  sub-record within it, `single?` whether the parameter names one record (not an
+  array), and `index` the lowered record index a single record selected out of an
+  array carries."
+  [form entry-binding path single? index]
+  (let [view (repath-record-binding form entry-binding path)]
+    (assoc view
+           :single? (boolean single?)
+           :index index)))
+
+(defn- record-binding-source
+  [form env name]
+  (let [binding (get-in env [:bindings name])]
+    (when-not (= :record (:kind binding))
+      (let [hint (entry-state-hint env name)]
+        (fail (if hint
+                (str "DSP record argument requires a declared record: " hint)
+                (str "DSP record argument requires a declared record or"
+                     " record-array parameter"))
+              (cond-> {:form form :name name}
+                hint (assoc :entry-state name)))))
+    binding))
+
+(defn- append-record-selectors
+  "Extend a parsed record reference with sub-record `selectors`.
+
+  `record-index`, when present, is the record index an array element is selected
+  by; the base may itself be one (a nested projection of an element)."
+  [form base selectors record-index]
+  (let [source (:source base)
+        already-single? (:single? base)
+        index (or record-index (:index base))]
+    (when (and (seq selectors) (not already-single?) (nil? record-index))
+      (fail (str "DSP record argument selects a sub-record of a record array"
+                 " without a record index")
+            {:form form :state (:name source)}))
+    (when (and record-index (not (:array? source)))
+      (fail "DSP record argument supplies a record index for a scalar record"
+            {:form form :state (:name source)}))
+    {:source source
+     :selectors (into (vec (:selectors base)) selectors)
+     :index index
+     :single? true}))
+
+(defn- record-reference
+  "Parse an argument form as a reference to a record, sub-record, or one element
+  of a record array (`§3.2`).
+
+  Returns `{:source <binding> :selectors [keywords relative to source] :index
+  <fragment or nil> :single? bool}`. The root, full path, and struct name are
+  derived from it for the specialization key and the type check."
+  [form env]
+  (cond
+    (symbol? form)
+    (let [binding (record-binding-source form env form)]
+      {:source binding :selectors []
+       ;; A record-parameter view carries the element index its call site fixed;
+       ;; a plain entry record has none.
+       :index (:index binding)
+       :single? (boolean (:single? binding))})
+
+    (and (seq? form) (= 'record-at (first form)))
+    (let [[_ arr idx & extra] form]
+      (when (or (nil? arr) (nil? idx) extra)
+        (fail "DSP record-at requires a record array and one index" {:form form}))
+      (let [binding (record-binding-source form env arr)]
+        (when-not (and (:array? binding) (not (:single? binding)))
+          (fail "DSP record-at requires a record array" {:form form :name arr}))
+        {:source binding :selectors []
+         :index (lower-index form env idx) :single? true}))
+
+    (and (seq? form) (= 'get-field (first form)))
+    (let [[_ source & selectors] form
+          base (record-reference source env)
+          selectors (vec selectors)
+          [record-index selectors]
+          (if (and (seq selectors) (not (keyword? (first selectors))))
+            [(lower-index form env (first selectors)) (vec (rest selectors))]
+            [nil selectors])]
+      (when-not (every? keyword? selectors)
+        (fail "DSP record argument get-field takes only field names"
+              {:form form :selectors selectors}))
+      (append-record-selectors form base selectors record-index))
+
+    (and (seq? form) (= 2 (count form)) (keyword? (first form)))
+    (append-record-selectors form (record-reference (second form) env)
+                             [(first form)] nil)
+
+    (and (seq? form) (= 2 (count form))
+         (symbol? (first form)) (keyword? (second form)))
+    (append-record-selectors form (record-reference (first form) env)
+                             [(second form)] nil)
+
+    :else
+    (fail (str "DSP record argument names a record, a sub-record, or one element"
+               " of a record array")
+          {:form form})))
+
+(defn- record-reference-path
+  [reference]
+  (into (vec (:path (:source reference))) (:selectors reference)))
+
+(defn- record-reference-struct-name
+  [reference]
+  (struct-name-at (:source reference) (:selectors reference)))
+
+(defn- record-reference-root
+  [reference]
+  (:root (:source reference)))
+
+(defn- check-record-argument!
+  "Refuse a record argument whose struct or array-ness does not match the
+  parameter it is passed to."
+  [form param reference]
+  (let [expected (:struct-name param)
+        actual (record-reference-struct-name reference)]
+    (when-not (= expected actual)
+      (fail "DSP record argument's struct does not match the parameter's"
+            {:form form :parameter (:name param)
+             :expected expected :actual actual}))
+    (when-not (= (boolean (:array? param)) (not (boolean (:single? reference))))
+      (fail (if (:array? param)
+              "DSP record parameter expects an array of records"
+              "DSP record parameter expects a single record")
+            {:form form :parameter (:name param)}))))
+
+(defn- record-param-signature
+  "The canonical specialization key of a call to a record-parameter callee.
+
+  Every record parameter is described by its root entry record, the sub-record
+  path within it, whether it carries a dynamic element index, and whether it is
+  an array — the facts that decide the callee's bindings. Two call sites whose
+  descriptions agree share one specialization (`§3.2`)."
+  [function-id declared references]
+  [function-id
+   (mapv (fn [param reference]
+           (when (:struct param)
+             [(record-reference-root reference)
+              (record-reference-path reference)
+              (some? (:index reference))
+              (boolean (:single? reference))]))
+         declared references)])
+
+(defn- hoist-arguments
+  "Hoist every computed argument into a fresh local, so a call passes locals and a
+  side-effecting argument is evaluated once."
+  [env arguments]
+  (reduce (fn [[statements values] arg]
+            (if (contains? #{:local :const} (:op arg))
+              [statements (conj values arg)]
+              (let [local (fresh-local! env "argument" (:type arg))]
+                [(conj statements
+                       {:op :declare :name (:name local) :type (:type local)
+                        :init arg})
+                 (conj values {:op :local :name (:name local) :type (:type local)})])))
+          [[] []]
+          arguments))
+
+(defn- emit-record-param-call
+  [env declared references scalar-args spec-id return-type]
+  (let [index-args (into []
+                         (keep (fn [[param reference]]
+                                 (when (and (:struct param) (some? (:index reference)))
+                                   (:index reference))))
+                         (map vector declared references))
+        [index-statements index-values] (hoist-arguments env (mapv :value index-args))
+        [scalar-statements scalar-values] (hoist-arguments env (mapv :value scalar-args))
+        callee-effects (get-in @(:record-spec-irs env) [spec-id :effects] #{})
+        call {:op :call
+              :function-id spec-id
+              :args (into (vec scalar-values) (vec index-values))
+              :type (if (= :void return-type) :void return-type)
+              :state-base 0
+              ;; A record-param specialization addresses the entry's state at
+              ;; absolute indices; inlining would rebase them by D19, so it is
+              ;; never copied into its call sites.
+              :inline false
+              :effects (into #{:call} callee-effects)}]
+    (if (= :void return-type)
+      (void-fragment (vec (concat scalar-statements index-statements
+                                  [{:op :expression :value (assoc call :type :void)}])))
+      (fragment (vec (concat scalar-statements index-statements))
+                call))))
+
+(defn- lower-record-param-call
+  "Lower a call to a record-parameter callee: derive or reuse its specialization,
+  then emit the call with the scalar arguments and any hidden element indices."
+  [form env function-id declared arg-forms signature]
+  (when-not (or (:entry? env) (:record-param? env))
+    (fail (str "a record-parameter definition can only be called from the process"
+               " entry or another record-parameter definition")
+          {:form form :function-id function-id}))
+  (when (some tuple-param? (remove :struct declared))
+    (fail "a record-parameter definition cannot also take tuple parameters"
+          {:form form :function-id function-id}))
+  (let [references (mapv (fn [param arg]
+                           (when (:struct param) (record-reference arg env)))
+                         declared arg-forms)
+        _ (doseq [[param reference] (map vector declared references)
+                  :when (:struct param)]
+            (check-record-argument! form param reference))
+        scalar-args (into []
+                          (keep (fn [[param arg]]
+                                  (when-not (:struct param) (lower-value arg env))))
+                          (map vector declared arg-forms))
+        key (record-param-signature function-id declared references)
+        return-type (:return-type signature)
+        specs (:record-specs env)]
+    (if-let [spec-id (get @specs key)]
+      (emit-record-param-call env declared references scalar-args spec-id
+                              return-type)
+      (let [n (:next @(:record-spec-counter env))
+            spec-id (symbol (str function-id "$spec" n))
+            views (mapv (fn [param reference]
+                          (when (:struct param)
+                            {:root (record-reference-root reference)
+                             :path (record-reference-path reference)
+                             :single? (boolean (:single? reference))
+                             :index? (some? (:index reference))
+                             :struct-name (record-reference-struct-name reference)}))
+                        declared references)
+            definition (get (:record-definitions env) function-id)]
+        (when-not (map? definition)
+          (fail "DSP record-parameter callee is not in the compilation unit"
+                {:form form :function-id function-id}))
+        (swap! (:record-spec-counter env) update :next inc)
+        (swap! specs assoc key spec-id)
+        (let [ir (lower* definition
+                         {:functions (:functions env)
+                          :definition-id spec-id
+                          :options (:options env)
+                          :modules (:modules env)
+                          :out-slots? false
+                          :data (:data-descriptors env)
+                          :shared-state (:shared-state env)
+                          :record-views views
+                          :record-spec-id spec-id
+                          :record-definitions (:record-definitions env)
+                          :record-specs specs
+                          :record-spec-irs (:record-spec-irs env)
+                          :record-spec-counter (:record-spec-counter env)})]
+          (swap! (:record-spec-irs env) assoc spec-id ir)
+          (emit-record-param-call env declared references scalar-args spec-id
+                                  return-type))))))
 
 (defn- lower-field
   [form env]
@@ -2029,7 +2343,84 @@
                    :init (:value load)}]
                  (:statements (leaf-store binding resolved call))))))))
 
-(defn- lower-copy-record!
+(defn- reference-view-binding
+  "The binding a parsed record reference names, with its fixed element index."
+  [reference]
+  (let [view (repath-record-binding nil (:source reference) (:selectors reference))]
+    (if (:single? reference)
+      (assoc view :single? true :index (:index reference))
+      view)))
+
+(defn- hoist-view-index
+  "Bind a record view's element index to a local, so a copy evaluates it once.
+
+  Returns `[binding statements]`: the binding whose `:index` is the local, and
+  the declaration that computes it."
+  [env binding]
+  (if-let [index (:index binding)]
+    (let [local (fresh-local! env "copy-record-index" :int)]
+      [(assoc binding :index {:statements []
+                              :value {:op :local :name (:name local) :type :int}})
+       (conj (vec (:statements index))
+             {:op :declare :name (:name local) :type :int :init (:value index)})])
+    [binding []]))
+
+(defn- copy-leaf-store-statements
+  "The stores that copy one leaf, and every element of an array leaf, from
+  `source-binding` to `target-binding`.
+
+  Both bindings are views, so each side's own element index is already folded
+  into its `field-leaf!` resolution."
+  [form env target-binding source-binding record-array? leaf]
+  (let [path (:path leaf)
+        elements (field-element-count record-array? leaf)]
+    (mapcat (fn [element]
+              (let [parsed (cond-> {:path path}
+                             (> elements 1) (assoc :element-index element))
+                    target-leaf (field-leaf! form env target-binding parsed)
+                    source-leaf (field-leaf! form env source-binding parsed)
+                    source-load (leaf-load source-binding source-leaf)]
+                (:statements (leaf-store target-binding target-leaf source-load))))
+            (range (max 1 elements)))))
+
+(defn- lower-copy-record-pair!
+  "`(copy-record! dst src)` — assign one whole record to another (`§3.2`).
+
+  Both sides name a single record: an entry record, a record parameter, or an
+  element of an array via `record-at` or a nested sub-record. The stores are
+  built directly against the two views, so a view's dynamic element index is
+  bound to a local once and not once per field."
+  [form env target source]
+  (let [target-ref (record-reference target env)
+        source-ref (record-reference source env)]
+    (doseq [[label reference] [["target" target-ref] ["source" source-ref]]]
+      (when-not (:single? reference)
+        (fail (str "copy-record! requires a single-record " label
+                   "; use the four-argument form for a record array")
+              {:form form})))
+    (let [target-binding (reference-view-binding target-ref)
+          source-binding (reference-view-binding source-ref)]
+      (when-not (= (mapv :path (:leaves target-binding))
+                   (mapv :path (:leaves source-binding)))
+        (fail "copy-record! requires two records with the same fields"
+              {:form form
+               :target (mapv :path (:leaves target-binding))
+               :source (mapv :path (:leaves source-binding))}))
+      (doseq [binding [target-binding source-binding]]
+        (reject-constant-store! form binding))
+      (let [[target-binding target-statements] (hoist-view-index env target-binding)
+            [source-binding source-statements] (hoist-view-index env source-binding)
+            record-array? (boolean (:array? target-binding))
+            stores (vec (mapcat #(copy-leaf-store-statements
+                                  form env target-binding source-binding
+                                  record-array? %)
+                                (:leaves target-binding)))]
+        (when-not (seq stores)
+          (fail "copy-record! requires a record with fields"
+                {:form form :state (:name target-binding)}))
+        (void-fragment (vec (concat source-statements target-statements stores)))))))
+
+(defn- lower-copy-record-array!
   "Assign one record of a record array to another index of one: the language's
   aggregate assignment.
 
@@ -2050,13 +2441,8 @@
   of the ordinary `set-field!` check. The two indices are bound to locals first,
   so an index expression — which may itself store — is evaluated once and not
   once per field."
-  [form env]
-  (let [[_ target target-index source source-index & extra] form]
-    (when (or (nil? target) (nil? target-index) (nil? source) (nil? source-index)
-              extra)
-      (fail (str "copy-record! requires a target record and index, "
-                 "and a source record and index")
-            {:form form}))
+  [form env target target-index source source-index]
+  (let [_ nil]
     (doseq [name [target source]
             :when (value-record-binding env name)]
       (fail "DSP record values are immutable" {:form form :record name}))
@@ -2089,6 +2475,19 @@
                            (list* 'do stores))
                      env)))))
 
+(defn- lower-copy-record!
+  "The language's aggregate assignment (`§3.2`): a record pair, or two
+  record-array indices."
+  [form env]
+  (let [args (vec (rest form))]
+    (case (count args)
+      2 (lower-copy-record-pair! form env (nth args 0) (nth args 1))
+      4 (lower-copy-record-array! form env (nth args 0) (nth args 1)
+                                  (nth args 2) (nth args 3))
+      (fail (str "copy-record! takes a target and source record, or a target"
+                 " and source record with an index")
+            {:form form}))))
+
 (defn- lower-field-read
   "Clojure-style field read for `(:field record)` and `(record :field)`."
   [form env record-name path]
@@ -2117,6 +2516,26 @@
       (leaf-store binding resolved value))))
 
 (defn- lower-call
+  "Lower a resolved call: a record-parameter call takes the specialization path,
+  everything else the ordinary one (`§3.2`)."
+  [form env]
+  (let [[_ function-id & arg-forms] form
+        signature (get-in env [:functions function-id])
+        declared (when signature (:declared signature))]
+    (when-not (symbol? function-id)
+      (fail "DSP call requires a resolved function ID" {:form form}))
+    (when-not signature
+      (fail "DSP call refers to an unknown linked function"
+            {:form form :function-id function-id}))
+    (when-not (= (count declared) (count arg-forms))
+      (fail "DSP call has the wrong number of arguments"
+            {:form form :function-id function-id
+             :expected (count declared) :actual (count arg-forms)}))
+    (if (some :struct declared)
+      (lower-record-param-call form env function-id declared arg-forms signature)
+      (lower-plain-call form env))))
+
+(defn- lower-plain-call
   [form env]
   (let [[_ function-id & arg-forms] form
         signature (get-in env [:functions function-id])
@@ -2192,6 +2611,15 @@
               (fail (str "a process-scoped definition can only be called from the"
                          " process entry or another process-scoped definition")
                     {:form form :function-id function-id}))
+          ;; A record-parameter callee addresses the entry's state at base zero,
+          ;; so a callee of its own with a private partition would be rebased to
+          ;; base zero too — writing the entry's own slots. Only stateless helpers
+          ;; and other record-parameter callees may be called (`§3.2`).
+          _ (when (and (:record-param? env) (not process-scoped?)
+                       (pos? (or (:state-size callee) 0)))
+              (fail "a record-parameter definition cannot call a stateful module"
+                    {:form form :function-id function-id
+                     :state-size (:state-size callee)}))
           partition-size (if process-scoped? 0 (or (:state-size callee) 0))
             ;; Every call site owns a partition, even when its callee has no state:
             ;; the partition *is* the site's identity — the slot a fused host
@@ -2470,6 +2898,14 @@
   (let [type (:type param)]
     (and (map? type) (= :tuple (:type type)))))
 
+(defn- record-param-definition?
+  "True when a definition takes a record/record-array parameter (`§3.2`).
+
+  Such a definition has no standalone IR: its record bindings are fixed by a call
+  site, so it is lowered per specialization rather than bottom-up."
+  [definition]
+  (boolean (some :struct (:params definition))))
+
 (defn- tuple-param-leaves
   "The lane leaves of a tuple-typed parameter, each naming the flattened ABI
   parameter it is passed as."
@@ -2601,6 +3037,15 @@
         binding (cond-> {:name (:name state)
                          :kind :record
                          :size n
+                         ;; The arena slot a field access addresses, and the root
+                         ;; record a record-parameter view is derived from
+                         ;; (`§3.2`). An ordinary record is its own root at the
+                         ;; empty path.
+                         :state-id (:name state)
+                         :root (:name state)
+                         :path []
+                         :array? (> n 1)
+                         :single? (= n 1)
                          :leaves leaf-list
                          :leaf-index leaf-index}
                   (seq sub-records) (assoc :sub-records sub-records)
@@ -2948,15 +3393,22 @@
   argument, so no lane context travels."
   ([definition] (lower* definition {}))
   ([definition {:keys [functions definition-id options modules out-slots? data
-                       shared-state]}]
+                       shared-state record-views record-spec-id record-definitions
+                       record-specs record-spec-irs record-spec-counter]}]
    (normalized-definition! definition)
    (let [return-type (:return-type definition)
          record-return (:return-record definition)
          ;; A process-scoped callee (Ext 3) addresses the entry process's own
          ;; state, so it has no state of its own and is called with base zero.
          process-scoped? (boolean (:process-scoped definition))
-         _ (when (and process-scoped? (not (:slots shared-state)))
-             (fail "a process-scoped definition needs a process entry to share state with"
+         ;; A record-parameter specialization (`§3.2`) borrows the entry's state
+         ;; the same way, but its record parameters are bound to the views the
+         ;; call site's arguments selected (and any hidden element indices are
+         ;; its own leading locals).
+         record-param? (boolean (some :struct (:params definition)))
+         _ (when (and (or process-scoped? record-param?) (not (:slots shared-state)))
+             (fail (str "a " (if record-param? "record-parameter" "process-scoped")
+                        " definition needs a process entry to share state with")
                    {:name (:name definition)}))
          stateful? (boolean (seq (:state definition)))
          ;; A record/tuple return in a process artifact writes its lanes into
@@ -3014,13 +3466,18 @@
          expanded (expand-state (into (effective-state definition)
                                       (concat region-states out-states)))
          states (:slots expanded)
-         _ (when process-scoped?
+         _ (when (or process-scoped? record-param?)
              (when (seq states)
-               (fail (str "a process-scoped definition cannot declare its own"
-                          " state or specials")
+               (fail (str (if record-param?
+                            "a record-parameter definition"
+                            "a process-scoped definition")
+                          " cannot declare its own state or specials")
                      {:name (:name definition) :state (mapv :name states)}))
              (when record-return
-               (fail "a process-scoped definition must return a scalar, not a record"
+               (fail (str (if record-param?
+                            "a record-parameter definition"
+                            "a process-scoped definition")
+                          " must return a scalar, not a record")
                      {:name (:name definition)})))
          out-slot-ir (when out-slot?
                        (let [slot-by-name (into {} (map (juxt :name identity)) states)]
@@ -3049,11 +3506,50 @@
                     ;; without a private copy, because the host uploads one
                     ;; region in the ABI's data layout.
                     :data (into {} (map (juxt :name identity)) (or data []))
-                    :process-scoped? process-scoped?)
+                    :data-descriptors data
+                    :shared-state shared-state
+                    :process-scoped? process-scoped?
+                    :record-param? record-param?
+                    :record-definitions record-definitions
+                    :record-specs record-specs
+                    :record-spec-irs record-spec-irs
+                    :record-spec-counter record-spec-counter
+                    :record-spec-id record-spec-id)
          ;; A process-scoped callee sees the entry's state names (Ext 3); its own
          ;; parameters and bindings win a name clash.
          env (cond-> env
                process-scoped? (update :bindings merge (:bindings shared-state)))
+         ;; A record-parameter specialization instead binds each record parameter
+         ;; to the view of the entry's record its call-site argument selected, and
+         ;; hoists a leading local for each dynamic element index (`§3.2`). It may
+         ;; not see the entry's other state names, so only the views are added.
+         hidden-params (atom [])
+         record-bindings
+         (when record-param?
+           (into {}
+                 (keep (fn [[parameter view]]
+                         (when (:struct parameter)
+                           (let [entry-binding (get (:bindings shared-state)
+                                                    (:root view))]
+                             (when-not entry-binding
+                               (fail "DSP record parameter names an unknown entry record"
+                                     {:name (:name definition) :root (:root view)}))
+                             (let [index (when (:index? view)
+                                           (let [local (fresh-local!
+                                                        env 'record-index :int)]
+                                             (swap! hidden-params conj
+                                                    {:name (:name local) :type :int})
+                                             {:statements []
+                                              :value {:op :local
+                                                      :name (:name local)
+                                                      :type :int}}))]
+                               [(:name parameter)
+                                (record-param-binding definition entry-binding
+                                                      (:path view) (:single? view)
+                                                      index)])))))
+                 (map vector (:params definition) record-views)))
+         env (cond-> env
+               record-param? (update :bindings merge record-bindings))
          ;; A callee that is *not* process-scoped cannot see the entry's state,
          ;; and a body that names it anyway is almost always a definition that
          ;; meant to borrow it and forgot to say so. Keep the entry's bindings
@@ -3190,11 +3686,18 @@
                  transitions
                  out-stores
                  (when return-value [{:op :return :value return-value}]))))
+         shared-state? (boolean (or process-scoped? record-param?))
          ir {:op :function
              :name (:name definition)
              :id (or definition-id (:name definition))
-             ;; A tuple parameter's ABI is its flattened lanes (N6).
-             :params (flat-params (:params definition))
+             ;; A tuple parameter's ABI is its flattened lanes (N6). A record
+             ;; parameter is not passed at all: its binding is compile-time, so
+             ;; the ABI is the scalar parameters plus one hidden `:int` per
+             ;; dynamic element index (`§3.2`).
+             :params (if record-param?
+                       (vec (concat (flat-params (remove :struct (:params definition)))
+                                    @hidden-params))
+                       (flat-params (:params definition)))
              :return-type return-type
              :return-record record-return
              ;; The caller-owned state slots a record/tuple return writes into
@@ -3206,9 +3709,9 @@
              :locals @(:locals env)
              ;; The arena is this module's own slots followed by one partition
              ;; per call site, all relative to this module's base — except for a
-             ;; process-scoped callee (Ext 3), whose layout *is* the entry's own
-             ;; state and whose call site passes base zero.
-             :state (if process-scoped?
+             ;; process-scoped or record-parameter callee (`§3.2`), whose layout
+             ;; *is* the entry's own state and whose call site passes base zero.
+             :state (if shared-state?
                       (mapv #(select-keys % [:name :type :size :init :index
                                              :constant :special :special-bit
                                              :telemetry])
@@ -3218,10 +3721,14 @@
                                                    :special-bit :telemetry])
                                   states)
                             @(:state-more env)))
-             :state-size (if process-scoped?
+             :state-size (if shared-state?
                            (state-total (:slots shared-state))
                            @(:call-offset env))
              :process-scoped process-scoped?
+             ;; A record-parameter specialization addresses the entry's state at
+             ;; absolute indices, so it is never inlined (D47); this marks it for
+             ;; the inlining guard the way `:process-scoped` does.
+             :record-scoped record-param?
              :call-partitions (vec @(:call-partitions env))
              :special-mask (special-mask definition)
              :special-count (count (special-bits definition))
@@ -3265,7 +3772,10 @@
                            :data data
                            :shared-state shared-state})))
           (array-map)
-          order))
+          ;; A record-parameter definition (`§3.2`) is lowered per specialization,
+          ;; not bottom-up: its record bindings only exist once a call site's
+          ;; arguments fix them.
+          (remove #(record-param-definition? (get definitions %)) order)))
 
 (defn lower-unit
   "Lower every descriptor in a linked compilation unit."
@@ -3879,6 +4389,11 @@
          modules (lower-definitions definitions (remove #(= entry-id %) order)
                                     (dissoc options :control-bindings) nil true data
                                     shared-state)
+         ;; The record-parameter specializations (`§3.2`) discovered while lowering
+         ;; the entry and one another, keyed by their call-site signature.
+         record-specs (atom {})
+         record-spec-irs (atom {})
+         record-spec-counter (atom {:next 0})
          buffers (process-buffers definition input-channels output-channels
                                   {:lanes (seq lanes) :shared (seq shared)})
          ;; A buffer is subscripted by channel only when it is per-channel.
@@ -3895,8 +4410,15 @@
                                  (into {} (map (juxt :id identity) buffers))
                                  modules)
                     :data (into {} (map (juxt :name identity)) data)
+                    :data-descriptors data
+                    :shared-state shared-state
+                    :record-definitions definitions
+                    :record-specs record-specs
+                    :record-spec-irs record-spec-irs
+                    :record-spec-counter record-spec-counter
                     :block? block?
-                    ;; Only the entry may call a process-scoped callee (Ext 3).
+                    ;; Only the entry (or another record-parameter callee) may
+                    ;; call a process-scoped or record-parameter callee.
                     :entry? true)
          _ (reset! (:call-offset env) (state-total states))
          _ (reset! (:records-more env) (vec (:records expanded)))
@@ -4042,7 +4564,7 @@
              :lifecycle (merge {:init true :reset true}
                                (get-in definition [:process :lifecycle]))
              :options (or options {})
-             :definitions modules
+             :definitions (into modules @record-spec-irs)
              :entry-id entry-id
              :graph (:graph unit)
              :frame-body frame-body}]

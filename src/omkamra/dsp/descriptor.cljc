@@ -119,7 +119,14 @@
    symbol?
    [:map {:closed true}
     [:name Name]
-    [:type {:optional true} [:or ValueType TupleTypeSource]]]])
+    [:type {:optional true} [:or ValueType TupleTypeSource]]
+    ;; A record/record-array parameter (`§3.2`): `:struct s` is one record of
+    ;; struct `s`, `:struct [s]` an array of them. The linker resolves the
+    ;; reference into `:struct-name` and sets `:array?`; a raw normalize keeps the
+    ;; reference for a front end that normalizes a capture before linking.
+    [:struct {:optional true} :any]
+    [:array? {:optional true} boolean?]
+    [:struct-name {:optional true} symbol?]]])
 
 (def ^:private StateSource
   [:or
@@ -414,12 +421,30 @@
       {:type :tuple :count (:count tuple) :element :float})
     type))
 
+(defn- struct-param-reference
+  "The struct symbol a `:struct` parameter names: `s`, or `[s]` for an array."
+  [value]
+  (cond
+    (symbol? value) value
+    (and (vector? value) (= 1 (count value)) (symbol? (first value)))
+    (first value)
+    :else nil))
+
 (defn- normalize-param
   [param source path]
-  (let [[name type] (if (symbol? param)
-                      [param :float]
-                      [(:name param) (or (:type param) :float)])]
-    {:name name :type (normalize-type type source (conj (vec path) :type))}))
+  (if (and (map? param) (contains? param :struct))
+    (let [reference (struct-param-reference (:struct param))
+          array? (boolean (or (:array? param) (vector? (:struct param))))]
+      (when-not reference
+        (fail (str "DSP :struct parameter must name a struct, or [struct]"
+                   " for an array of them")
+              source (conj (vec path) :struct) {:param param :struct (:struct param)}))
+      (cond-> {:name (:name param) :struct reference :array? array?}
+        (:struct-name param) (assoc :struct-name (:struct-name param))))
+    (let [[name type] (if (symbol? param)
+                        [param :float]
+                        [(:name param) (or (:type param) :float)])]
+      {:name name :type (normalize-type type source (conj (vec path) :type))})))
 
 (defn- normalize-params
   [params source]

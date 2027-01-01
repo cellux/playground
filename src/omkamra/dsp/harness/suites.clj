@@ -70,6 +70,7 @@
     omkamra.dsp.tests.update-field
     omkamra.dsp.tests.constants
     omkamra.dsp.tests.structs
+    omkamra.dsp.tests.records
     omkamra.dsp.tests.macros
     omkamra.dsp.tests.jvm
     omkamra.dsp.tests.js

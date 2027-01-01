@@ -262,6 +262,18 @@
   [param]
   (or (symbol? param) (and (map? param) (symbol? (:name param)))))
 
+(defn struct-reference-symbol
+  "The struct symbol a `:struct` declaration names: `s`, or `[s]` for an array.
+
+  A `dsp/defstruct` field and a record/record-array parameter (`§3.2`) both spell
+  the reference this way, so one reader serves both."
+  [value]
+  (cond
+    (symbol? value) value
+    (and (vector? value) (= 1 (count value)) (symbol? (first value)))
+    (first value)
+    :else nil))
+
 (defn- constant-candidates
   "The value-position symbols a `:state`/`:body` declaration may read as ordinary
   `def` constants: the body, every `:next`, and the `:init`/`:size` fields."
@@ -478,6 +490,7 @@
           ;; namespace into `:dsp/dependencies` constant entries.
            value-symbols (constant-candidates params state expanded)
            struct-references (concat (keep :struct state)
+                                     (keep #(struct-reference-symbol (:struct %)) params)
                                      [(when-not (contains? #{:float :int :boolean :void}
                                                            (:return-type spec))
                                         (:return-type spec))])

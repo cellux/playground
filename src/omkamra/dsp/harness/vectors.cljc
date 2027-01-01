@@ -613,7 +613,7 @@
      buffer-load buffer-store data-load data-store data-length with-buffers nth
      state-load state-store store-special
      array array-load array-store aget aset get-field set-field! update-field!
-     copy-record! int->float dsp/call})
+     copy-record! record-at int->float dsp/call})
 
 ;; ---------------------------------------------------------------------------
 ;; The negative half: what the language must refuse, and what it must say

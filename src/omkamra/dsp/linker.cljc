@@ -27,7 +27,8 @@
            data-load data-store data-length
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
-           get-field set-field! update-field! copy-record! int->float float->int
+           get-field set-field! update-field! copy-record! record-at
+           int->float float->int
            + - * / = not= < <= > >= and or not
            bit-and bit-or bit-xor bit-not
            bit-shift-left bit-shift-right unsigned-bit-shift-right
@@ -696,6 +697,15 @@
                       (field-tree-struct-references (:fields field)))))
           fields))
 
+(defn- struct-declaration-reference
+  "The struct symbol a `:struct` declaration names: `s`, or `[s]` for an array."
+  [value]
+  (cond
+    (symbol? value) value
+    (and (vector? value) (= 1 (count value)) (symbol? (first value)))
+    (first value)
+    :else nil))
+
 (defn- external-function-dependencies
   [definition]
   (let [record-names (state-record-names definition)
@@ -718,6 +728,8 @@
                                                    (keep :next (:state definition)))
                                            lexical))
         struct-refs (concat (keep :struct (:state definition))
+                            (keep #(struct-declaration-reference (:struct %))
+                                  (:params definition))
                             (let [return-type (:return-type definition)]
                               (when-not (or (contains? logical-return-types return-type)
                                             (tuple-return-type? return-type))
@@ -778,14 +790,51 @@
                  :return-type :record
                  :return-record {:struct-name id :fields (:fields resolved)}))))))
 
+(defn- resolve-param-structs
+  "Resolve the `:struct` reference of every record/record-array parameter.
+
+  A parameter keeps its `:struct` spelling (the source reference) and gains the
+  resolved `:struct-name` plus `:array?`, which the call site checks a passed
+  record's own `:struct-name` against (`§3.2`)."
+  [structs resolve-id definition]
+  (if (seq (:params definition))
+    (update
+     definition
+     :params
+     (fn [params]
+       (mapv (fn [param]
+               (if-let [value (:struct param)]
+                 (let [reference (struct-declaration-reference value)]
+                   (when-not reference
+                     (fail (str "DSP :struct parameter must name a struct, or"
+                                " [struct] for an array of them")
+                           (merge (source-data definition [:params] param)
+                                  {:param param :struct value})))
+                   (let [reference (unwrap-reference reference)
+                         id (resolve-symbol-id definition reference)]
+                     (when-not (resolve-struct-var structs resolve-id id)
+                       (fail "DSP :struct parameter refers to a missing struct"
+                             (merge (source-data definition [:params] param)
+                                    {:reference reference :resolved-id id})))
+                     (assoc param
+                            :struct reference
+                            :array? (boolean (or (:array? param)
+                                                 (vector? value)))
+                            :struct-name id)))
+                 param))
+             params)))
+    definition))
+
 (defn- resolve-structs
-  "Inline `:struct <symbol>` state references with the struct's fields.
+  "Inline `:struct <symbol>` state references with the struct's fields, and
+  resolve a record/record-array parameter's `:struct` to its `:struct-name`.
 
   A struct reference resolves through the same captured namespace resolution
   used for calls, so an aliased struct from another namespace resolves
   identically. The struct's fully-qualified id is retained as `:struct-name`."
   [structs resolve-id definition]
-  (let [definition (resolve-return-struct structs resolve-id definition)]
+  (let [definition (resolve-return-struct structs resolve-id definition)
+        definition (resolve-param-structs structs resolve-id definition)]
     (if (seq (:state definition))
       (update
        definition
