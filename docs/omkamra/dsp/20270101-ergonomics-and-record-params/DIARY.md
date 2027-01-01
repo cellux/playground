@@ -593,41 +593,6 @@ at f32.
 
 ---
 
-## HANDOFF
-
-**Next:** P8 — typed `defstruct` views over `:data` regions (§3.9), which is
-where §3.1's `:process :data` struct references are collected. P7 is done; the
-migrated `omkamra.xmp` is P10.
-
-**Then:** P9 — an ABI-neutral state field reader (`omkamra.dsp.instance`), then
-P10 — the `omkamra.xmp` proving refactor, which removes the last
-`^:process-scoped` usage, then P11 — tooling, docs, and the final gate.
-
-**Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
-P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
-derived builtins, and P4b's `update-field!`. Their JVM tests only compile the IR
-for JavaScript and Wasm. P1b's constants, P5's macros, P6's nested structs, and
-P7's record parameters now *have* browser checks (the source,
-reference-instrument, compiler-equivalence, and testbed sharing checks), which is
-the pattern the others can follow.
-
-**Verified state.** `run-all!` green at **533/4,034** (JVM), **94/94** (page),
-**62/62** (js), **65/65** (wasm), **369 cases, 0 gaps** (parity), coverage
-**94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
-
-**Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
-P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
-derived builtins, and P4b's `update-field!`. Their JVM tests only compile the IR
-for JavaScript and Wasm. P1b's constants, P5's macros, and P6's nested structs
-now *have* browser checks (the source, reference-instrument, and
-compiler-equivalence checks), which is the pattern the others can follow.
-
-**Verified state.** `run-all!` green at **517/3,999** (JVM), **94/94** (page),
-**62/62** (js), **65/65** (wasm), **369 cases, 0 gaps** (parity), coverage
-**94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
-
----
-
 ## 2027-01-01T22:05Z — P8a: typed `defstruct` views over `:data` regions (§3.9)
 
 P8 was split into P8a (the compiler feature, this entry), P8b (the browser
@@ -690,40 +655,6 @@ and the `D77` dependency check.
 
 ---
 
-## HANDOFF (after P8b)
-
-**Next:** P8c — the XMP record-index packing (`PHASES.md`). The DSP half is
-done: `data-field`/`data-field-set!` read and write struct-typed `:data` on all
-four targets, and `omkamra.dsp.layout` is the shared shape. What remains is the
-consumer:
-
-- put the shared `:data` layout structs (`header-layout`, `channel-layout`,
-  `instrument-layout`, `subinstrument-layout`, `envelope-layout`, `sample-layout`,
-  `program-layout`, `event-layout`) in `omkamra.xmp.state` (or `pack`), declared
-  with `omkamra.dsp.layout/defstruct` so the packer stays free of the compiler
-  (`D77`, `D4`);
-- switch `pack.cljc`/`scan.cljc` field maths to `layout/field-index`/
-  `region-stride` over those shapes, and convert `:subinstruments`/`:tracks`
-  element offsets to record indices (`header-version` 8 → 9);
-- declare the kernel's struct-typed `:data` regions with `:struct` and read them
-  through `data-field`; this is where §3.1's `:process :data` references are
-  collected.
-- a `D77` check that `omkamra.xmp.pack` pulls no `malli`/`squint`/`sci`/
-  `omkamra.dsp.compiler`.
-
-**Then:** P9 (`omkamra.dsp.instance`), P10 (the `omkamra.xmp` proving refactor),
-P11 (tooling/docs).
-
-**Also owed from before P8a:** browser runtime checks for P1a's unsigned
-literals, P2's control forms, P3's `:void` helpers, P4a's derived builtins, and
-P4b's `update-field!` — JVM tests compile their IR for JavaScript and Wasm only.
-
-**Verified state.** `run-all!` green at **544/4,074** (JVM), **96/96** (page),
-**63/63** (js), **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage
-**96, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
-
----
-
 ## 2027-01-01T23:05Z — P9: an ABI-neutral state field reader (§3.10)
 
 After this entry: DSP JVM suite **549 tests / 4,096 assertions / 0 failures**;
@@ -773,22 +704,6 @@ the rest of the host already uses for a foreign module's properties
 build reports `0 warnings`; the shared process matrix still passes on JavaScript
 and Wasm (106 cases each at `:f32` and `:f64`), which exercises `read-exported`
 and `read-specials!`.
-
----
-
-## HANDOFF (after P9)
-
-**Next:** P8c (the XMP record-index packing), then P10 (the `omkamra.xmp`
-proving refactor), then P11. P8a/P8b/P9 are done, so the remaining order is the
-one in `PHASES.md`. P8c and P10 still share the XMP packer/kernel files; P9
-removed `omkamra.xmp.tests.instance`'s private readers in favour of
-`omkamra.dsp.instance/record-offsets`/`state-reader`, which P10's nested-struct
-key paths (`:voices.vib.phase`) already read correctly.
-
-**Verified state.** `run-all!` green at **549/4,096** (JVM), **96/96** (page),
-**63/63** (js), **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage
-**96, 0 unowned**; the XMP JVM suite green at **199/3,745**; `clj-kondo` and
-`cljfmt` clean on the touched paths; the testbed build reports zero warnings.
 
 ---
 
@@ -845,25 +760,72 @@ refactor), then P11.
 
 ---
 
-## HANDOFF (after P8c)
+## 2027-01-02T00:40Z — Sidequest: the four-target kernel compile, in parallel
 
-**Next:** P10 — the `omkamra.xmp` proving refactor (§3.11). P8 is complete:
-the shared `:data` shapes live in `omkamra.xmp.state`, the packer and kernel read
-them by name, and offsets are record indices. P10 continues from here:
+`kernel_test`'s `the-kernel-compiles-for-every-target` compiled the kernel and
+its `-faithful` variant for all four backends one at a time — eight compiles,
+measured here at ~6–9 s each, ~59 s together, which was most of the suite's wall
+clock. They are independent, so they now run through `pmap` while the `is`
+assertions stay on the calling thread: `clojure.test`'s report counters are
+thread-local, so an assertion on a `pmap` worker would be counted nowhere.
 
-- move the `:state`-side shapes (`player-state`, `lfo-state`, `filter-state`,
-  `voice-state` with nested `lfo-state` sub-records) into `omkamra.xmp.state`
-  beside the `:data` shapes;
-- convert the 146 `^:process-scoped` helpers in `sequencer.cljc`, `mixer.cljc`
-  and `voices.cljc` to `:struct`/`[:struct]` parameters;
-- replace magic numbers, `trunc-div`, flag ops, `if`-chains and duplication per
-  `§3.11`; the `data-field` conversion P8c began is the pattern to extend.
+- Measured on this 8-core host: the eight compiles are **~58.8 s serial** and
+  **~17.5 s parallel**; `(omkamra.xmp.tests/run-jvm)` then completes in **~40 s**
+  (from ~88 s), still **202 tests / 3,764 assertions / 0 failures**.
+- `dsp/compile` is safe to overlap: its only shared state is per-lowering — the
+  deterministic name counter (`omkamra.dsp.names/*counter*`, a dynamic var bound
+  per lowering) and the interpreter's precision `ThreadLocal`. Verified by
+  compiling all eight jobs in parallel and comparing `:ir`/`:abi`/`:source`/
+  `:wat`/`:js-ir`/`:exports`/`:state-layout`/`:partitions` against the sequential
+  artifacts: equal, and no exceptions.
+- **Failure shown (R5).** Adding a bogus target to the list failed two
+  assertions with the caught throwable's message; the list was then restored.
+- That R5 run also exposed a message bug: `(:name definition)` on a **Var** is
+  always nil, so the failure message never named the definition. A small
+  `definition-label` helper now reads the Var's metadata (and still handles an
+  anonymous descriptor), and the message names it.
 
-**Then:** P11 — tooling, docs, the final gate (`.clj-kondo` hooks for
-`omkamra.dsp.layout/defstruct` `:params`/`:process :data`, supersessions,
-`ARCHITECTURE.md`/`xmp/AGENTS.md`).
+This is a test-only change; no `omkamra.dsp` or `omkamra.xmp` player source
+changed, so the browser and DSP gates are unaffected.
 
-**Verified state.** XMP JVM suite green at **202/3,764**; `:omkamra.xmp` browser
-build 0 warnings; kernel compiles for all four targets; `clj-kondo`/`cljfmt`
-clean. (The DSP `run-all!` was last green at P9 — **549/4,096** JVM, **96/96**
-page, **63/63** js, **66/66** wasm — and no `omkamra.dsp` source changed since.)
+---
+
+## HANDOFF
+
+*(Single handoff. The four per-phase handoff sections that had accumulated
+between entries — `## HANDOFF`, `after P8b`, `after P9`, `after P8c` — were
+consolidated into this one; no pending item was dropped.)*
+
+**Next:** P10 — the `omkamra.xmp` proving refactor (§3.11). P8 (all of a/b/c)
+and P9 are done. The remaining order:
+
+1. add the `:state`-side shapes to `omkamra.xmp.state`, beside the `:data`
+   shapes that P8c put there: `player-state` (the kernel's `player` fields),
+   `lfo-state` (`phase`/`rate`/`depth`/`type`), `filter-state`, and
+   `voice-state` embedding `vib`/`trem`/`panb`/`insvib` as nested `lfo-state`
+   sub-records. `state` must still require only `omkamra.dsp.layout`, never
+   `omkamra.dsp`, so `D77` holds;
+2. convert the 146 `^:process-scoped` helpers to `:struct`/`[:struct]`
+   parameters — `sequencer.cljc` (10), `mixer.cljc` (18), `voices.cljc` (117);
+3. replace magic numbers, `trunc-div`, flag ops, `if`-chains and duplication per
+   §3.11 steps 3–5, extending the `data-field` conversion P8c began.
+
+**Then:** P11 — tooling, docs, and the final gate: `.clj-kondo` hooks for
+`omkamra.dsp.layout/defstruct` `:params`/`:process :data`; mark `DSP-T9` and
+`DSP-T10` superseded; update `ARCHITECTURE.md` and `src/omkamra/xmp/AGENTS.md`.
+
+**Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
+P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
+derived builtins, and P4b's `update-field!`. Their JVM tests only compile the IR
+for JavaScript and Wasm. P1b's constants, P5's macros, P6's nested structs, P7's
+record parameters, and P8's `data-field` now *have* browser checks (the source,
+reference-instrument, compiler-equivalence, and testbed checks), which is the
+pattern the others can follow.
+
+**Verified state.** XMP JVM suite **202/3,764 / 0 failures** (re-run green this
+session; its four-target compile test now runs in parallel, ~40 s); `:omkamra.xmp`
+browser build 0 warnings; kernel compiles for all
+four targets; `clj-kondo`/`cljfmt` clean on touched paths. The DSP `run-all!` was
+last green at P9 — **549/4,096** (JVM), **96/96** (page), **63/63** (js),
+**66/66** (wasm), **369 cases, 0 gaps** (parity), coverage **96, 0 unowned** — and
+no `omkamra.dsp` source has changed since.
