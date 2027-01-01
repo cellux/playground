@@ -69,3 +69,30 @@ resolves before a *linked* definition is normalized, but a harness that
 normalizes a captured descriptor — the browser compiler-equivalence check does —
 would otherwise be unable to normalize a definition whose state names a struct at
 all, and could not compare the two worlds' captures.
+
+---
+
+## D4 — `omkamra.dsp.layout/defstruct` is the runtime-only shape
+
+`§3.9` needs one struct shape a host packer (like `omkamra.xmp.pack`) and the DSP
+kernel can both read without the packer pulling the compiler into a player
+bundle (`D77`). `omkamra.dsp.layout/defstruct` is that shape: it shares
+`capture/capture-struct` and `capture/capture-site` with `omkamra.dsp/defstruct`,
+so the descriptor — `:name`, `:fields`, `:source`, `:resolution`,
+`:dsp/value-symbols` — is identical, and a `:data` declaration reaches the
+linker through the same resolution either way.
+
+The one deliberate difference is `:dsp/dependencies`: `omkamra.dsp/defstruct`
+bakes a Var (or qualified reference) for every nested struct it names, so a
+descriptor carried through a transformer links in a browser with no namespace
+resolution. `omkamra.dsp.layout` cannot — `linker/external-dependencies` would
+pull the compiler — and does not need to: a runtime-only shape is a *static*
+namespace member, so the linker finds a nested reference through the shape's own
+`:source :namespace` (same-namespace nesting, the `xmp.state` case) or through
+the definition's resolution. A shape that must be carried as an anonymous value
+belongs in `omkamra.dsp` instead.
+
+`omkamra.dsp.layout` also owns `region-layout`/`region-stride`/`field-index`,
+re-exported from `omkamra.dsp`: the linker validates a region's leaves against
+its element type with them, lowering folds an element index with them, and a host
+packer computes the same offsets — one flattening, not three.

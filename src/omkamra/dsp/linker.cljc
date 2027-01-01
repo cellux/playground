@@ -9,6 +9,7 @@
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]
+            [omkamra.dsp.layout :as layout]
             [omkamra.dsp.literals :as literals]
             [omkamra.dsp.numbers :as numbers]
             [omkamra.dsp.registry :as registry]))
@@ -24,7 +25,7 @@
   the operators alone takes the difference against its own list of forms."
   (into '#{if let do set! while when cond case dotimes break continue
            buffer-load buffer-store
-           data-load data-store data-length
+           data-load data-store data-length data-field data-field-set!
            with-buffers nth
            state-load state-store store-special array array-load array-store aget aset
            get-field set-field! update-field! copy-record! record-at
@@ -730,6 +731,7 @@
         struct-refs (concat (keep :struct (:state definition))
                             (keep #(struct-declaration-reference (:struct %))
                                   (:params definition))
+                            (keep :struct (get-in definition [:process :data]))
                             (let [return-type (:return-type definition)]
                               (when-not (or (contains? logical-return-types return-type)
                                             (tuple-return-type? return-type))
@@ -825,6 +827,59 @@
              params)))
     definition))
 
+(defn- validate-data-struct
+  "Check that every leaf of a struct-typed data region has the region's element
+  value type (`§3.9`).
+
+  A data region stores one scalar type; a struct whose flattened leaves disagree
+  with it would read and write the wrong bytes, so the mismatch is refused here,
+  naming the offending path, rather than left for a host to corrupt at upload."
+  [definition region id resolved]
+  (let [value-type (descriptor/data-value-type (:type region))
+        {:keys [leaves]} (layout/region-layout (:fields resolved))]
+    (when (empty? leaves)
+      (fail "DSP struct-typed data region has no fields"
+            (merge (source-data definition [:process :data] region)
+                   {:data (:name region) :struct-name id :type (:type region)})))
+    (doseq [{:keys [path type]} leaves]
+      (when-not (= value-type type)
+        (fail (str "DSP struct-typed data region fields must be " (name value-type))
+              (merge (source-data definition [:process :data] region)
+                     {:data (:name region) :struct-name id
+                      :type (:type region) :path path
+                      :field-type type :expected value-type}))))
+    resolved))
+
+(defn- resolve-data-structs
+  "Resolve and inline the `:struct` reference of every `:process :data` region
+  (`§3.9`), checking the resolved leaves against the region's element type.
+
+  A region keeps its declared name, type and access and gains the struct's
+  resolved `:fields` and `:struct-name`, exactly as a `:state` slot does; the
+  lowering reads the leaves from there."
+  [structs resolve-id definition]
+  (if (seq (get-in definition [:process :data]))
+    (update-in
+     definition
+     [:process :data]
+     (fn [regions]
+       (mapv (fn [region]
+               (if-let [reference (:struct region)]
+                 (let [reference (unwrap-reference reference)
+                       id (resolve-symbol-id definition reference)]
+                   (when-not (resolve-struct-var structs resolve-id id)
+                     (fail "DSP :struct refers to a missing struct"
+                           (merge (source-data definition [:process :data] region)
+                                  {:reference reference :resolved-id id})))
+                   (let [resolved (resolve-struct-fields structs resolve-id id [])]
+                     (validate-data-struct definition region id resolved)
+                     (-> region
+                         (dissoc :struct)
+                         (assoc :struct-name id :fields (:fields resolved)))))
+                 region))
+             regions)))
+    definition))
+
 (defn- resolve-structs
   "Inline `:struct <symbol>` state references with the struct's fields, and
   resolve a record/record-array parameter's `:struct` to its `:struct-name`.
@@ -834,7 +889,8 @@
   identically. The struct's fully-qualified id is retained as `:struct-name`."
   [structs resolve-id definition]
   (let [definition (resolve-return-struct structs resolve-id definition)
-        definition (resolve-param-structs structs resolve-id definition)]
+        definition (resolve-param-structs structs resolve-id definition)
+        definition (resolve-data-structs structs resolve-id definition)]
     (if (seq (:state definition))
       (update
        definition

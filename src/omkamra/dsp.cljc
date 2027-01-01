@@ -27,6 +27,7 @@
             [omkamra.dsp.error :as error]
             [omkamra.dsp.capture :as capture]
             [omkamra.dsp.instance :as instance]
+            [omkamra.dsp.layout :as layout]
             [omkamra.dsp.readers]
             [omkamra.dsp.source :as source]
             ;; The compiler, linker, and JVM backend are the *macro* half's
@@ -48,52 +49,10 @@
        [form]
        (capture/source-of form (ns-name *ns*)))
 
-     (clojure.core/defn- var-symbol
-       [v]
-       (symbol (str (-> v meta :ns ns-name)) (str (-> v meta :name))))
-
-     (clojure.core/defn- macro-aliases
-       [ns]
-       (into {} (map (clojure.core/fn [[alias target]] [alias (ns-name target)])) (ns-aliases ns)))
-
-     (clojure.core/defn- macro-refers
-       [ns]
-       (into {}
-             (keep (clojure.core/fn [[reference v]]
-                     (let [target-ns (-> v meta :ns ns-name)]
-                       (when-not (= 'clojure.core target-ns)
-                         [reference (var-symbol v)]))))
-             (ns-refers ns)))
-
-;; Under ClojureScript macroexpansion the definition site is not the JVM's
-;; `*ns*`: the ClojureScript compiler passes the caller's namespace analysis in
-;; `&env` (`:ns`), whose `:requires`/`:uses` carry the `:as`/`:refer` mappings a
-;; static `.cljs`/`.cljc` definition needs (N1). `dsp.cljc` does not require
-;; `cljs.*`; it reads the maps the analyzer already built.
-
-     (clojure.core/defn- cljs-capture-site
-       [ns-map]
-       (let [aliases (into {}
-                           (remove (clojure.core/fn [[alias target]]
-                                     (or (= alias target)
-                                         (not (symbol? target)))))
-                           (:requires ns-map))
-             refers (into {}
-                          (keep (clojure.core/fn [[reference lib]]
-                                  (when (and (symbol? reference)
-                                             (symbol? lib)
-                                             (not (contains? #{'cljs.core 'clojure.core} lib)))
-                                    [reference (symbol (str lib) (str reference))])))
-                          (:uses ns-map))]
-         [(:name ns-map) aliases refers]))
-
-     (clojure.core/defn- capture-site
-       "The definition site's namespace, aliases and refers: the ClojureScript
-  analyzer's `&env` when present, otherwise the JVM's own `*ns*`."
-       [env]
-       (if-let [ns-map (:ns env)]
-         (cljs-capture-site ns-map)
-         [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)]))
+;; The definition *site* — the namespace, aliases and refers a captured
+;; reference resolves through — is `omkamra.dsp.capture/capture-site`, shared
+;; with `omkamra.dsp.layout` so a `dsp/defstruct` and a
+;; `omkamra.dsp.layout/defstruct` resolve a nested struct identically (`§3.9`).
 
      (clojure.core/defn- cljs-value-symbol?
        "Whether the ClojureScript analyzer's namespace map knows `sym`.
@@ -272,7 +231,7 @@
        (when-not (capture/valid-definition-name? name)
          (macro-fail "dsp/defn name must be a non-blank symbol"
                      &form [:name] {:name name}))
-       (let [[ns-name aliases refers] (capture-site &env)]
+       (let [[ns-name aliases refers] (capture/capture-site &env)]
          (list 'def name
                (capture-definition-form
                 &env
@@ -304,7 +263,7 @@
       (-> (dsp/fn [sample] {:inline true} (max -1.0 (min 1.0 sample)))
           (unison {:count 3})))"
        [& args]
-       (let [[ns-name aliases refers] (capture-site &env)]
+       (let [[ns-name aliases refers] (capture/capture-site &env)]
          (capture-definition-form
           &env
           (capture/capture-function "dsp/fn" (gensym "dsp-fn-") &form ns-name
@@ -344,7 +303,7 @@
        (when-not (capture/valid-definition-name? name)
          (macro-fail "dsp/defstruct name must be a non-blank symbol"
                      &form [:name] {:name name}))
-       (let [[ns-name aliases refers] (capture-site &env)]
+       (let [[ns-name aliases refers] (capture/capture-site &env)]
          (list 'def name
                (capture-definition-form
                 &env
@@ -368,7 +327,7 @@
        (when-not (capture/valid-definition-name? name)
          (macro-fail "dsp/def name must be a non-blank symbol"
                      &form [:name] {:name name}))
-       (let [[ns-name] (capture-site &env)
+       (let [[ns-name] (capture/capture-site &env)
              source (capture/source-of &form ns-name)]
          `(~'def ~name
                  (let [definition# ~definition]
@@ -499,7 +458,12 @@
      (defalias initialize! instance/initialize!)
      (defalias reset! instance/reset!)
      (defalias set-data! instance/set-data!)
-     (defalias read-exported instance/read-exported))
+     (defalias read-exported instance/read-exported)
+     ;; A struct-typed data region's layout is `omkamra.dsp.layout`'s, so a host
+     ;; packer and the kernel read one shape (§3.9).
+     (defalias region-layout layout/region-layout)
+     (defalias region-stride layout/region-stride)
+     (defalias field-index layout/field-index))
    :cljs
    (do
      (def dump debug/dump)
@@ -511,4 +475,9 @@
      (def initialize! instance/initialize!)
      (def reset! instance/reset!)
      (def set-data! instance/set-data!)
-     (def read-exported instance/read-exported)))
+     (def read-exported instance/read-exported)
+     ;; A struct-typed data region's layout is `omkamra.dsp.layout`'s, so a host
+     ;; packer and the kernel read one shape (§3.9).
+     (def region-layout layout/region-layout)
+     (def region-stride layout/region-stride)
+     (def field-index layout/field-index)))

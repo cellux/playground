@@ -6,6 +6,7 @@
                         omkamra.dsp/defn hooks.dsp/defn
                         omkamra.dsp/fn hooks.dsp/dsp-fn
                         omkamra.dsp/defstruct hooks.dsp/dsp-defstruct
+                        omkamra.dsp.layout/defstruct hooks.dsp/dsp-defstruct
                         omkamra.xmp.gen/defplayer-variants hooks.xmp/defplayer-variants
                         squint.defclass/defclass hooks.squint/defclass
                         omkamra.vice/with-conn hooks.vice/with-binding-vector

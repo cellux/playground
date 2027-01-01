@@ -26,6 +26,7 @@
             [omkamra.dsp.descriptor :as descriptor]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]
+            [omkamra.dsp.layout :as layout]
             [omkamra.dsp.literals :as literals]
             [omkamra.dsp.names :as names]
             [omkamra.dsp.numbers :as numbers]))
@@ -206,7 +207,7 @@
          record-leaves tuple-param? lower-record-value value-record-binding
          process-buffers process-input? audio-channels-in annotate-buffer-channeling
          lane-frame-capacity process-diagnostics
-         lower* lower-plain-call lower-record-param-call)
+         constant-index lower* lower-plain-call lower-record-param-call)
 
 (defn- callee-diagnostics
   "The diagnostics of the retained callees, each tagged with its definition.
@@ -1282,6 +1283,106 @@
                :data-id data-id
                :type :int
                :effects #{:read-memory}})))
+
+(defn- data-field-access
+  "Parse a `data-field`/`data-field-set!` form's selectors into the region, the
+  resolved field path, its element offset and the lowered record index.
+
+  Selectors are `[record-index?] field-name+` (`§3.9`). A leading keyword is a
+  field, so `(data-field :region :field)` is the single-record shorthand with an
+  implicit index 0; anything else is the record index, an `:int`. The field path
+  must name a leaf of the region's resolved struct, and the region must be
+  struct-typed — its flattened leaves are what make an offset meaningful."
+  [form env args]
+  (let [[data-id & selectors] args
+        data (data-descriptor form env data-id)]
+    (when-not (:fields data)
+      (fail "DSP data-field requires a struct-typed data region"
+            {:form form :data-id data-id :type (:type data)
+             :struct (some? (:struct data))}))
+    (let [indexed? (not (keyword? (first selectors)))
+          index-form (when indexed? (first selectors))
+          path (vec (if indexed? (rest selectors) selectors))]
+      (when-not (seq path)
+        (fail "DSP data-field requires a field name"
+              {:form form :data-id data-id}))
+      (when-not (every? keyword? path)
+        (fail "DSP data-field field names must be keywords"
+              {:form form :data-id data-id :path path}))
+      (let [offset (get (:index (layout/region-layout (:fields data))) path)]
+        (when-not offset
+          (fail (str "no field " (str/join "." (map name path))
+                     " in a struct-typed data region")
+                {:form form :data-id data-id :path path
+                 :known (vec (sort (map :name (:fields data))))}))
+        {:data data
+         :path path
+         :offset offset
+         :index (when indexed? (lower-data-index form index-form env))}))))
+
+(defn- data-field-index
+  "The flat element index for a data-field access: `index * stride + offset`,
+  constant-folded when the record index is constant."
+  [data offset index]
+  (let [stride (long (layout/region-stride (:fields data)))]
+    (if (nil? index)
+      (fragment {:op :const :type :int :value (long offset)})
+      (if-let [value (constant-index index)]
+        (fragment (:statements index)
+                  {:op :const :type :int :value (+ (* (long value) stride)
+                                                   (long offset))})
+        (fragment (:statements index)
+                  {:op :binary :operator :+
+                   :left {:op :binary :operator :*
+                          :left (:value index)
+                          :right {:op :const :type :int :value stride}
+                          :type :int}
+                   :right {:op :const :type :int :value (long offset)}
+                   :type :int})))))
+
+(defn- lower-data-field
+  "`(data-field <region> [index] <field>+ [<nested>…])`: a field of a struct-typed
+  data region (`§3.9`). Lowers to a `:data-load` at the folded element index, so
+  the backends see exactly what `data-load` always gave them."
+  [form env]
+  (let [[_ & args] form
+        {:keys [data offset index]} (data-field-access form env args)]
+    (when-not (contains? #{:read :read-write} (:access data))
+      (fail "DSP data buffer is not readable"
+            {:form form :data-id (:name data) :access (:access data)}))
+    (let [index (data-field-index data offset index)]
+      (combine-fragments
+       [index]
+       {:op :data-load
+        :data-id (:name data)
+        :element-type (:type data)
+        :type (descriptor/data-value-type (:type data))
+        :index (:value index)
+        :effects #{:read-memory}}))))
+
+(defn- lower-data-field-set!
+  "`(data-field-set! <region> [index] <field>+ value)`: write a field of a
+  read-write struct-typed data region (`§3.9`)."
+  [form env]
+  (let [[_ & args] form
+        value-form (last args)
+        {:keys [data offset index]} (data-field-access form env (butlast args))]
+    (when-not (= :read-write (:access data))
+      (fail "DSP data buffer is not writable"
+            {:form form :data-id (:name data) :access (:access data)}))
+    (let [index (data-field-index data offset index)
+          value (lower-value value-form env)
+          value-type (descriptor/data-value-type (:type data))]
+      (expect-type! value-type (:value value) form)
+      (void-fragment
+       (concat (:statements index) (:statements value)
+               [{:op :data-store
+                 :data-id (:name data)
+                 :element-type (:type data)
+                 :type value-type
+                 :index (:value index)
+                 :value (:value value)
+                 :effects #{:write-memory}}])))))
 
 (defn- resolve-with-buffers
   "Resolve a `with-buffers` form against the linked modules.
@@ -2809,6 +2910,8 @@
         (= 'buffer-store op) (lower-buffer-store form env)
         (= 'data-load op) (lower-data-load form env)
         (= 'data-store op) (lower-data-store form env)
+        (= 'data-field op) (lower-data-field form env)
+        (= 'data-field-set! op) (lower-data-field-set! form env)
         (= 'state-load op) (lower-state-load form env)
         (= 'state-store op) (lower-state-store form env)
         (= 'store-special op) (lower-store-special form env)

@@ -191,7 +191,15 @@
   [:map {:closed true}
    [:name keyword?]
    [:type [:enum :i8 :u8 :i16 :u16 :i32 :f32 :f64]]
-   [:access {:optional true} [:enum :read :read-write]]])
+   [:access {:optional true} [:enum :read :read-write]]
+   ;; A struct-typed region names a `dsp/defstruct` whose flattened leaves the
+   ;; region stores, one record per stride (`§3.9`). Like a state slot's
+   ;; reference it is kept unresolved through a raw normalization and resolved
+   ;; by the linker (`D3`).
+   [:struct {:optional true} Reference]
+   [:struct-name {:optional true} symbol?]
+   ;; Set by the linker when a `:struct` reference is inlined.
+   [:fields {:optional true} [:vector [:map]]]])
 
 (def ^:private Lifecycle
   [:map {:closed true}
@@ -937,10 +945,15 @@
 (defn- normalize-data
   [data source]
   (let [data (mapv (fn [entry index]
-                     {:name (normalize-buffer-name (:name entry) source
-                                                   [:process :data index :name])
-                      :type (:type entry)
-                      :access (or (:access entry) :read)})
+                     (cond-> {:name (normalize-buffer-name (:name entry) source
+                                                           [:process :data index :name])
+                              :type (:type entry)
+                              :access (or (:access entry) :read)}
+                       ;; A struct reference survives a raw normalization for the
+                       ;; linker to resolve and inline (`§3.9`).
+                       (contains? entry :struct) (assoc :struct (:struct entry))
+                       (:struct-name entry) (assoc :struct-name (:struct-name entry))
+                       (contains? entry :fields) (assoc :fields (:fields entry))))
                    (or data []) (range))]
     (when-not (= (count data) (count (set (map :name data))))
       (fail "DSP process data buffer names must be unique"

@@ -610,7 +610,8 @@
   fails until it is either vector-ed or named here. `tests/vectors.clj` is that
   check."
   '#{if let do set! while when cond case dotimes break continue
-     buffer-load buffer-store data-load data-store data-length with-buffers nth
+     buffer-load buffer-store data-load data-store data-length
+     data-field data-field-set! with-buffers nth
      state-load state-store store-special
      array array-load array-store aget aset get-field set-field! update-field!
      copy-record! record-at int->float dsp/call})

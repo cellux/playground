@@ -625,3 +625,47 @@ compiler-equivalence checks), which is the pattern the others can follow.
 **Verified state.** `run-all!` green at **517/3,999** (JVM), **94/94** (page),
 **62/62** (js), **65/65** (wasm), **369 cases, 0 gaps** (parity), coverage
 **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
+
+---
+
+## 2027-01-01T22:05Z — P8a: typed `defstruct` views over `:data` regions (§3.9)
+
+P8 was split into P8a (the compiler feature, this entry), P8b (the browser
+runtime checks), and P8c (the XMP record-index packing). After this entry: JVM
+suite **544 tests / 4,074 assertions / 0 failures / 0 errors**; `clj-kondo` and
+`cljfmt` clean on every touched path; the testbed ClojureScript build compiles
+(`:omkamra.dsp.harness.testbed`, `:state :ok`).
+
+- **`omkamra.dsp.layout`** is new: a runtime-only `.cljc` namespace whose
+  `defstruct` shares `capture/capture-struct` with `omkamra.dsp/defstruct`, and
+  whose `region-layout`/`region-stride`/`field-index` flatten a shape into its
+  leaves. It depends on `omkamra.dsp.capture` only in the macro half (`:clj`), so
+  a player that requires it pulls no linker/`malli`/`squint`/`sci` (`D77`, `D4`).
+  `omkamra.dsp` re-exports the three helpers.
+- **`capture/capture-site`** and its JVM/CLJS helpers moved out of `omkamra.dsp`
+  so both `defstruct`s compute a struct's `:resolution` identically.
+- **`DataSource`** gained `:struct`/`:struct-name`/`:fields`; `normalize-data`
+  keeps an unresolved reference through a raw normalization, like `StateSource`
+  (`D3`). `capture-function` and `external-dependencies` collect the reference,
+  and `linker/resolve-data-structs` resolves and inlines it, refusing a missing
+  struct and a leaf whose value type disagrees with the region's element type.
+- **`data-field`/`data-field-set!`** lower to the existing `:data-load`/
+  `:data-store` ops at a folded element index (`index * stride + leaf-offset`),
+  so no backend changed. The single-record shorthand `(data-field :region
+  :field)` uses index 0; a nested path `(data-field :region idx :nested :leaf)`
+  is a leaf offset; a write needs a `:read-write` region.
+- **`linker/language-symbols`** and `harness/vectors/structural-forms` list the
+  two forms, so the vector partition holds.
+- **`.clj-kondo`** registers `omkamra.dsp.layout/defstruct` with the same hook.
+- **`tests/struct_data.clj`** (registered in `harness/suites` and `tests/suite`)
+  covers the layout, the facade re-export, the `:dsp/dependencies` entry,
+  interpreter/JVM reads at `:f32` and `:f64`, nested/array-field reads, writes,
+  JS/Wasm lowering, and five refusals.
+
+**Still owed for P8 (see `PHASES.md`).** **P8b** — a testbed fixture that *runs*
+a struct-typed `:data` read and write on JavaScript and Wasm, compared with the
+interpreter, keeping the `"JavaScript "`/`"Wasm "` row-name prefixes so
+`suites/coverage` stays `:total? true`. Its JVM test only compiles the IR for
+those targets. **P8c** — shared `:data` layout structs, `pack.cljc`/`scan.cljc`
+record indices (`header-version` 8 → 9), the kernel reading through `data-field`,
+and the `D77` dependency check.

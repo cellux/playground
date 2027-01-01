@@ -176,14 +176,36 @@ still uses it, and the plan removes the support only after xmp migrates (§3.2
 step 3, P10/P11). What is gone from dsp is every annotation and every fixture
 that borrowed entry state by name.
 
-## P8 — Typed `defstruct` views over `:data` regions (§3.9)
+## P8a — Typed `defstruct` views over `:data` regions, the compiler half (§3.9) *(done)*
 
-`omkamra.dsp.layout` runtime-only namespace; `:struct` on `DataSource`;
-`data-field`/`data-field-set!`; XMP `pack.cljc`/`scan.cljc` record indices and
-`header-version` 9; `D77` dependency check.
+`omkamra.dsp.layout` (`defstruct`, `region-layout`, `region-stride`,
+`field-index`, re-exported from `omkamra.dsp`); `:struct` on `DataSource`
+(schema, capture, linker resolution, leaf/region-type validation);
+`data-field`/`data-field-set!` lowering to `:data-load`/`:data-store`; the
+`.clj-kondo` hook registration.
 
-**Gate:** JVM and XMP suites green; `omkamra.xmp.pack` pulls no compiler dep;
-all four targets read/write struct-typed `:data`.
+**Gate (met):** JVM suite green (544/4,074); `tests/struct_data.clj` covers the
+layout, the re-export, the `:dsp/dependencies` entry, interpreter/JVM reads at
+`:f32` and `:f64`, nested/array-field reads, writes, and the five refusals;
+JavaScript and Wasm lower. `clj-kondo` and `cljfmt` clean.
+
+## P8b — Browser runtime checks for `data-field` (§3.9)
+
+A testbed fixture reads and writes a struct-typed `:data` region on JavaScript
+and Wasm, compared with the interpreter, with `"JavaScript "`/`"Wasm "` row-name
+prefixes so `suites/coverage` stays `:total? true`. This is the runtime half of
+"all four targets read/write struct-typed `:data`".
+
+## P8c — XMP record-index packing (§3.9)
+
+Shared `:data` layout structs in `omkamra.xmp.state` (or `pack`); `pack.cljc` and
+`scan.cljc` `:subinstruments`/`:tracks` as record indices (`header-version` 8 →
+9); the kernel reads the struct-typed regions through `data-field`; the `D77`
+dependency check that `omkamra.xmp.pack` pulls no compiler dep.
+
+**Gate:** JVM and XMP suites green; `omkamra.xmp.pack` imports no
+`malli`/`squint`/`sci`/`omkamra.dsp.compiler`; all four targets read/write the
+kernel's struct-typed `:data`.
 
 ## P9 — ABI-neutral state field reader (§3.10)
 

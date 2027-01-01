@@ -32,6 +32,7 @@
             [omkamra.dsp.tests.composition]
             [omkamra.dsp.tests.conformance]
             [omkamra.dsp.tests.data]
+            [omkamra.dsp.tests.struct-data]
             [omkamra.dsp.tests.debug]
             [omkamra.dsp.tests.descriptor]
             [omkamra.dsp.tests.error]

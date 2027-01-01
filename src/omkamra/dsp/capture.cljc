@@ -491,6 +491,7 @@
            value-symbols (constant-candidates params state expanded)
            struct-references (concat (keep :struct state)
                                      (keep #(struct-reference-symbol (:struct %)) params)
+                                     (keep :struct (get-in spec [:process :data]))
                                      [(when-not (contains? #{:float :int :boolean :void}
                                                            (:return-type spec))
                                         (:return-type spec))])
@@ -566,6 +567,66 @@
                       :resolution (resolution references aliases refers)}
                doc (assoc :doc doc))
              options))))
+
+;;
+;; The definition *site*: the namespace a captured reference resolves through.
+;;
+;; On the JVM this is the ambient `*ns*`; under ClojureScript macroexpansion it
+;; is the caller's namespace analysis in `&env` (`:ns`), whose
+;; `:requires`/`:uses` carry the `:as`/`:refer` mappings a static `.cljs`/`.cljc`
+;; definition needs (`N1`). It lives here, beside the capture that consumes it, so
+;; `omkamra.dsp` and the lightweight `omkamra.dsp.layout` compute a struct's
+;; resolution the same way (`§3.9`).
+
+#?(:clj
+   (clojure.core/defn- var-symbol
+     [v]
+     (symbol (str (-> v meta :ns ns-name)) (str (-> v meta :name)))))
+
+#?(:clj
+   (clojure.core/defn- macro-aliases
+     [ns]
+     (into {}
+           (map (clojure.core/fn [[alias target]] [alias (ns-name target)]))
+           (ns-aliases ns))))
+
+#?(:clj
+   (clojure.core/defn- macro-refers
+     [ns]
+     (into {}
+           (keep (clojure.core/fn [[reference v]]
+                   (let [target-ns (-> v meta :ns ns-name)]
+                     (when-not (= 'clojure.core target-ns)
+                       [reference (var-symbol v)]))))
+           (ns-refers ns))))
+
+(defn cljs-capture-site
+  "The definition site's namespace, aliases and refers, from a ClojureScript
+  analyzer namespace map. `omkamra.dsp.cljc` does not require `cljs.*`; it reads
+  the maps the analyzer already built, and so does this."
+  [ns-map]
+  (let [aliases (into {}
+                      (remove (clojure.core/fn [[alias target]]
+                                (or (= alias target)
+                                    (not (symbol? target)))))
+                      (:requires ns-map))
+        refers (into {}
+                     (keep (clojure.core/fn [[reference lib]]
+                             (when (and (symbol? reference)
+                                        (symbol? lib)
+                                        (not (contains? #{'cljs.core 'clojure.core} lib)))
+                               [reference (symbol (str lib) (str reference))])))
+                     (:uses ns-map))]
+    [(:name ns-map) aliases refers]))
+
+#?(:clj
+   (defn capture-site
+     "The definition site's namespace, aliases and refers: the ClojureScript
+  analyzer's `&env` when present, otherwise the JVM's own `*ns*`."
+     [env]
+     (if-let [ns-map (:ns env)]
+       (cljs-capture-site ns-map)
+       [(ns-name *ns*) (macro-aliases *ns*) (macro-refers *ns*)])))
 
 (defn carried-definitions
   "Collect the definitions reachable from `entries` through `:dsp/dependencies`.
