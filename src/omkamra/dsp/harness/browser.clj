@@ -563,6 +563,22 @@
                      (when (.canExecute exe) (.getPath exe)))))
            first))))
 
+(defn- only-needles
+  "Normalize the `:only` selection to a vector of needles, or nil.
+
+  `:only` is a collection of name substrings. A bare string is the common slip:
+  it is seqable, so mapping `str` over it would silently produce one needle per
+  *character* — each matching nearly every check — and the run would look narrowed
+  while running everything (`DSP-T13`). A non-collection that is not a string is
+  refused rather than ignored."
+  [only]
+  (cond
+    (nil? only) nil
+    (string? only) [only]
+    (coll? only) (vec only)
+    :else (throw (ex-info "DSP browser :only must be a collection of needles"
+                          {:only only :type (str (type only))}))))
+
 (defn run!
   "Open the browser testbed and run the complete conformance suite.
 
@@ -595,7 +611,9 @@
                  strings, e.g. `[\"instrument\"]` for both instrument hosts or
                  `[\"Wasm instrument host\"]` for one — or, for the two shared
                  matrices, a catalog case ID such as `[\"call-int-led\"]`, which
-                 narrows the matrix to that case.  A needle that names neither a
+                 narrows the matrix to that case. A bare string is accepted as
+                 one needle (`:only \"instrument\"`); anything else that is not
+                 a collection is refused. A needle that names neither a
                  check nor a case is reported as a failure instead of running
                  nothing, since an empty run looks exactly like a passing one. Its
                  failure carries the needles in `:needles`; the vocabulary they were
@@ -621,7 +639,8 @@
      :or {headless true timeout 60000 run-timeout run-timeout
           server? true autorun? false measure? true}}]
    (assert (pos? (long run-timeout)))
-   (let [base (if server? (ensure-server!) (server-url))
+   (let [only (only-needles only)
+         base (if server? (ensure-server!) (server-url))
          url (str base testbed-path (when-not autorun? "?autorun=0"))
          launch-options (cond-> {:headless headless}
                           executable-path (assoc :executable-path executable-path)

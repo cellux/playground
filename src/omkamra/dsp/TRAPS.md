@@ -326,3 +326,25 @@ typed-array allocations in the page by wrapping the constructors
 adapter is scanned as well. The heap figure is kept as a *diagnostic* only. The
 trap stays as the reason the byte instrument is not a gate, and as the recipe for
 recognising engine-side movement in any future heap reading.
+
+## DSP-T13 — a browser `:only` that is a bare string selects by character
+
+**Symptom:** `(run-browser {:only "compiler equivalence"})` runs the whole page
+suite — all 94 checks, every pool worklet — instead of the one named, and reports
+no unmatched needle. A narrowed run and a full run look the same, so the narrowing
+is only visible in how long it took.
+
+**Cause:** `:only` is a *collection* of needles, and `browser/run!` passes it
+through `(into-array String (map str only))`. A string is seqable but is not a
+collection, so a bare string is iterated **character by character**: `"compiler
+equivalence"` becomes twenty one-character needles, each of which is a substring
+of nearly every check name. The page's own "a needle that names neither a check nor
+a case is a failure" guard never fires, because every character needle matched
+something. The same shape reaches `testbed`'s `run-conformance!` through
+`js->clj`.
+
+**Remedy:** pass a vector — `{:only ["compiler equivalence"]}` — which is what the
+docstring's examples show. As of `20270101-ergonomics-and-record-params` §P6,
+`browser/run!` and `run-conformance!` both accept a bare string as **one** needle
+and refuse any other non-collection, so the slip fails loudly rather than silently
+widening the run.

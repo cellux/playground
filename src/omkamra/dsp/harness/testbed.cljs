@@ -6700,7 +6700,9 @@
   With no argument every check runs. An optional `selection`, a collection of
   name substrings (`\"instrument\"`, `\"Wasm pool host\"`), runs and returns
   only the checks whose name matches, so a single check can be iterated on
-  without paying for the rest of the suite.
+  without paying for the rest of the suite. A bare string is accepted as one
+  needle: a string is seqable, so treating it as a collection would silently
+  select one needle per *character* (`DSP-T13`).
 
   Safe to call from `cljs-eval` or from a Playwright driver such as
   `omkamra.dsp.harness.browser`.  The result is `{:passed? :passed :total :results}`;
@@ -6709,7 +6711,12 @@
   ([] (run-conformance! nil))
   ([selection]
    (reset! last-results nil)
-   (let [selection (when (seq selection) (mapv str (js->clj selection)))
+   (let [selection (when (some? selection)
+                     (let [selection (js->clj selection)]
+                       (cond
+                         (string? selection) [selection]
+                         (seq selection) (mapv str selection)
+                         :else nil)))
          summary (make-element "strong")
          results-list (make-element "ul")]
      (-> (run-suite! summary results-list selection)
