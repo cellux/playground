@@ -1,0 +1,143 @@
+# Phases
+
+This file turns [`PLAN.md`](PLAN.md) (the milestone specification) into an
+ordered set of implementable, independently testable phases.
+
+## Rules
+
+- Progress is recorded separately in the append-only [`DIARY.md`](DIARY.md).
+- Design decisions that stay in force across phases live in [`DECISIONS.md`](DECISIONS.md).
+- A finished phase does not change once complete.
+- Fleshing out the phases is the implementing agent's responsibility after a
+  thorough analysis of `PLAN.md`.
+- Every phase's gate is the relevant project suite green, plus `clj-kondo` and
+  `cljfmt` clean on touched paths (`RULES.md` `R4`). Phases that add or change a
+  check prove it can fail (`R5`).
+
+## Ordering rationale
+
+The plan numbers its sections by topic, not by dependency. Two ordering
+constraints decide the sequence below:
+
+- §3.5 (ordinary `def` constants) and §3.6 (unsigned 32-bit literals) are
+  front-end scalar plumbing that later record-parameter and `:data`-view work
+  reads (`:init`/`:size`, `case` keys, array sizes). They come first, and they
+  share the int32 normalization helper.
+- §3.1 (recursive `dsp/defstruct`) is a prerequisite for §3.2 (record parameters)
+  and §3.9 (typed `:data` views), so it precedes both.
+
+§3.3, §3.4, §3.7 and §3.8 are additive language/IR features that no later phase
+depends on structurally, so they can land early and independently; they are also
+what the §3.11 XMP refactor consumes. §3.11 comes last because it exercises all
+of the above, and §3.12 (tooling/docs) is woven through every phase and finished
+at the end.
+
+## P0 — Phase breakdown *(this file)*
+
+Analysis of `PLAN.md`, the affected namespaces, and the verification gates.
+
+## P1 — Scalar constants and int32 literals (§3.6, §3.5)
+
+- §3.6: one int32 normalization helper, used by `ir/lowering.cljc`,
+  `capture/constant-entry`, the linker, and `case`; accept
+  `[-2147483648, 4294967295]`, reject outside it with `:invalid-definition`.
+- §3.5: ordinary `def` scalar constants (`:int`, `:float`, `:boolean`) captured
+  in value position on JVM, CLJS, and SCI; `:dsp/dependencies` as
+  `{:dsp/kind :constant …}` maps that survive `carried-definitions`; resolution
+  and substitution in every scalar-constant position; rejection of non-scalars,
+  call-head position, `update-field!` `f` position, and `set!` targets.
+
+**Gate:** JVM suite green; new refusals cover non-scalar, out-of-range,
+`set!`-target, and unknown-local cases; `case`/`dotimes`/`:init` constants work
+on all four targets.
+
+## P2 — Control-flow forms (§3.3)
+
+`when`, `cond`, `case`, `dotimes` as built-in DSP front-end forms lowering to
+existing IR. Refusals for value-position `when`/`dotimes`, empty `cond`/`case`,
+non-`:boolean` tests, missing `:else`, duplicate `case` keys after int32
+normalization, and mutation of a `dotimes` index.
+
+**Gate:** JVM suite green; operator-vector partition assertion passes; forms
+added to `linker/language-symbols` and `harness/vectors/structural-forms`.
+
+## P3 — `:void` helper return type (§3.4)
+
+`{:return-type :void}` on non-process helpers; `lower-call` emits a void call in
+statement position; value-position `:void` calls refused; `inline-call` handles
+`:void`; `DSP-T9` diagnostic names the callee.
+
+**Gate:** JVM suite green; `:void` calls in tail/`if`/`when`/`cond`/`case`/
+`while`/`dotimes`/`do` compile and run on all four targets; `DSP-T9` marked
+superseded.
+
+## P4 — Builtins and state shorthand (§3.8)
+
+`quot`, `bool->int`, `bit-test`, `bit-set`, `bit-clear`, and the `:int` `clamp`
+overload; fix `lower-builtin-derived` overload resolution; `update-field!`.
+
+**Gate:** JVM suite green; new vectors agree on all four targets at `:f32` and
+`:f64`; `update-field!` refusals (constant record, `f` capture/rewrite, single
+evaluation of dynamic indices).
+
+## P5 — User macro expansion (§3.7)
+
+Scope-aware user macroexpansion in `capture/capture-function` *after* float
+boxing and *before* dependency/constant collection; `macroexpand-step` callbacks
+for JVM, CLJS, and SCI; bounded depth.
+
+**Gate:** JVM suite green; macros expanding to DSP forms and `#dsp/float`
+literals work in all three worlds; built-ins never hijacked; divergent macros
+refused.
+
+## P6 — Recursive `dsp/defstruct` composition (§3.1)
+
+`dsp/defstruct` captures `:resolution` and emits `:dsp/dependencies`; nested
+`:struct` fields resolved recursively by the linker; cycle detection;
+`:struct-name` preserved through normalization/lowering.
+
+**Gate:** JVM suite green; cross-namespace nesting works on JVM, CLJS, and SCI;
+cycles refused.
+
+## P7 — `defstruct`-typed record/record-array parameters (§3.2)
+
+Demand-driven top-down specialization; `:struct s` / `:struct [s]` params;
+`record-at`; nested sub-record arguments; 2- and 4-arg `copy-record!`; the
+lowering restrictions that keep `state-base = 0`; `ir/inline` rebasing guard;
+migration and removal of `^:process-scoped`.
+
+**Gate:** JVM and browser suites green; the six `sharing.clj` tests and the
+testbed sharing checks migrated; zero `^:process-scoped` in `src/omkamra/dsp`.
+
+## P8 — Typed `defstruct` views over `:data` regions (§3.9)
+
+`omkamra.dsp.layout` runtime-only namespace; `:struct` on `DataSource`;
+`data-field`/`data-field-set!`; XMP `pack.cljc`/`scan.cljc` record indices and
+`header-version` 9; `D77` dependency check.
+
+**Gate:** JVM and XMP suites green; `omkamra.xmp.pack` pulls no compiler dep;
+all four targets read/write struct-typed `:data`.
+
+## P9 — ABI-neutral state field reader (§3.10)
+
+`omkamra.dsp.instance/record-offsets` and `state-reader`, lifted from
+`omkamra.xmp.tests.instance` with primitive arenas, uniform booleans, no
+reflection; XMP tests delegate.
+
+**Gate:** JVM suite green; zero reflection on JVM; interpreter and JVM
+artifacts/instances covered.
+
+## P10 — `omkamra.xmp` proving refactor (§3.11)
+
+All 146 `^:process-scoped` helpers become record/record-array params; magic
+numbers become `def` constants; control flow simplified; duplication collapsed;
+`omkamra.xmp.state` extracted.
+
+**Gate:** XMP JVM suite green; zero `^:process-scoped`; corpus parity against a
+fresh-JVM pre-refactor baseline; browser build + `D77` check; compile-time and
+artifact-size measurement.
+
+## P11 — Tooling, docs, and final gate (§3.12, §5)
+
+`.clj-kondo` hooks updated; supersessions marked (`DSP-T9`, `DSP-T10`);
+`ARCHITECTURE.md` and `src/omkamra/xmp/AGENTS.md` updated; whole-project gate.

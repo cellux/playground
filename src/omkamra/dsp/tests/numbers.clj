@@ -96,6 +96,24 @@
   (is (= (float 0.1) (numbers/f32 0.1)))
   (is (numbers/nan? (numbers/f32 Double/NaN))))
 
+(deftest an-unsigned-spelling-is-the-same-signed-slot
+  ;; `DSP-T10`: a 32-bit mask written as its unsigned spelling has to become the
+  ;; signed value the `:int` slot holds, and a literal outside the window the
+  ;; slot can name has to be refused rather than wrapped by the host.
+  (testing "both spellings of a value normalize to the same signed 32 bits"
+    (is (= -1 (numbers/int32 0xffffffff)))
+    (is (= -65536 (numbers/int32 0xffff0000)))
+    (is (= -2147483648 (numbers/int32 0x80000000)))
+    (is (= 2147483647 (numbers/int32 0x7fffffff)))
+    (is (= -2147483648 (numbers/int32 -2147483648)))
+    (is (= 0 (numbers/int32 0))))
+  (testing "the admissible window is the wider of the two spellings"
+    (is (numbers/int32-in-range? -2147483648))
+    (is (numbers/int32-in-range? 4294967295))
+    (is (not (numbers/int32-in-range? 4294967296)))
+    (is (not (numbers/int32-in-range? -2147483649)))
+    (is (not (numbers/int32-in-range? 1.5)))))
+
 (deftest a-value-survives-its-bits
   ;; The bit pattern is how the two worlds name the same double, so the two
   ;; directions have to be each other's inverse.

@@ -853,6 +853,29 @@
               :options {:target :interpreter :entry :process}}
       :kind :invalid-definition
       :context {:names ['amount]}}
+     {:id :refuse-int-literal-above-range
+      ;; `DSP-T10`'s other half: the unsigned spelling is accepted up to
+      ;; `4294967295`, and a value past it is refused where it is read rather
+      ;; than wrapped by `unchecked-int`.
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'int-literal-above-range
+                           :params [{:name 'sample :type :float}]
+                           :return-type :int
+                           :body ['(+ 0 0x100000000)]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:form 4294967296}}
+     {:id :refuse-int-literal-below-range
+      :stage :compile
+      :input {:definition {:dsp/kind :function
+                           :name 'int-literal-below-range
+                           :params [{:name 'sample :type :float}]
+                           :return-type :int
+                           :body ['(+ 0 -2147483649)]}
+              :options {:target :interpreter :entry :function}}
+      :kind :invalid-definition
+      :context {:form -2147483649}}
      {:id :refuse-ir-unknown-effects
       ;; The stage below the compiler, reached the way its own tests reach it: with
       ;; an IR fragment whose effect summary names an effect the language has not

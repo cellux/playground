@@ -155,6 +155,37 @@
      :cljs (do (aset bit-i32 0 bits)
                (aget bit-f32 0))))
 
+;; ---------------------------------------------------------------------------
+;; 32-bit integers
+;; ---------------------------------------------------------------------------
+
+(def int32-min
+  "The smallest value a DSP `:int` can hold."
+  -2147483648)
+
+(def int32-max
+  "The largest *unsigned* literal a DSP `:int` may be written as. The value is
+  the same signed 32-bit slot as `-1`; accepting the unsigned spelling is what
+  lets `0xffff0000`-style masks be written instead of their signed equivalent
+  (`DSP-T10`)."
+  4294967295)
+
+(defn int32-in-range?
+  "Whether `n` may be read as a DSP `:int` literal: an integer in
+  `[int32-min, int32-max]`, the wider range that admits both signed and unsigned
+  32-bit spellings."
+  [n]
+  (and (integer? n) (<= int32-min n int32-max)))
+
+(defn int32
+  "`n` as a signed 32-bit integer, wrapping a value below zero or above
+  `Integer/MAX_VALUE` into two's complement. Both hosts agree: the JVM narrows
+  with `unchecked-int` (no overflow on the unsigned spelling) and a browser
+  keeps the low 32 bits with `bit-or`, which is the same conversion `| 0`
+  performs. The caller checks `int32-in-range?` first."
+  [n]
+  #?(:clj (unchecked-int n) :cljs (bit-or n 0)))
+
 (defn f64-negative-zero-bits
   []
   #?(:clj Long/MIN_VALUE :cljs (js/BigInt "0x8000000000000000")))

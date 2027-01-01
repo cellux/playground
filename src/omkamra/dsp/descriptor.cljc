@@ -8,6 +8,7 @@
             [omkamra.dsp.capabilities :as capabilities]
             [omkamra.dsp.error :as error]
             [omkamra.dsp.literals :as literals]
+            [omkamra.dsp.numbers :as numbers]
             [malli.core :as m]
             [malli.error :as me]
             [omkamra.dsp.builtins :as builtins]))
@@ -344,10 +345,17 @@
             source path {:value value :type type}))
 
     :int
-    (if (integer-value? value)
-      (long value)
+    (cond
+      (not (integer-value? value))
       (fail "DSP :int initializers must be integer-valued"
-            source path {:value value :type type}))
+            source path {:value value :type type})
+
+      (not (numbers/int32-in-range? (long value)))
+      (fail "DSP :int initializers must be in 32-bit range"
+            source path {:value value :type type
+                         :min numbers/int32-min :max numbers/int32-max})
+
+      :else (long (numbers/int32 (long value))))
 
     :boolean
     (if (boolean? value)

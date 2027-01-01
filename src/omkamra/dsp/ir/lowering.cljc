@@ -27,7 +27,8 @@
             [omkamra.dsp.error :as error]
             [omkamra.dsp.forms :as forms]
             [omkamra.dsp.literals :as literals]
-            [omkamra.dsp.names :as names]))
+            [omkamra.dsp.names :as names]
+            [omkamra.dsp.numbers :as numbers]))
 
 (def ^:private arithmetic-operators
   {'+ :+ '- :- '* :* '/ :/})
@@ -180,7 +181,12 @@
     (literals/float-literal? form)
     {:op :const :type :float :value (double (literals/float-literal-value form))}
 
-    (integer? form) {:op :const :type :int :value (int form)}
+    (integer? form)
+    (if (numbers/int32-in-range? form)
+      {:op :const :type :int :value (numbers/int32 form)}
+      (fail "DSP :int literal is out of 32-bit range"
+            {:form form :value form
+             :min numbers/int32-min :max numbers/int32-max}))
     ;; Keep the full double. Narrowing happens per precision at use: the
     ;; interpreter's `:const` and each backend's constant emission. Narrowing
     ;; here would lose f64 precision and, because a Clojure `Float` prints a

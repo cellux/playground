@@ -1,7 +1,29 @@
 (ns omkamra.dsp.tests.interpreter
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]
             [omkamra.dsp.harness.fixtures :refer [one-pole]]))
+
+(deftest unsigned-int-literals-are-the-signed-value-they-name
+  ;; `DSP-T10`: an `:int` literal above `Integer/MAX_VALUE` is written in its
+  ;; unsigned spelling and has to compile to the same signed slot as its negative
+  ;; equivalent, on every target that runs a function entry. The refusal for a
+  ;; value outside the window is pinned in the shared refusals table.
+  (let [compiled (fn [target body]
+                   (dsp/compile {:dsp/kind :function
+                                 :name 'unsigned-probe
+                                 :params [{:name 'sample :type :float}]
+                                 :return-type :int
+                                 :body [body]}
+                                {:target target :entry :function}))
+        value (fn [target body]
+                (long (dsp/invoke (compiled target body) 0.0)))]
+    (doseq [target [:interpreter :jvm]]
+      (testing (name target)
+        (is (= -65536 (value target '(+ 0 0xffff0000))))
+        (is (= -1 (value target '(+ 0 0xffffffff))))
+        (is (= -2147483648 (value target '(+ 0 0x80000000))))
+        (is (= 2147483647 (value target '(+ 0 0x7fffffff))))
+        (is (= -65536 (value target '(+ 0 -65536))))))))
 
 (deftest interpreter-f64-is-the-precision-reference
   (let [artifact (dsp/compile one-pole {:target :interpreter
