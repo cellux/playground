@@ -790,25 +790,68 @@ changed, so the browser and DSP gates are unaffected.
 
 ---
 
+## 2027-01-02T01:20Z — P10a: the kernel's `:state` shapes in `omkamra.xmp.state`
+
+P10 was broken into sub-phases in `PHASES.md` (P10a–P10g). This is the first, and
+it is the prerequisite for the whole refactor: the linker matches a record passed
+to a `:struct` parameter against the parameter's struct by the *entry's*
+`:struct-name`, so a helper can only stop being `^:process-scoped` once the
+kernel's `:state` declares its shapes with `dsp/defstruct`. An entry state
+written inline as `:fields` can never satisfy one.
+
+- **`omkamra.xmp.state`** gains `player-state` (60 fields) and `voice-state`
+  (161 fields), declared with `omkamra.dsp.layout/defstruct` beside the `:data`
+  shapes. Their field vectors are the kernel's own, moved **verbatim** — comments
+  and all — by extracting each bracket-balanced `:fields` vector from
+  `kernel.cljc` and re-wrapping it in a struct, so no field or comment was
+transcribed by hand. `cljfmt` reindented the result.
+- **`omkamra.xmp.kernel`**'s `:state` is now
+  `{:name player :struct state/player-state}` and
+  `{:name voices :size 192 :struct state/voice-state}`.
+- **The layout is unchanged, proven not assumed.** The `:abi`'s `:records`
+  entries differ from a pre-change snapshot (`/tmp/kernel-before.edn`) only by
+  the new `:struct` key: every field's `:path`, `:type`, `:offset` and `:size`
+  is identical, `record-offsets` agree on interpreter and JVM, and
+  `:voices.discharge-right` is still offset `30786`. `record-offsets` counts 227
+  named leaves, as before.
+- **Gate:** XMP suite green **202 tests / 3,764 assertions / 0 failures**; the
+  `:omkamra.xmp` Shadow build compiles (176 files, 5 compiled, **0 warnings**);
+  `clj-kondo`/`cljfmt` clean on both touched paths. `state.cljc` still requires
+  only `omkamra.dsp.layout`, so `D77` holds.
+
+**Not done in P10a.** The nested `lfo-state`/`filter-state` shapes (P10b) and all
+146 helper conversions (P10c–P10e). A first `tools/reload` after the edit failed
+because it had unloaded `omkamra.xmp.state` but compiled `kernel` before
+reloading it; a direct reload of `state` then a `tools/reload` of `kernel`
+resolved it (the transient, not a source problem).
+
+---
+
 ## HANDOFF
 
 *(Single handoff. The four per-phase handoff sections that had accumulated
 between entries — `## HANDOFF`, `after P8b`, `after P9`, `after P8c` — were
 consolidated into this one; no pending item was dropped.)*
 
-**Next:** P10 — the `omkamra.xmp` proving refactor (§3.11). P8 (all of a/b/c)
-and P9 are done. The remaining order:
+**Next:** P10b — nested `lfo-state`/`filter-state` shapes (§3.11 step 1,
+nesting). P10 was broken into P10a–P10g in `PHASES.md`; **P10a is done** (the
+kernel's `:state` now declares `state/player-state` and `state/voice-state`,
+the prerequisite for any helper to take a `:struct` parameter). The remainder,
+in order:
 
-1. add the `:state`-side shapes to `omkamra.xmp.state`, beside the `:data`
-   shapes that P8c put there: `player-state` (the kernel's `player` fields),
-   `lfo-state` (`phase`/`rate`/`depth`/`type`), `filter-state`, and
-   `voice-state` embedding `vib`/`trem`/`panb`/`insvib` as nested `lfo-state`
-   sub-records. `state` must still require only `omkamra.dsp.layout`, never
-   `omkamra.dsp`, so `D77` holds;
-2. convert the 146 `^:process-scoped` helpers to `:struct`/`[:struct]`
-   parameters — `sequencer.cljc` (10), `mixer.cljc` (18), `voices.cljc` (117);
-3. replace magic numbers, `trunc-div`, flag ops, `if`-chains and duplication per
-   §3.11 steps 3–5, extending the `data-field` conversion P8c began.
+- **P10b** — add `lfo-state` (`phase`/`rate`/`depth`/`type`) and `filter-state`,
+  and make `voice-state` embed `vib`/`trem`/`panb`/`insvib` as nested
+  `lfo-state` sub-records; decide and record where the LFO memory/sweep fields
+  live. Update the `:voices.vib.phase`-style key paths (`kernel_test.clj`,
+  `tests/reference.clj`); `state` must still require only `omkamra.dsp.layout`.
+- **P10c–P10e** — convert the 146 `^:process-scoped` helpers to
+  `:struct`/`[:struct]` parameters — `sequencer.cljc` (9), `mixer.cljc` (18),
+  `voices.cljc` (117). P10c pulls in the `voices` helpers the sequencer calls.
+- **P10f** — magic numbers, `trunc-div`, flag ops, `if`-chains and duplication
+  per §3.11 steps 3–5, extending the `data-field` conversion P8c began.
+- **P10g** — the P10 gate: corpus parity against a fresh-JVM pre-refactor
+  baseline (`XMP-T11`), `dsp/compile` time and JS/Wasm artifact size, the browser
+  `D77` check, zero `^:process-scoped`.
 
 **Then:** P11 — tooling, docs, and the final gate: `.clj-kondo` hooks for
 `omkamra.dsp.layout/defstruct` `:params`/`:process :data`; mark `DSP-T9` and
@@ -822,9 +865,11 @@ record parameters, and P8's `data-field` now *have* browser checks (the source,
 reference-instrument, compiler-equivalence, and testbed checks), which is the
 pattern the others can follow.
 
-**Verified state.** XMP JVM suite **202/3,764 / 0 failures** (re-run green this
-session; its four-target compile test now runs in parallel, ~40 s); `:omkamra.xmp`
-browser build 0 warnings; kernel compiles for all
+**Verified state.** XMP JVM suite **202/3,764 / 0 failures** (re-run green after
+P10a; its four-target compile test now runs in parallel); `:omkamra.xmp` browser
+build compiles with 0 warnings; the kernel's ABI is byte-identical to the
+pre-P10a snapshot but for the new `:struct` key (see the P10a entry); kernel
+compiles for all
 four targets; `clj-kondo`/`cljfmt` clean on touched paths. The DSP `run-all!` was
 last green at P9 — **549/4,096** (JVM), **96/96** (page), **63/63** (js),
 **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage **96, 0 unowned** — and

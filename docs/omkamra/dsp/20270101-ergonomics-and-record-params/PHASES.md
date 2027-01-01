@@ -241,6 +241,56 @@ numbers become `def` constants; control flow simplified; duplication collapsed;
 fresh-JVM pre-refactor baseline; browser build + `D77` check; compile-time and
 artifact-size measurement.
 
+P10 is worked in sub-phases, one testable slice each (as P7 and P8 were). The
+ordering matters: a helper may only take a `:struct` parameter once the entry's
+`:state` declares that shape, so the shapes come first.
+
+### P10a — `:state` shapes in `omkamra.xmp.state` (§3.11 step 1, shapes) *(done)*
+
+`player-state` and `voice-state`, defined with
+`omkamra.dsp.layout/defstruct` beside the `:data` shapes (their field vectors
+moved verbatim, comments included); the kernel's `:state` now declares
+`{:name player :struct state/player-state}` and
+`{:name voices :size 192 :struct state/voice-state}`. This is the prerequisite:
+the linker matches a record passed to a `:struct` parameter by the *entry's*
+`:struct-name`, so an inline `:fields` entry state could never satisfy one.
+
+**Gate (met):** the ABI's record fields are byte-identical to the pre-change
+snapshot (only `:struct` is added to each record entry); `record-offsets` agree
+on interpreter and JVM; XMP suite green **202/3,764**; the `:omkamra.xmp`
+browser build compiles (176 files, 5 compiled, 0 warnings); `clj-kondo`/`cljfmt`
+clean. `state.cljc` still requires only `omkamra.dsp.layout` (`D77`).
+
+### P10b — nested `lfo-state` and `filter-state` shapes (§3.11 step 1, nesting)
+
+Add `lfo-state` (the four shared fields `phase`/`rate`/`depth`/`type`) and
+`filter-state`, and make `voice-state` embed `vib`/`trem`/`panb`/`insvib` as
+nested `lfo-state` sub-records — the LFO memory/sweep fields this leaves flat is
+a decision to record. Update the flat `vib-*`/`trem-*`/`panb-*`/`insvib-*`
+accesses and the `:voices.vib.phase`-style key paths in `kernel_test.clj` and
+`tests/reference.clj`. Corpus values are offset-independent, so the parity
+baseline still holds.
+
+### P10c — `sequencer.cljc` record parameters (§3.11 step 2)
+
+The 9 `^:process-scoped` sequencer helpers (`begin!`, `apply-speed`,
+`apply-extended`, `apply-row-delay`, `apply-clock`, `read-channel`, `read-row`,
+`start-row`, `begin-tick`) take `player`/`voices` explicitly. This pulls in the
+`voices` helpers they call (`clear-flag`, `defer-event`, `apply-event`,
+`run-delay`, `tick`, `publish-position`), so those convert in the same slice.
+
+### P10d — `mixer.cljc` record parameters (§3.11 step 2)
+
+### P10e — `voices.cljc` record parameters (§3.11 step 2)
+
+### P10f — magic numbers, control flow, duplication (§3.11 steps 3–5)
+
+### P10g — the P10 gate (§3.11, §5)
+
+Corpus parity against a fresh-JVM pre-refactor baseline (`XMP-T11`);
+`dsp/compile` time and JS/Wasm artifact size before and after; the browser
+`D77`/`cljs-runtime` check; zero `^:process-scoped`.
+
 ## P11 — Tooling, docs, and final gate (§3.12, §5)
 
 `.clj-kondo` hooks updated; supersessions marked (`DSP-T9`, `DSP-T10`);
