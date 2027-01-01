@@ -187,6 +187,39 @@
                            #js {:type "error"
                                 :message (.-message error)})))))))
 
+;; The hot loops call these, rather than binding a `let` inside a `dotimes`.
+;; Squint compiles such a `let` to an immediately-invoked arrow, and whether V8
+;; can elide that closure is exactly the engine's escape analysis -- a per-block
+;; allocation the runtime zero-allocation check then measures and a browser
+;; upgrade can turn on or off. A named function call allocates no closure, so
+;; keeping the loops `let`-free removes the knob the engine was turning.
+(defn store-control!
+  "Write one control's value into the reused `process-args` array.
+
+  Nested `if` rather than `and`: Squint expands `and` to an `if`/`let` it wraps
+  in an immediately-invoked arrow, so the `and` was a closure per control per
+  block. A bare `if` in expression position compiles to a ternary."
+  [process-args index parameters name default]
+  (aset process-args index
+        (if (aget parameters name)
+          (if (pos? (.-length (aget parameters name)))
+            (aget (aget parameters name) 0)
+            default)
+          default)))
+
+(defn copy-input-channel!
+  "Copy one input channel into the kernel's linear-memory input region."
+  [view source channel frames input-index stride-index]
+  (dotimes [frame frames]
+    (aset view (+ input-index (* channel stride-index) frame)
+          (aget source frame))))
+
+(defn copy-output-channel!
+  "Copy one kernel-written channel out of linear memory into `target`."
+  [view target base frames]
+  (dotimes [frame frames]
+    (aset target frame (aget view (+ base frame)))))
+
 (defclass DSPWasmProcessor
   (extends AudioWorkletProcessor)
   (constructor [this options]
@@ -248,22 +281,18 @@
                            control-defaults (.-control-defaults this)
                            control-offset (.-control-offset this)]
                        (dotimes [control (.-length control-names)]
-                         (let [name (aget control-names control)
-                               parameter (aget parameters name)
-                               value (if (and parameter (pos? (.-length parameter)))
-                                       (aget parameter 0)
-                                       (aget control-defaults control))]
-                           (aset process-args (+ control-offset control) value)))
+                         (store-control! process-args (+ control-offset control)
+                                         parameters (aget control-names control)
+                                         (aget control-defaults control)))
                        ;; Write the input the kernel reads, up-mixing by
                        ;; repeating the last supplied channel when the kernel
                        ;; declares more than the graph connected.
                        (when (pos? input-wanted)
                          (dotimes [channel input-wanted]
-                           (let [source (aget input-channels
-                                              (min channel (dec input-count)))]
-                             (dotimes [frame frames]
-                               (aset view (+ input-index (* channel stride-index) frame)
-                                     (aget source frame))))))
+                           (copy-input-channel!
+                            view
+                            (aget input-channels (min channel (dec input-count)))
+                            channel frames input-index stride-index)))
                        ;; One call for the whole block (D40): the kernel writes
                        ;; every channel itself.
                        (if (pos? input-wanted)
@@ -280,10 +309,9 @@
                        ;; Copy each channel the kernel wrote back out, and
                        ;; silence the ones it did not.
                        (dotimes [channel channels]
-                         (let [target (aget output-channels channel)
-                               base (+ output-index (* channel stride-index))]
-                           (dotimes [frame frames]
-                             (aset target frame (aget view (+ base frame))))))
+                         (copy-output-channel!
+                          view (aget output-channels channel)
+                          (+ output-index (* channel stride-index)) frames))
                        (dotimes [channel (max 0 (- output-count channels))]
                          (.fill (aget output-channels (+ channels channel)) 0))
                        true))))))))

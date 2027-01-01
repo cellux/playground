@@ -97,6 +97,19 @@
      {:bytes (when (every? some? samples) (apply min samples))
       :rounds samples})))
 
+(defn version
+  "The browser's own version, or nil.
+
+  Recorded beside a measurement so a browser upgrade is a fact in the result
+  rather than a mystery in a change: an allocation figure taken from V8's heap
+  moves with the engine (Trap `DSP-T12`), and a counter that is engine-independent
+  still wants say *which* engine produced the run."
+  [session]
+  (let [v (send session "Browser.getVersion")]
+    (when (and (map? v) (not (spel/anomaly? v)))
+      (select-keys (into {} (map (fn [[k val]] [(keyword k) val]) v))
+                   [:product :revision :userAgent :jsVersion]))))
+
 (defn attachment
   "Attach to `session`'s subordinate targets and report what answered.
 

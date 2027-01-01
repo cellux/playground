@@ -27,7 +27,8 @@
             [omkamra.dev.systems :as systems]
             [omkamra.dsp.harness.bench :as bench]
             [omkamra.dsp.harness.cdp :as cdp]
-            [omkamra.dsp.harness.conformance :as conformance]))
+            [omkamra.dsp.harness.conformance :as conformance]
+            [omkamra.dsp.harness.worklet :as worklet]))
 
 (def testbed-path
   "Browser testbed page served by `:on-demand-http`."
@@ -361,40 +362,23 @@
   of magnitude away from that noise, so nothing here is delicate except the floor."
   5)
 
-(def adapter-allocation-fraction
-  "How much of the control's allocation an adapter may reach before the check fails.
-
-  A *fraction of the control*, not an absolute number of bytes, and that is a
-  measurement talking. This instrument resolves tens of bytes per block and not
-  single bytes: the same adapter measures 0 on one run and 10 to 15 bytes per block
-  on the next, with the page otherwise idle, and the swings are V8's own bookkeeping
-  rather than the loop's. An absolute limit in that range would fail on drift. The
-  control is one typed array per block, retained, and reads 136 to 166 bytes per
-  block, so even a fraction is a moving target: a bound of a tenth sits at 14 to 17
-  bytes -- a boxed number's worth -- and the drifted runs reach 0.11 of it, which is
-  why the bound is 0.15 rather than 0.1.
-
-  What that buys and what it costs are both worth stating: a view, a closure or an
-  array per block is an order of magnitude over this bound and cannot hide, and a
-  single boxed number is at the edge of what the instrument can see at all. The
-  syntactic half of the check -- `harness.worklet` scanning the emitted adapter for
-  a view, a literal, a spread or a bound function -- is the half that is
-  deterministic, and it is why a marginal runtime bound is acceptable."
-  0.15)
-
 (defn- adapter-figure
   "One measured adapter figure for `target` at `precision`, with its guards.
 
-  The numbers, and why each is there -- the whole lesson of this arm is that a
-  zero-allocation check which cannot tell a deleted loop from a clean one reports a
-  comfortable zero either way:
+  The *gate* is the allocation count, not the byte figure:
 
-  - `:bytes-per-block` is the adapter's allocation, with the floor of the same
-    harness call measured in the same run taken out of it;
-  - `:control-bytes-per-block` is the *same loop with one typed array per block,
-    retained*, and it is the calibration: `:fraction` is the adapter's figure over
-    it, and `adapter-allocation-fraction` is the bound. A run that cannot see its own
-    control proves nothing about anything, so that is a failure too;
+  - `:adapter-allocation-count` is how many typed-array `new`s the adapter's
+    `process()` performed over `blocks` blocks, counted in the page by wrapping
+    the constructors (`testbed.cljs`). It is exact and identical on every engine,
+    which is what the byte budget was not: `Runtime.getHeapUsage` is quantized to
+    heap pages at this scale, so the per-block figure it yielded was really
+    `page/blocks` and moved when Chrome changed how it pages (`DSP-T12`).
+  - `:control-allocation-count` is the same count over the deliberately
+    allocating control; a run that cannot see its own control proves nothing, so
+    that is a failure too;
+  - `:bytes-per-block` and `:control-bytes-per-block` are kept as *diagnostics*
+    only -- reported so a reader can see the heap instrument's number, never a
+    verdict, for the reason above;
   - `:sample` is the first output sample after the run, which is what says the loop
     ran -- a loop V8 deleted and a kernel that threw on every call both leave it
     untouched (a failed page call arrives as a CDP anomaly, not an exception, so
@@ -406,46 +390,58 @@
                               (str "(a) => window.omkamraDspTestbed." hook
                                    "(a[0], a[1], a[2])")
                               (to-array [(name target) (name precision) (int n)])))
+        ;; Run the loop under the counter, returning `[sample count]`.
+        counted (fn [hook]
+                  (let [result (page/evaluate
+                                page
+                                (str "(a) => { const t = window.omkamraDspTestbed;"
+                                     " t.adapterCountStart();"
+                                     " return t." hook "(a[0], a[1], a[2])"
+                                     ".then((s) => [s, t.adapterCountStop()]); }")
+                                (to-array [(name target) (name precision) (int blocks)]))]
+                    (when (and (sequential? result) (= 2 (count result)))
+                      (vec result))))
+        ;; The byte instrument, kept as a diagnostic.
         floor (cdp/growth session (fn [] (call "adapterRun" 0)) rounds)
         total (cdp/growth session (fn [] (call "adapterRun" blocks)) rounds)
         control (cdp/growth session (fn [] (call "adapterRunAllocating" blocks)) rounds)
         sample (call "adapterRun" 100)
+        adapter-counted (counted "adapterRun")
+        control-counted (counted "adapterRunAllocating")
+        adapter-count (second adapter-counted)
+        control-count (second control-counted)
         per-block (fn [measured]
                     (when (and (:bytes floor) (:bytes measured))
                       (/ (- (long (:bytes measured)) (long (:bytes floor)))
                          (double blocks))))
         adapter-bytes (per-block total)
         control-bytes (per-block control)
-        usable-control? (and control-bytes (pos? control-bytes))
-        fraction (when (and usable-control? adapter-bytes)
-                   (/ adapter-bytes control-bytes))
         rendered? (and (number? sample)
                        (not (zero? (double sample)))
                        (Double/isFinite (double sample)))]
     {:target target
      :precision precision
+     :adapter-allocation-count adapter-count
+     :control-allocation-count control-count
      :bytes-per-block adapter-bytes
      :control-bytes-per-block control-bytes
-     :fraction fraction
      :sample (when (number? sample) sample)
      :failures
      (cond-> []
-       (nil? adapter-bytes)
-       (conj [target precision "the adapter's allocation could not be measured"])
+       (nil? adapter-counted)
+       (conj [target precision "the allocation counter did not answer"])
 
-       (not usable-control?)
-       (conj [target precision
-              (str "the control measured " (pr-str control-bytes)
-                   " bytes per block, so this run has no scale to judge the "
-                   "adapter against and its verdict means nothing")])
+       (and adapter-counted (nil? control-count))
+       (conj [target precision "the allocating control's count did not answer"])
 
-       (and usable-control? (or (nil? fraction)
-                                (> fraction adapter-allocation-fraction)))
+       (and (some? control-count) (zero? (long control-count)))
        (conj [target precision
-              (str "the adapter allocates " adapter-bytes " bytes per block, "
-                   (when fraction (str (Math/round (* 1000.0 fraction)) " thousandths"))
-                   " of the control's " control-bytes ", over "
-                   adapter-allocation-fraction)])
+              "the allocating control counted nothing, so the counter cannot see an allocation"])
+
+       (and (some? adapter-count) (pos? (long adapter-count)))
+       (conj [target precision
+              (str "the adapter allocated " adapter-count " object(s) over "
+                   blocks " blocks")])
 
        (not rendered?)
        (conj [target precision
@@ -467,9 +463,10 @@
      control (`adapter-figure`);
   3. put the page's scope globals back (`adapter-scope-off`), whatever happened.
 
-  Returns `{:passed? :limit :figures :attachment :failures :detail}`, with
+  Returns `{:passed? :engine :figures :attachment :failures :detail}`, with
   `:failures` as `[[target precision reason] ...]` so a verdict can report them in
-  the same shape as everything else."
+  the same shape as everything else, and `:engine` the browser the run measured
+  under so a Chrome change is a fact in the result and not a mystery in a diff."
   [page session]
   (let [read-attachment (cdp/attachment session)
         _ (page/evaluate page "() => window.omkamraDspTestbed.workletProbe()")
@@ -483,24 +480,43 @@
                                             :precision precision
                                             :blocks budget-blocks
                                             :rounds adapter-rounds})))
-            failures (into [] (mapcat :failures) figures)
-            ;; The worst ratio a passing run saw, in thousandths, so the detail line
-            ;; reports the margin rather than a bare pass.
-            worst (when-let [fractions (seq (keep :fraction figures))]
-                    (Math/round (* 1000.0 (apply max fractions))))]
+            ;; The deterministic half: the emitted module itself, scanned for the
+            ;; allocation sites a code edit could reintroduce (a view, a literal, a
+            ;; spread, a bound function, a Squint `let` closure). Engine-independent
+            ;; by construction, where the runtime figure above must be read against
+            ;; an engine (`DSP-T12`).
+            scan (into {}
+                       (map (fn [target]
+                              [target (worklet/allocation-findings
+                                       (worklet/adapter-source target))]))
+                       budget-targets)
+            scan-failures (into []
+                                (for [[target findings] scan
+                                      finding findings]
+                                  [target nil
+                                   (str "the emitted adapter has " (:why finding)
+                                        " in its render path (line " (:line finding) ")")]))
+            failures (into (vec (mapcat :failures figures)) scan-failures)
+            engine (cdp/version session)
+            ;; The worst count a figure saw: exact, always 0 when the arm passes,
+            ;; so the detail says something a heap figure could not.
+            worst-count (apply max 0 (keep :adapter-allocation-count figures))
+            engine-note (when-let [product (:product engine)] (str "; engine " product))]
         {:passed? (empty? failures)
-         :limit adapter-allocation-fraction
+         :engine engine
+         :scan scan
          :figures figures
          :attachment attachment
          :failures failures
          :detail
          (if (empty? failures)
-           (str (count figures) " adapter render paths allocate nothing this "
-                "instrument can see (worst " worst " thousandths of the control); "
+           (str (count figures) " adapter render paths allocated "
+                worst-count " typed-array object(s) (the counter is exact); "
                 "every control registered, and " (count (:worklets attachment))
-                " AudioWorklet target(s) were announced and not addressable")
+                " AudioWorklet target(s) were announced and not addressable"
+                engine-note)
            (str (count failures) " of " (count figures)
-                " adapter paths failed, or their controls did not"))})
+                " adapter paths failed, or their controls did not" engine-note))})
       (finally
         (page/evaluate page "() => window.omkamraDspTestbed.adapterScopeOff()")))))
 

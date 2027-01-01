@@ -230,14 +230,15 @@
   A fixture for the same reason the measurements are one: the numbers come from a
   real page run, and what these tests are about is what a verdict does with them."
   {:passed? true
-   :limit 0.15
-   :figures [{:target :js :precision :f32 :bytes-per-block 4.6
-              :control-bytes-per-block 136.3 :fraction 0.034 :failures []}
-             {:target :wasm :precision :f32 :bytes-per-block 9.5
-              :control-bytes-per-block 152.6 :fraction 0.062 :failures []}]
+   :engine {:product "HeadlessChrome/161.0.8219.4"}
+   :scan {:js [] :wasm []}
+   :figures [{:target :js :precision :f32 :adapter-allocation-count 0
+              :control-allocation-count 20000 :bytes-per-block 4.6 :failures []}
+             {:target :wasm :precision :f32 :adapter-allocation-count 0
+              :control-allocation-count 20000 :bytes-per-block 9.5 :failures []}]
    :attachment {:types ["worklet"] :sessions 1 :worklets ["a"] :addressable? false}
    :failures []
-   :detail "2 adapter render paths allocate nothing this instrument can see"})
+   :detail "2 adapter render paths allocated 0 typed-array object(s) (the counter is exact)"})
 
 (def browser-measurements
   "What a browser run measures, in the shape `harness.browser` reports it.

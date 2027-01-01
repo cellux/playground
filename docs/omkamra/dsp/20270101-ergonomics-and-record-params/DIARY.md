@@ -158,6 +158,55 @@ multi-touch capture/linker change that P1b also needs.
 
 ---
 
+## 2027-01-01T18:38Z — the runtime zero-allocation check, made engine-independent
+
+*(The two entries above were timestamped by estimate; this one is the session's
+real clock, so it sorts before them. Append-only, so it is left there.)*
+
+After this entry: `run-all!` green — JVM **477 tests / 3,888 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **367 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**, and the zero-allocation arm
+passing.
+
+The `run-all!` failure recorded earlier was not a regression and could not be
+re-baselined away: the runtime arm read `Runtime.getHeapUsage`, which is V8's
+heap and at this scale is quantized to heap pages. Measured directly, the same
+loop grows one page at 10k blocks and the *same* page at 20k, and a js loop
+returns to the floor at 40k — so the per-block figure was `page/blocks`, not an
+allocation (`DSP-T12`). A sampling profiler (`HeapProfiler.startSampling`) would
+have attributed allocations by stack, but this `chrome-headless-shell` answers it
+with an empty profile, so option 1 was unavailable.
+
+Replaced it with two engine-independent instruments:
+
+- **A typed-array allocation counter.** `testbed.cljs` wraps `Float32Array` and
+  `Float64Array` in a counting `Proxy` for the duration of the measured loop
+  (`adapterCountStart`/`adapterCountStop`); `harness.browser/adapter-figure`
+  counts the adapter's `process()` and the deliberately-allocating control. The
+  count is exact and identical on every engine, and the control (20,000 `new`s
+  over 20,000 blocks) proves the counter sees an allocation. The heap figure is
+  kept as a diagnostic only.
+- **A closure pattern in the deterministic scan.** `harness.worklet`
+  `allocation-patterns` gained `:closure` (a Squint `(() => { const …` arrow),
+  and `measure-adapter-zero-alloc!` now reports the scan of the *served* adapter
+  next to the runtime count, as a failure when either is dirty.
+- **Engine pin.** `harness.cdp/version` records the browser's product/revision in
+  the result and its detail, so an engine change is a fact in the result.
+
+Both adapters were hoisted so there is nothing for escape analysis to decide:
+Squint compiles a `let`/`and`/`or`/`cond` inside a loop to an immediately-invoked
+arrow, and the wasm `process` body now has **0** such arrows and the js one **1**
+(the structural `loop` codegen), down from 3 and 7. The loop bodies call named
+helpers, which allocate no closure. `DSP-T12` records the resolution.
+
+**A real bug, caught by the check itself.** The first js hoist read `event-set` at
+`control-offset + control` instead of `control`, so no control was written and the
+adapter rendered `NaN`; the zero-allocation probe's "the loop produced no sample"
+guard caught it, and the fix is confirmed by the browser suite's event-splitting
+checks (all 94 pass).
+
+---
+
 ## HANDOFF
 
 **Next:** P4b — `update-field!` state shorthand (§3.8 shorthand half). It needs
@@ -172,19 +221,9 @@ far — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, and
 P4a's derived builtins. `run-all!` has not been run this session; the JVM tests
 only compile the IR for JavaScript and Wasm.
 
-**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 477/3,888 (run
-twice). `run-all!` was attempted once and the browser suite then re-run alone:
-`run-browser` is `:passed? true`, 94/94 checks, so the shared `.cljc` changes do
-not break the browser runtime. The `run-all!` `:passed? false` was three
-independent things, none caused by this work:
-
-- the AudioWorklet event checks never got `events-ready` (`DSP-T6`), aborting the
-  page chain — which is also why coverage named three needles stale and parity
-  read INCOMPLETE; a clean browser run passes them;
-- the JVM suite's `tests.sequencer` allocation assertion failed only while it ran
-  concurrently with the browser run; it passes alone (2/2);
-- the `zero-alloc wasm/f32` and `/f64` budget, which *does* reproduce on a clean
-  run. It is the Playwright/Chrome upgrade (1.66.1 / Chrome for Testing
-  161.0.8219.4) moving the engine-side heap reading of an *unchanged* adapter —
-  `harness.worklet/allocation-findings` is clean and no adapter-path file was
-  touched. Recorded as **`DSP-T12`** in `src/omkamra/dsp/TRAPS.md`.
+**Verified state:** `run-all!` is green at 477/3,888 (JVM), 94/94 (page), 62/62
+(js), 65/65 (wasm), parity complete and coverage total. The earlier `:passed?
+false` was the worklet silence (`DSP-T6`), load noise in the JVM allocation
+budget, and a runtime zero-allocation arm that measured V8 heap paging — the last
+now fixed by counting typed-array allocations in the page and scanning the served
+adapter, with the browser engine recorded (`DSP-T12` has the detail).

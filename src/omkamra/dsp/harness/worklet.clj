@@ -120,7 +120,16 @@
    [:object-literal #"[=(,]\s*\{[^}]*\}" "an object literal allocates"]
    [:array-literal #"[=(,]\s*\[[^\]]*\]" "an array literal allocates"]
    [:spread #"\.\.\." "a spread builds an argument array"]
-   [:bind #"\.bind\s*\(" "bind allocates a bound function"]])
+   [:bind #"\.bind\s*\(" "bind allocates a bound function"]
+   ;; Squint compiles a `let`/`and`/`or`/`cond` in expression or loop-body position
+   ;; into an immediately-invoked arrow, `(() => { const …`. Whether V8 elides
+   ;; that closure is the engine's escape analysis, which is exactly what a
+   ;; browser upgrade can change -- so the adapters avoid it (their loop bodies
+   ;; call named helpers), and a reappearing one is caught here. The pattern
+   ;; requires `const`: Squint's `loop` codegen is also an arrow, but it binds
+   ;; `let` counters inside a `while`, and that closure is structural rather than a
+   ;; `let` a code edit introduced.
+   [:closure #"\(\(\) => \{\s*const" "an immediately-invoked arrow binds a closure"]])
 
 (defn- balanced-block
   "The `{...}` from the first `{` at or after `from`, by brace count.

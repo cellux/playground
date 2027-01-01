@@ -317,3 +317,12 @@ the browser revision, re-baseline `adapter-allocation-fraction` as a deliberate
 decision, or read the runtime arm as advisory and gate on the syntactic scan.
 Raising the bound just to silence it weakens the one arm that can see a per-block
 allocation the scan cannot.
+
+**Resolved (2027-01-01, the same session it was recorded).** The runtime arm no
+longer gates on `Runtime.getHeapUsage`: `harness.browser/adapter-figure` counts
+typed-array allocations in the page by wrapping the constructors
+(`testbed.cljs`), which is exact and identical on every engine, and
+`harness.worklet/allocation-patterns` gained a closure pattern so the emitted
+adapter is scanned as well. The heap figure is kept as a *diagnostic* only. The
+trap stays as the reason the byte instrument is not a gate, and as the recipe for
+recognising engine-side movement in any future heap reading.

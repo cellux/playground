@@ -221,6 +221,115 @@
     (set! (.-ready this) true)
     kernel))
 
+;; The hot path calls these instead of binding a `let` (or an `and`/`or`/`cond`)
+;; inside a loop: Squint compiles those to an immediately-invoked arrow, and
+;; whether V8 elides that closure is the engine's escape analysis, so a per-block
+;; allocation would come and go with a browser upgrade. A function call allocates
+;; no closure, and a `let` at a function body's top compiles to statements rather
+;; than an arrow, so the loop bodies are kept plain.
+;;
+;; Public because the class body is opaque to clj-kondo (its `defclass` hook
+;; replaces the body with `(def Name nil)`), exactly as `set-up!` and
+;; `handle-message!` are: a private function only the class body calls reads as
+;; unused.
+(defn- store-control!
+  "Write one control's positional value unless an event has latched it.
+
+  `event-index` and `slot` are different: the event latch is indexed by control
+  ordinal, the positional ABI by `control-offset + ordinal`."
+  [process-args event-set event-index slot parameters name default]
+  (if (zero? (aget event-set event-index))
+    (aset process-args slot
+          (if (aget parameters name)
+            (if (pos? (.-length (aget parameters name)))
+              (aget (aget parameters name) 0)
+              default)
+            default))
+    nil))
+
+(defn store-controls!
+  [process-args event-set control-names control-defaults control-offset parameters]
+  (dotimes [control (.-length control-names)]
+    (store-control! process-args event-set control (+ control-offset control)
+                    parameters (aget control-names control)
+                    (aget control-defaults control))))
+
+(defn missing-inputs?
+  "True when the kernel wants more input planes than the callback supplied."
+  [input-channels input-channels-wanted]
+  (if (pos? input-channels-wanted)
+    (< (if input-channels (.-length input-channels) 0) input-channels-wanted)
+    false))
+
+(defn events-ready?
+  "True when buffered events may be applied and the block can be split."
+  [this frames]
+  (if (.-events-ready this)
+    (if (pos? (.-event-count this))
+      (<= frames (.-max-block-frames this))
+      false)
+    false))
+
+(defn zero-scratch-input!
+  [scratch-in channels]
+  (dotimes [channel channels]
+    (.fill (aget scratch-in channel) 0)))
+
+(defn- copy-range!
+  "Copy `length` samples from `source` at `offset` into `target` at 0."
+  [source target offset length]
+  (dotimes [index length]
+    (aset target index (aget source (+ offset index)))))
+
+(defn copy-split-input!
+  [input-channels scratch-in input-channels-wanted offset length]
+  (dotimes [channel (min input-channels-wanted (.-length input-channels))]
+    (copy-range! (aget input-channels channel) (aget scratch-in channel)
+                 offset length)))
+
+(defn copy-split-output!
+  [scratch-out output-channels channels offset length]
+  (dotimes [channel channels]
+    (dotimes [index length]
+      (aset (aget output-channels channel) (+ offset index)
+            (aget (aget scratch-out channel) index)))))
+
+(defn- whole-block-output
+  [output-channels kernel-channels]
+  (if (= 1 kernel-channels) (aget output-channels 0) output-channels))
+
+(defn- whole-block-input
+  [this input-channels input-channels-wanted missing-inputs]
+  (if (pos? input-channels-wanted)
+    (if missing-inputs
+      (if (= 1 input-channels-wanted)
+        (aget (.-scratch-in this) 0)
+        (.-scratch-in this))
+      (if (= 1 input-channels-wanted)
+        (aget input-channels 0)
+        input-channels))
+    nil))
+
+(defn render-whole-block!
+  "No events: one kernel call for the whole block, over the callback's own planes.
+
+  `sample-rate` is passed rather than read here because `sampleRate` is a global
+  of the worklet scope, not of this module: reading it inside the class body is
+  what gives it a value, and clj-kondo cannot see the class body to resolve it."
+  [this process-args output-channels input-channels kernel-channels
+   input-channels-wanted missing-inputs frames sample-rate]
+  (let [output (whole-block-output output-channels kernel-channels)
+        input (whole-block-input this input-channels input-channels-wanted missing-inputs)]
+    (if (some? input)
+      (do (aset process-args 0 input)
+          (aset process-args 1 output)
+          (aset process-args 2 frames)
+          (aset process-args 3 sample-rate))
+      (do (aset process-args 0 output)
+          (aset process-args 1 frames)
+          (aset process-args 2 sample-rate)))
+    (.apply (.-process (.-kernel this)) (.-kernel this) process-args)))
+
 (defclass DSPKernelProcessor
   (extends AudioWorkletProcessor)
   (constructor [this options]
@@ -258,9 +367,7 @@
                      ;; thing to the kernel: the missing planes are zeros. That is
                      ;; not a reason to silence the block -- the kernel still has
                      ;; effects to drain and events to apply (1.4).
-                     missing-inputs (and (pos? input-channels-wanted)
-                                         (< (or (.-length input-channels) 0)
-                                            input-channels-wanted))]
+                     missing-inputs (missing-inputs? input-channels input-channels-wanted)]
                  (if (or (not (.-ready this)) (zero? channels))
                    (do
                      (dotimes [channel output-count]
@@ -270,31 +377,19 @@
                          control-names (.-control-names this)
                          control-defaults (.-control-defaults this)
                          control-offset (.-control-offset this)]
-                     (let [event-set (.-event-set this)]
-                       (dotimes [control (.-length control-names)]
-                         (when (zero? (aget event-set control))
-                           (let [name (aget control-names control)
-                                 parameter (aget parameters name)
-                                 value (if (and parameter (pos? (.-length parameter)))
-                                         (aget parameter 0)
-                                         (aget control-defaults control))]
-                             (aset process-args (+ control-offset control) value)))))
+                     (store-controls! process-args (.-event-set this) control-names
+                                      control-defaults control-offset parameters)
                      (when missing-inputs
                        ;; Zero the scratch input planes once: a missing plane
                        ;; must read as silence, not as the previous block's data.
                        ;; The kernel only reads the input, so once per block
                        ;; covers every sub-block (1.4).
-                       (let [scratch-in (.-scratch-in this)]
-                         (dotimes [channel input-channels-wanted]
-                           (.fill (aget scratch-in channel) 0))))
-                     (if (and (.-events-ready this)
-                              (pos? (.-event-count this))
-                              ;; The split renders into one `maxBlockFrames`-long
-                              ;; scratch plane, so a callback longer than that
-                              ;; cannot be split. The whole-block path below is
-                              ;; safe because it writes the callback's own arrays
-                              ;; (1.4).
-                              (<= frames (.-max-block-frames this)))
+                       (zero-scratch-input! (.-scratch-in this)
+                                            input-channels-wanted))
+                     ;; `events-ready?` folds in the split's own bound: it renders
+                     ;; into one `maxBlockFrames`-long scratch plane, so a
+                     ;; callback longer than that cannot be split (1.4).
+                     (if (events-ready? this frames)
                        ;; Split the block at the buffered event frames and apply
                        ;; each control value at its exact frame. The sub-block is
                        ;; rendered at offset 0 of preallocated scratch buffers
@@ -352,13 +447,8 @@
                                ;; the scratch's base, so the kernel renders it as
                                ;; the whole block.
                                (when input-wanted
-                                 (dotimes [channel (min input-channels-wanted
-                                                        (.-length input-channels))]
-                                   (let [source (aget input-channels channel)
-                                         target (aget scratch-in channel)]
-                                     (dotimes [index length]
-                                       (aset target index
-                                             (aget source (+ offset index)))))))
+                                 (copy-split-input! input-channels scratch-in
+                                                    input-channels-wanted offset length))
                                ;; The kernel's ABI: the input buffers (when it has
                                ;; any), then the output buffers, the frame count,
                                ;; and the sample rate.
@@ -373,39 +463,14 @@
                                (.apply (.-process kernel) kernel process-args)
                                ;; ...and copy every rendered channel back into the
                                ;; callback's own output at its offset.
-                               (dotimes [channel channels]
-                                 (let [target (aget output-channels channel)
-                                       source (aget scratch-out channel)]
-                                   (dotimes [index length]
-                                     (aset target (+ offset index)
-                                           (aget source index)))))
+                               (copy-split-output! scratch-out output-channels channels
+                                                   offset length)
                                (recur next pointer)))))
                        ;; No events: one kernel call for the whole block.
-                       (let [output (if (= 1 kernel-channels)
-                                      (aget output-channels 0)
-                                      output-channels)
-                             input (when (pos? input-channels-wanted)
-                                     (cond
-                                       missing-inputs
-                                       (let [scratch-in (.-scratch-in this)]
-                                         (if (= 1 input-channels-wanted)
-                                           (aget scratch-in 0)
-                                           scratch-in))
-                                       (= 1 input-channels-wanted)
-                                       (aget input-channels 0)
-                                       :else input-channels))]
-                         (if (some? input)
-                           (do
-                             (aset process-args 0 input)
-                             (aset process-args 1 output)
-                             (aset process-args 2 frames)
-                             (aset process-args 3 sampleRate))
-                           (do
-                             (aset process-args 0 output)
-                             (aset process-args 1 frames)
-                             (aset process-args 2 sampleRate)))
-                         (.apply (.-process (.-kernel this)) (.-kernel this)
-                                 process-args)))
+                       (render-whole-block! this process-args output-channels
+                                            input-channels kernel-channels
+                                            input-channels-wanted missing-inputs
+                                            frames sampleRate))
                      (dotimes [channel (max 0 (- output-count channels))]
                        (.fill (aget output-channels (+ channels channel)) 0))
                      true)))))))

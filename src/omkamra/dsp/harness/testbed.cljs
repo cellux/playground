@@ -7069,6 +7069,52 @@
              (.process processor input-ports output-ports parameters)))
          (aget first-output 0)))}))
 
+;; ---------------------------------------------------------------------------
+;; The runtime allocation counter
+;; ---------------------------------------------------------------------------
+;;
+;; `harness.cdp/growth` reads `Runtime.getHeapUsage`, which is V8's heap and is
+;; quantized to heap pages at this scale: the same render loop reads one page at
+;; 10k blocks and the *same* page at 20k, so the per-block figure it yields is
+;; `page/blocks`, not an allocation -- and it moves when the engine changes how
+;; it pages, which is not a statement about the adapter. A sampling heap profiler
+;; would attribute allocations by stack, but `chrome-headless-shell` answers
+;; `HeapProfiler.startSampling` with an empty profile. So the render path is
+;; counted directly instead: wrap the typed-array constructors and count the
+;; `new`s while the loop runs. The count is exact and identical on every engine,
+;; which is the property a browser upgrade cannot move.
+
+(defonce ^:private allocation-count (atom 0))
+
+(defn- counting-constructor
+  "A `Proxy` on a constructor that increments `count` on every `new`."
+  [original count]
+  (js/Proxy. original
+              #js {:construct (fn [target arguments _new-target]
+                                (swap! count inc)
+                                (js/Reflect.construct target arguments target))}))
+
+(defn adapter-count-start
+  "Wrap the typed-array constructors so a `new` inside the measured loop is
+  counted, and reset the count to zero."
+  []
+  (reset! allocation-count 0)
+  (set! (.-__omkamraSavedFloat32 js/globalThis) (aget js/globalThis "Float32Array"))
+  (set! (.-__omkamraSavedFloat64 js/globalThis) (aget js/globalThis "Float64Array"))
+  (aset js/globalThis "Float32Array"
+        (counting-constructor (aget js/globalThis "Float32Array") allocation-count))
+  (aset js/globalThis "Float64Array"
+        (counting-constructor (aget js/globalThis "Float64Array") allocation-count))
+  true)
+
+(defn adapter-count-stop
+  "Restore the typed-array constructors and return the `new`s counted since
+  `adapter-count-start`."
+  []
+  (aset js/globalThis "Float32Array" (.-__omkamraSavedFloat32 js/globalThis))
+  (aset js/globalThis "Float64Array" (.-__omkamraSavedFloat64 js/globalThis))
+  (deref allocation-count))
+
 (defn- adapter-stage!
   "The loaded adapter loop for `target` at `precision`, built once.
 
@@ -7212,6 +7258,8 @@
                ;; heap measurement.
                :adapterRun adapter-run
                :adapterRunAllocating adapter-run-allocating
+               :adapterCountStart adapter-count-start
+               :adapterCountStop adapter-count-stop
                :adapterScopeOff adapter-scope-off
                :workletProbe worklet-probe
                :caseIds (clj->js (mapv :id catalog/all-cases))})
