@@ -159,15 +159,22 @@ s}` / `{:name vs :struct [s]}`) and `:process :data`, which the plan's §3.1 lis
 they have no schema or lowering meaning until P7 (record parameters) and P8
 (typed data views), so they are collected with those phases.
 
-## P7 — `defstruct`-typed record/record-array parameters (§3.2)
+## P7 — `defstruct`-typed record/record-array parameters (§3.2) *(done)*
 
 Demand-driven top-down specialization; `:struct s` / `:struct [s]` params;
 `record-at`; nested sub-record arguments; 2- and 4-arg `copy-record!`; the
 lowering restrictions that keep `state-base = 0`; `ir/inline` rebasing guard;
-migration and removal of `^:process-scoped`.
+migration of `^:process-scoped`.
 
-**Gate:** JVM and browser suites green; the six `sharing.clj` tests and the
-testbed sharing checks migrated; zero `^:process-scoped` in `src/omkamra/dsp`.
+**Gate (met):** `run-all!` green (533/4,034 JVM, 94/94 page, 62/62 js, 65/65
+wasm, 369 cases, 0 gaps); `tests/sharing.clj`'s six tests and the testbed's
+sharing checks now take `:struct` parameters; zero `^:process-scoped`
+*annotations* remain in `src/omkamra/dsp`.
+
+**Note.** The compiler's *support* for `^:process-scoped` stays: `omkamra.xmp`
+still uses it, and the plan removes the support only after xmp migrates (§3.2
+step 3, P10/P11). What is gone from dsp is every annotation and every fixture
+that borrowed entry state by name.
 
 ## P8 — Typed `defstruct` views over `:data` regions (§3.9)
 

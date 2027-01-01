@@ -2162,26 +2162,33 @@
 ;; Shared process-level state from callees (Ext 3, P5b)
 ;; ---------------------------------------------------------------------------
 
-(dsp/defn ^:process-scoped bump-shared-counter
-  "A process-scoped callee reading and writing the entry's `counter` state."
-  []
-  (do (set! counter (+ counter 1))
-      (int->float counter)))
+;; A record-parameter callee (`§3.2`) addresses the entry's own record through an
+;; explicit parameter; this replaced `^:process-scoped`.
+(dsp/defstruct counter-state
+  [{:name n :type :int :init 0}])
+
+(dsp/defn bump-shared-counter
+  "A record-parameter callee reading and writing the entry's `counter` record."
+  {:return-type :float}
+  [{:name c :struct counter-state}]
+  (let [next (+ (:n c) 1)]
+    (do (set! (:n c) next)
+        (int->float next))))
 
 (dsp/defn shared-state-fixture
-  {:state [{:name counter :type :int :init 0}]
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
-  (bump-shared-counter))
+  (bump-shared-counter counter))
 
 (defn- shared-state-target-test
-  "Run the process-scoped fixture on one browser target and compare the running
+  "Run the record-parameter fixture on one browser target and compare the running
   counter with the interpreter. A frame-mode body calls the callee once per
   frame, so the counter is the frame number only if the callee really addresses
   the entry's own slot."
   [target]
   (let [label (if (= :wasm target) "Wasm" "JavaScript")
-        row-name (str label " process-scoped state")
+        row-name (str label " record parameter state")
         frames 4
         options {:entry :process :precision :f32}
         interpreter-art (dsp/compile shared-state-fixture
@@ -2199,14 +2206,14 @@
              (dsp/process! runner {:output out :frames frames :sample-rate 48000.0})
              (let [actual (real->vector out)]
                (require! (= actual expected)
-                         (str "the " label " process-scoped state check drifted: "
+                         (str "the " label " record parameter state check drifted: "
                               (pr-str actual) " vs " (pr-str expected)))
                (require! (= [1.0 2.0 3.0 4.0] actual)
                          (str "the " label " callee did not share the entry's"
                               " counter: " (pr-str actual)))
                {:name row-name
                 :passed? true
-                :detail (str "a process-scoped callee read and advanced the"
+                :detail (str "a record-parameter callee read and advanced the"
                              " entry's state on " label)})))))))
 
 ;; ---------------------------------------------------------------------------
@@ -6595,9 +6602,9 @@
                      (fn [] (-> (sharing-target-test :js) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm shared data callee")
                      (fn [] (-> (sharing-target-test :wasm) (.then (fn [r] [r])))))
-                   (when (selected? selection "JavaScript process-scoped state")
+                   (when (selected? selection "JavaScript record parameter state")
                      (fn [] (-> (shared-state-target-test :js) (.then (fn [r] [r])))))
-                   (when (selected? selection "Wasm process-scoped state")
+                   (when (selected? selection "Wasm record parameter state")
                      (fn [] (-> (shared-state-target-test :wasm) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm data growth")
                      (fn [] (-> (wasm-growth-target-test) (.then (fn [r] [r])))))
@@ -7097,9 +7104,9 @@
   "A `Proxy` on a constructor that increments `count` on every `new`."
   [original count]
   (js/Proxy. original
-              #js {:construct (fn [target arguments _new-target]
-                                (swap! count inc)
-                                (js/Reflect.construct target arguments target))}))
+             #js {:construct (fn [target arguments _new-target]
+                               (swap! count inc)
+                               (js/Reflect.construct target arguments target))}))
 
 (defn adapter-count-start
   "Wrap the typed-array constructors so a `new` inside the measured loop is

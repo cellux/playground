@@ -5,67 +5,68 @@
   is that a call to it still *runs* in every position a call may appear — tail,
   `if` branch, `dotimes`/`while` body, inlined or not — and that a `:void` value
   used as one is refused. The observable state is the entry's own record, reached
-  by a `^:process-scoped` helper, which is the only borrowed-state mechanism for
-  helpers until record parameters land (P7)."
+  by a record-parameter helper (`§3.2`)."
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]))
 
 (dsp/defstruct void-state
   [{:name counter :type :int :init 0}])
 
-(dsp/defn ^:process-scoped void-bump
+(dsp/defn void-bump
   {:return-type :void}
-  []
-  (set! (:counter state) (+ (:counter state) 1)))
+  [{:name s :struct void-state}]
+  (set! (:counter s) (+ (:counter s) 1)))
 
-(dsp/defn ^:process-scoped ^:inline inline-bump
+(dsp/defn ^:inline inline-bump
   {:return-type :void}
-  []
-  (set! (:counter state) (+ (:counter state) 1)))
+  [{:name s :struct void-state}]
+  (set! (:counter s) (+ (:counter s) 1)))
 
-(dsp/defn ^:process-scoped inc-and-return
+(dsp/defn inc-and-return
   {:return-type :int}
-  []
-  (set! (:counter state) (+ (:counter state) 1))
-  (:counter state))
+  [{:name s :struct void-state}]
+  (set! (:counter s) (+ (:counter s) 1))
+  (:counter s))
 
 ;; A `:void` body whose *tail* is a call to a value-returning helper: the call has
 ;; to run even though its result is discarded, which is what the lowering's
 ;; discarded-call path exists for.
-(dsp/defn ^:process-scoped void-tail-call
+(dsp/defn void-tail-call
   {:return-type :void}
-  []
-  (inc-and-return))
+  [{:name s :struct void-state}]
+  (inc-and-return s))
 
 (dsp/defn counter-entry
   {:state [{:name state :struct void-state}]
    :process {:input false :controls []}}
   []
-  (void-bump)
+  (void-bump state)
   (int->float (:counter state)))
 
 (dsp/defn inline-entry
   {:state [{:name state :struct void-state}]
    :process {:input false :controls []}}
   []
-  (inline-bump)
+  (inline-bump state)
   (int->float (:counter state)))
 
 (dsp/defn tail-call-entry
   {:state [{:name state :struct void-state}]
    :process {:input false :controls []}}
   []
-  (void-tail-call)
+  (void-tail-call state)
   (int->float (:counter state)))
 
 (dsp/defn control-entry
   {:state [{:name state :struct void-state}]
    :process {:input false :controls []}}
   []
-  (if (> (int->float (:counter state)) -1.0) (void-bump) (void-bump))
+  (if (> (int->float (:counter state)) -1.0)
+    (void-bump state)
+    (void-bump state))
   (let [n 2]
-    (dotimes [i n] (void-bump)))
-  (while (< (:counter state) 5) (void-bump))
+    (dotimes [i n] (void-bump state)))
+  (while (< (:counter state) 5) (void-bump state))
   (int->float (:counter state)))
 
 (defn- run-process

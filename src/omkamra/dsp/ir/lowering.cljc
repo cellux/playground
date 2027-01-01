@@ -1637,7 +1637,8 @@
   [env name]
   (when (contains? (:entry-bindings env) name)
     (str "`" name "` is the entry process's state, so the definition that names it"
-         " must be ^:process-scoped to address it (Ext 3)")))
+         " must take a `dsp/defstruct`-typed parameter — `{:name p :struct s}` —"
+         " to address it (or still say `^:process-scoped`, Ext 3)")))
 
 (defn- record-binding!
   [form env name]

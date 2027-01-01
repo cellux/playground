@@ -163,6 +163,15 @@
     :data-load (let [index (inline-value (:index expr) definitions state)]
                  {:statements (:statements index)
                   :value (assoc expr :index (:value index))})
+    ;; A state or array load may carry a computed element index, and that index
+    ;; is an expression like any other — a call inside it must be inlined too,
+    ;; or a target that cannot call keeps an un-inlined one (`§3.2`).
+    (:state-load :array-load)
+    (if-let [index (:element-index expr)]
+      (let [index (inline-value index definitions state)]
+        {:statements (:statements index)
+         :value (assoc expr :element-index (:value index))})
+      {:statements [] :value expr})
     {:statements [] :value expr}))
 
 (defn- inline-call
@@ -292,8 +301,14 @@
                     (conj (into (:statements index) (:statements value))
                           (assoc statement :index (:value index)
                                  :value (:value value))))
-      :state-store (let [value (expr (:value statement))]
-                     (conj (:statements value) (assoc statement :value (:value value))))
+      (:state-store :array-store)
+      (let [index (when-let [element-index (:element-index statement)]
+                    (expr element-index))
+            value (expr (:value statement))]
+        (conj (into (if index (:statements index) [])
+                    (:statements value))
+              (cond-> (assoc statement :value (:value value))
+                index (assoc :element-index (:value index)))))
       :if (let [condition (expr (:condition statement))]
             (conj (:statements condition)
                   (assoc statement
@@ -412,12 +427,15 @@
   [lowered]
   (into #{}
         (keep (fn [[id definition]]
-                ;; A process-scoped callee (Ext 3) or a record-parameter
-                ;; specialization (`§3.2`) addresses the entry's state at absolute
-                ;; indices; inlining it would rebase them by D19.
+                ;; A process-scoped callee (Ext 3) addresses the entry's state at
+                ;; absolute indices; inlining it would rebase them by D19. A
+                ;; record-parameter specialization (`§3.2`) also addresses the
+                ;; entry's state at base zero, but its call's `:state-base` *is*
+                ;; zero, so `inline-call` rebases by nothing and a `^:inline` one
+                ;; copies in directly with its hidden element indices
+                ;; substituted.
                 (when (and (:inline definition)
                            (not (:process-scoped definition))
-                           (not (:record-scoped definition))
                            (empty? (:out-slots definition)))
                   id)))
         (:definitions lowered)))

@@ -544,16 +544,76 @@ inlining of calls inside `:element-index` (`§3.2`), which no current case reach
 
 ---
 
+## 2027-01-01T20:30Z — P7 finished: the migration and the inlining guard
+
+After this entry: `run-all!` green — JVM **533 tests / 4,034 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **369 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on
+every touched path.
+
+- **`tests/sharing.clj` migrated.** The six Ext 3 state tests now use a
+  `counter-state` record rather than `^:process-scoped`: `bump-counter`,
+  `bump-twice`, and `self-state` take `{:name c :struct counter-state}`, the
+  entries pass their `counter` record, and the shape that used to say
+  "must be `^:process-scoped`" now says to take a `:struct` parameter. The
+  "called, not inlined" test pins `:record-scoped` rather than `:process-scoped`.
+- **`tests/void.clj` migrated** the same way: its four `:void` helpers take a
+  `void-state` parameter. `^:inline` on a record-parameter callee is exercised
+  here, which is what the inlining guard below unlocks.
+- **The testbed sharing checks migrated**, and they are the browser runtime check
+  P7 owed: `bump-shared-counter` now takes a `counter-state` parameter, so the
+  "JavaScript record parameter state" and "Wasm record parameter state" checks
+  build and run a record-parameter specialization in the page. The
+  `"JavaScript "`/`"Wasm "` row-name prefixes are kept, so `suites/coverage`
+  stays `:total? true`.
+- **`entry-state-hint`** now points at `{:name p :struct s}` (still mentioning
+  `^:process-scoped` as the older escape), so a definition that meant to borrow
+  the entry's state is told the current way.
+- **`ir/inline`'s `:element-index` gap closed.** `inline-value` now inlines a
+  call inside a `:state-load`/`:array-load` element index, and `inline-statement`
+  inside a `:state-store`/`:array-store` one, so a `^:inline` definition named in
+  an element index is expanded there rather than left as a call to a definition
+  that is no longer emitted. `tests/records.clj` pins it with an `^:inline`
+  helper used as a record array's element index (the JVM/JS/Wasm artifacts keep
+  no definition, and the JVM renders the value).
+- **Zero `^:process-scoped` annotations remain in `src/omkamra/dsp`.** The
+  compiler's *support* for the marker stays, because `omkamra.xmp` still uses it;
+  §3.2 step 3 removes the support after xmp migrates (P10), and P11 marks the
+  supersession.
+- `tests/records.clj` gained the constant-record and malformed-`[a b]` refusals,
+  so the plan's refusal list is complete: private state, a stateful callee, a
+  record return, a non-entry record from a stateful module, a `:constant true`
+  record, a wrong struct, a malformed `:struct`, and `record-at` outside a record
+  argument.
+
+**Still owed for P7 (minor).** None known: the acceptance list is covered on the
+JVM and in the page. The f64 record-parameter path is not separately asserted,
+but the record indexing is width-independent and the browser suite runs the check
+at f32.
+
+---
+
 ## HANDOFF
 
-**Next:** finish P7 — migrate `tests/sharing.clj` and the testbed's sharing checks
-to `:struct` parameters (zero `^:process-scoped` in `src/omkamra/dsp`), add a
-browser check that runs a record-parameter specialization in the page, and
-`ir/inline`'s `:element-index` inlining. `omkamra.xmp`'s migration and the removal
-of `^:process-scoped` support are P10/P11.
+**Next:** P8 — typed `defstruct` views over `:data` regions (§3.9), which is
+where §3.1's `:process :data` struct references are collected. P7 is done; the
+migrated `omkamra.xmp` is P10.
 
-**Then:** P8 — typed `defstruct` views over `:data` regions (§3.9), which is
-where §3.1's `:process :data` struct references are collected.
+**Then:** P9 — an ABI-neutral state field reader (`omkamra.dsp.instance`), then
+P10 — the `omkamra.xmp` proving refactor, which removes the last
+`^:process-scoped` usage, then P11 — tooling, docs, and the final gate.
+
+**Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
+P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
+derived builtins, and P4b's `update-field!`. Their JVM tests only compile the IR
+for JavaScript and Wasm. P1b's constants, P5's macros, P6's nested structs, and
+P7's record parameters now *have* browser checks (the source,
+reference-instrument, compiler-equivalence, and testbed sharing checks), which is
+the pattern the others can follow.
+
+**Verified state.** `run-all!` green at **533/4,034** (JVM), **94/94** (page),
+**62/62** (js), **65/65** (wasm), **369 cases, 0 gaps** (parity), coverage
+**94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
 
 **Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
 P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's

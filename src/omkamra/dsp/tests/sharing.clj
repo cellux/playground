@@ -7,7 +7,9 @@
   keeps it in `:definitions` — which is what keeps a large engine modular without
   expanding it into the entry up to `inlining-statement-limit`.
 
-  State sharing (P5b) is the other half of Ext 3 and is still to come."
+  State sharing (P5b) is the other half of Ext 3: a callee reaches the entry's
+  records through explicit `dsp/defstruct`-typed parameters (`§3.2`), which is
+  what replaced `^:process-scoped`."
   (:require [clojure.test :refer [deftest is testing]]
             [omkamra.dsp :as dsp]))
 
@@ -92,92 +94,104 @@
 ;; Shared process-level state from callees (Ext 3, P5b)
 ;; ---------------------------------------------------------------------------
 
-(dsp/defn ^:process-scoped bump-counter
-  "Reads and writes the entry's `counter` state by name. A process-scoped callee
+;; A record-parameter callee addresses the entry process's own records through
+;; explicit parameters (`§3.2`), which is what replaced `^:process-scoped`.
+
+(dsp/defstruct counter-state
+  [{:name n :type :int :init 0}])
+
+(dsp/defn bump-counter
+  "Reads and writes the entry's `counter` record through a parameter. The callee
   is compiled against the entry's arena, so its call site passes base zero and it
   keeps no partition of its own."
-  []
-  (do (set! counter (+ counter 1))
-      (int->float counter)))
+  {:return-type :float}
+  [{:name c :struct counter-state}]
+  (let [next (+ (:n c) 1)]
+    (do (set! (:n c) next)
+        (int->float next))))
 
 (dsp/defn state-sharing-entry
-  {:state [{:name counter :type :int :init 0}]
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
-  (bump-counter))
+  (bump-counter counter))
 
-(deftest a-process-scoped-callee-shares-entry-state
+(deftest a-record-parameter-callee-shares-entry-state
   (doseq [target [:interpreter :jvm]]
     (let [artifact (dsp/compile #'state-sharing-entry
                                 {:target target :entry :process})]
       (is (= [1.0 2.0 3.0 4.0] (render artifact 4))
           (str (name target) ": each call read and advanced the entry's counter")))))
 
-(deftest a-process-scoped-callee-is-called-not-inlined
+(deftest a-record-parameter-callee-is-called-not-inlined
   (doseq [target [:js :wasm :jvm]]
     (let [artifact (dsp/compile #'state-sharing-entry
                                 {:target target :entry :process})]
       (is (= 1 (count (:definitions (:ir artifact))))
-          (str (name target) " kept the process-scoped callee rather than inlining it"))
+          (str (name target) " kept the record-parameter callee rather than inlining it"))
       (is (true? (get-in artifact [:ir :definitions
                                    (first (keys (:definitions (:ir artifact))))
-                                   :process-scoped]))))))
+                                   :record-scoped]))))))
 
 ;; Refusals: the shapes that would make an absolute-index callee ambiguous.
-(dsp/defn ^:process-scoped self-state
-  {:state [{:name local :type :int :init 0}]}
-  []
-  (int->float local))
+(dsp/defn self-state
+  {:state [{:name local :struct counter-state}]
+   :return-type :float}
+  [{:name c :struct counter-state}]
+  (int->float (:n c)))
 
-(dsp/defn process-scoped-with-state-entry
-  {:state [{:name counter :type :int :init 0}]
+(dsp/defn self-state-entry
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
-  (self-state))
+  (self-state counter))
 
-(dsp/defn ^:process-scoped bump-twice
-  "A process-scoped callee calling another one. Both address the entry's arena
-  at base zero, which is what lets a process-scoped engine have a call graph
+(dsp/defn bump-twice
+  "A record-parameter callee calling another one. Both address the entry's arena
+  at base zero, which is what lets a record-parameter engine have a call graph
   rather than a flat fan-out from the entry (D152)."
-  []
-  (+ (bump-counter) (bump-counter)))
+  {:return-type :float}
+  [{:name c :struct counter-state}]
+  (+ (bump-counter c) (bump-counter c)))
 
 (dsp/defn chained-sharing-entry
-  {:state [{:name counter :type :int :init 0}]
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
-  (bump-twice))
+  (bump-twice counter))
 
 (dsp/defn forgets-to-borrow
-  "Names the entry's state without declaring state of its own and without
-  borrowing the entry's — the shape a definition takes when it meant to be
-  process-scoped and did not say so."
+  "Names the entry's state without a parameter for it — the shape a definition
+  takes when it meant to take a `:struct` parameter and did not."
   []
   (int->float counter))
 
 (dsp/defn forgetful-entry
-  {:state [{:name counter :type :int :init 0}]
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
   (forgets-to-borrow))
 
 (dsp/defn forgets-to-borrow-a-field
-  "The other shape: a *record* of the entry's, addressed by field."
+  "The other shape: a field of the entry's record, addressed by name."
   []
-  (int->float (:count voices)))
+  (int->float (:n counter)))
 
 (dsp/defn forgetful-field-entry
-  {:state [{:name voices :size 2 :fields [{:name :count :type :int :init 0}]}]
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
   (forgets-to-borrow-a-field))
 
 (dsp/defn normal-caller
+  "A plain module with its own record, calling a record-parameter callee."
+  {:state [{:name own :struct counter-state}]
+   :return-type :float}
   [x]
-  (bump-counter))
+  (bump-counter own))
 
 (dsp/defn nested-call-entry
-  {:state [{:name counter :type :int :init 0}]
+  {:state [{:name counter :struct counter-state}]
    :process {:input false :controls []}}
   []
   (normal-caller 0.0))
@@ -189,30 +203,30 @@
     nil
     (catch clojure.lang.ExceptionInfo failure (ex-message failure))))
 
-(deftest a-process-scoped-callee-may-not-declare-its-own-state
-  (is (re-find #"own\s+state" (compile-failure #'process-scoped-with-state-entry))))
+(deftest a-record-parameter-callee-may-not-declare-its-own-state
+  (is (re-find #"own\s+state" (compile-failure #'self-state-entry))))
 
-(deftest a-process-scoped-callee-may-be-called-from-another-one
+(deftest a-record-parameter-callee-may-be-called-from-another-one
   (let [artifact (dsp/compile #'chained-sharing-entry
                               {:target :interpreter :entry :process})]
     (is (= [3.0 7.0] (render artifact 2))
         "the nested callee and its callee read and advance the same entry state")))
 
-(deftest a-process-scoped-callee-may-not-be-called-from-a-plain-one
-  (is (re-find #"process entry or another process-scoped definition"
+(deftest a-record-parameter-callee-may-not-be-called-from-a-plain-one
+  (is (re-find #"process entry or another record-parameter definition"
                (compile-failure #'nested-call-entry))))
 
-(deftest a-callee-that-names-entry-state-without-borrowing-it-is-told-how
+(deftest a-callee-that-names-entry-state-without-a-parameter-is-told-how
   ;; The name is unresolvable, and that is doubly confusing: the failure arrives
   ;; while compiling the *caller*, and the message says a local or a record is
-  ;; missing when what is missing is `^:process-scoped`. Both shapes — a scalar
-  ;; slot named bare, and a field of a record — now say which one it is.
-  (testing "a scalar slot of the entry's, named bare"
+  ;; missing when what is missing is a `:struct` parameter. Both shapes — a
+  ;; record named bare, and a field of one — now say which one it is.
+  (testing "a record of the entry's, named bare"
     (let [message (compile-failure #'forgetful-entry)]
       (is (re-find #"unknown local" message))
-      (is (re-find #"process-scoped" message)
-          "the refusal names the marker that would borrow the entry's state")))
+      (is (re-find #"struct" message)
+          "the refusal names the parameter form that would borrow the entry's state")))
   (testing "a field of one of the entry's records"
     (let [message (compile-failure #'forgetful-field-entry)]
       (is (re-find #"requires a declared state record" message))
-      (is (re-find #"process-scoped" message)))))
+      (is (re-find #"struct" message)))))

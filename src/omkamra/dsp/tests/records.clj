@@ -203,6 +203,32 @@
       (is (= [5.0 5.0] (render artifact 2))
           (str (name target) ": one array record copied to another")))))
 
+(dsp/defn ^:inline next-index
+  {:return-type :int}
+  [{:name x :type :int}]
+  (+ x 1))
+
+(dsp/defn array-field-index-caller
+  {:state [{:name t :fields [{:name :arr :type :float :size 4}]}]
+   :process {:input false :controls []}}
+  []
+  (do (set-field! t :arr (next-index 1) 9.0)
+      (get-field t :arr (next-index 1))))
+
+(deftest an-inlined-call-inside-an-element-index-is-expanded
+  ;; The element index is an expression like any other, so a calling target must
+  ;; inline a call inside it too — otherwise the definition it named is gone from
+  ;; `:definitions` and the element index addresses a call that no longer exists.
+  (doseq [target [:jvm :js :wasm]]
+    (is (empty? (definition-ids
+                  (dsp/compile #'array-field-index-caller
+                               {:target target :entry :process :precision :f32})))
+        (str (name target) " inlined the element-index call away")))
+  (is (= [9.0 9.0]
+         (render (dsp/compile #'array-field-index-caller
+                              {:target :jvm :entry :process :precision :f32})
+                 2))))
+
 ;; ---------------------------------------------------------------------------
 ;; Every target lowers
 ;; ---------------------------------------------------------------------------
@@ -292,13 +318,31 @@
     (is (= :invalid-definition (:dsp/error data)))))
 
 (deftest a-malformed-struct-parameter-is-refused
-  (let [[message _] (refusal
-                     {:dsp/kind :function
-                      :name 'bad
-                      :params [{:name 'p :struct '[]}]
-                      :return-type :float
-                      :body '[0.0]})]
-    (is (re-find #"must name a struct" (str message)))))
+  (doseq [bad ['[] '[lfo-state lfo-state]]]
+    (let [[message _] (refusal
+                       {:dsp/kind :function
+                        :name 'bad
+                        :params [{:name 'p :struct bad}]
+                        :return-type :float
+                        :body '[0.0]})]
+      (is (re-find #"must name a struct" (str message)) (pr-str bad)))))
+
+(dsp/defn write-lfo
+  {:return-type :float}
+  [{:name l :struct lfo-state}]
+  (do (set! (:rate l) 1.0)
+      (:rate l)))
+
+(dsp/defn constant-array-entry
+  {:state [{:name voices :struct lfo-state :size 2 :constant true}]
+   :process {:input false :controls []}}
+  []
+  (write-lfo (record-at voices 0)))
+
+(deftest a-constant-record-parameter-is-read-only
+  (let [[message data] (refusal #'constant-array-entry)]
+    (is (re-find #"read-only" message))
+    (is (= :invalid-definition (:dsp/error data)))))
 
 (dsp/defn record-at-as-value
   "`record-at` is only meaningful in a record argument position."
