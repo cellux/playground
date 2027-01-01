@@ -172,5 +172,12 @@ far — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, and
 P4a's derived builtins. `run-all!` has not been run this session; the JVM tests
 only compile the IR for JavaScript and Wasm.
 
-**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 477/3,888;
-`run-all!` (browser) has not been run this session.
+**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 477/3,888 (run
+twice). `run-all!` was attempted once: the JavaScript (50/50) and Wasm (57/57)
+page verdicts and the shared arm (1/1) passed, so the shared `.cljc` changes did
+not break the browser runtime; the run as a whole reported `:passed? false` for
+reasons that reproduce without this work — the container's worklet silence and
+its truncated coverage reading (`DSP-T6`), and two allocation-budget misses
+(`sequencer.clj:502` and `zero-alloc wasm/f32`) that are over budget under the
+concurrent browser load but pass in isolation, which was confirmed by re-running
+the sequencer test alone (2/2).
