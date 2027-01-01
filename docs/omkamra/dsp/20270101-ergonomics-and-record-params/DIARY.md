@@ -100,16 +100,55 @@ still owed; `tests/control.clj` only proves the IR lowers for those targets.
 
 ---
 
+## 2027-01-01T18:40Z — P3: `:void` helper return type (§3.4)
+
+After this entry: JVM **476 tests / 3,862 assertions / 0 failures / 0 errors**;
+`clj-kondo` and `cljfmt` clean on every touched path.
+
+- `descriptor/normalize` no longer refuses `{:return-type :void}` outside a
+  process; `compiler/check-function-entry!` refuses a `:void` *function* entry
+  instead, so a `:void` definition is a valid callee or process body but not an
+  invokable value entry. The expression-type check is skipped for a `:void`
+  return, which is the helper's tail rule (it may discard a value).
+- `lower-call` emits a `:void` callee's call as an `:expression` statement and
+  returns a void fragment, so a void call in tail or `if`-branch position can no
+  longer be dropped silently.
+- A `:void` body discards its tail value, but a value-returning *call* there is
+  still emitted as an expression statement so its effect runs.
+- `ir/inline/inline-call` handles a `:void` callee (no trailing `:return`,
+  without an empty vector), and `inline-statement`'s `:expression` case drops the
+  original statement when the expansion yields no value.
+- `lower-with-buffers` was adapted: a `:void` process-shaped callee keeps its call
+  node in the fragment's statements rather than its value, and the region base is
+  read from whichever holds it. This was caught by
+  `tests.composition/a-fused-process-voice-writes-the-call-sites-region`.
+- A return-type mismatch now carries `:dsp/definition`, the callee's *qualified*
+  name (`DSP-T9`). `DSP-T9` and `DSP-T10` are marked superseded in
+  `src/omkamra/dsp/TRAPS.md`, with the unchanged rules preserved.
+- New `tests/void.clj` (registered in `harness/suites` and `tests/suite`) proves
+  a void helper runs in tail/`if`/`dotimes`/`while` positions and inlined; that a
+  `:void` function entry and a value-position void call are refused; and that the
+  mismatch names the callee. Interpreter and JVM run; JS and Wasm lower.
+
+**Not done in P3.** A browser check that *runs* a `:void` helper on JavaScript
+and Wasm is still owed; the JVM test only compiles the IR for them.
+
+---
+
 ## HANDOFF
 
-**Next:** P1b — ordinary Clojure `def` scalar constants (§3.5). See `PLAN.md`
-§3.5 and `PHASES.md` P1b. It is the one remaining P1 item and interlocks with
-§3.7 (user macros), which needs the same value-position constant walk. P3 (:void
-helpers) is the other self-contained next step and does not depend on P1b.
+**Next:** P4 — builtins and state shorthand (§3.8: `quot`, `bool->int`,
+`bit-test`/`bit-set`/`bit-clear`, the `:int` `clamp` overload, the
+`lower-builtin-derived` overload fix, and `update-field!`). It is self-contained
+and does not depend on the capture plumbing.
 
-**Also owed:** browser (JavaScript/Wasm) vector coverage for P1a's unsigned
-literals and P2's control forms; the JVM tests only compile the IR for those
-targets.
+**Then:** P1b — ordinary `def` scalar constants (§3.5), which is the remaining
+P1 item and interlocks with §3.7 (user macros). Both need the multi-world
+capture walk, which is why they were deferred behind the self-contained phases.
 
-**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 472/3,847;
+**Also owed:** browser (JavaScript/Wasm) runtime coverage for P1a's unsigned
+literals, P2's control forms, and P3's `:void` helpers; the JVM tests only
+compile the IR for those targets.
+
+**Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 476/3,862;
 `run-all!` (browser) has not been run this session.

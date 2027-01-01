@@ -734,8 +734,19 @@
                                form))
     :else false))
 
+(defn- qualified-definition-name
+  "A definition's name qualified by its source namespace, when it is not already
+  qualified, so a return-type mismatch can name the callee unambiguously
+  (`DSP-T9`)."
+  [definition]
+  (let [name (:name definition)
+        ns-name (:namespace (:source definition))]
+    (if (and (symbol? name) (nil? (namespace name)) ns-name)
+      (symbol (str ns-name) (str name))
+      name)))
+
 (defn- validate-expression-types!
-  [body params states return-type source]
+  [body params states return-type source definition-name]
   (let [env (into {}
                   (concat (map (juxt :name :type) params)
                           (map (juxt :name :type) states)))
@@ -746,12 +757,20 @@
     ;; A record/tuple return has already been resolved by the linker (the
     ;; declared shape lives in `:return-record`), and the body's value is checked
     ;; against it during IR lowering, so the scalar comparison does not apply.
+    ;; A `:void` return discards whatever its body evaluates to (the helper's
+    ;; tail rule, D151), so only a typed return is compared.
     (when (and actual
+               (not= :void return-type)
                (not= :record return-type)
                (not= actual return-type)
                (not (and (= :void actual) (writes-output? body))))
+      ;; Name the *callee* (`DSP-T9`): the check runs over a helper's own body by
+      ;; way of its caller's compile, so without this the message describes a
+      ;; form in a definition the caller may not have named.
       (fail "DSP expression does not match the declared return type"
-            source [:body 0] {:expected return-type :actual actual :form body}))
+            source [:body 0]
+            (cond-> {:expected return-type :actual actual :form body}
+              definition-name (assoc :dsp/definition definition-name))))
     (doseq [[index {:keys [name type next]}]
             (keep-indexed (fn [index state]
                             (when (some? (:next state)) [index state]))
@@ -1163,9 +1182,6 @@
               {:names (vec collisions)
                :parameters (mapv :name params)
                :states (mapv :name states)}))
-      (when (and (= :void return-type) (not (contains? definition :process)))
-        (fail "DSP function return type :void is not supported by the initial expression entry"
-              source [:return-type] {}))
       (when-not (= 1 (count body))
         (fail "DSP definitions require exactly one body expression"
               source [:body] {:body body}))
@@ -1192,5 +1208,6 @@
                                                     source [:options])}
                          (:inline definition) (assoc :inline true)
                          (:process-scoped definition) (assoc :process-scoped true))]
-        (validate-expression-types! (first body) params states return-type source)
+        (validate-expression-types! (first body) params states return-type source
+                                    (qualified-definition-name definition))
         normalized))))

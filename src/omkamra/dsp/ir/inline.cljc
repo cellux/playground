@@ -179,16 +179,36 @@
                                      [(:name parameter) argument])
                                    (:params callee) arg-values))
           statements (get-in callee [:body :statements])]
-      (if (expression-body? statements)
+      (if (= :void (:return-type callee))
+        ;; A `:void` callee has no `:return`: every statement belongs to its
+        ;; body, the expansion yields no value, and the caller's `:expression`
+        ;; statement is the inlined statements themselves (§3.4).
+        (let [base (or (:state-base expr) 0)
+              renames (into {}
+                            (map (fn [local]
+                                   [(:name local)
+                                    (symbol (str "inl__"
+                                                 (:names (swap! state update :names inc))
+                                                 "__" (name (:name local))))]))
+                            (:locals callee))
+              rewritten (vec (mapcat (fn [node]
+                                       (inline-statement
+                                        (rebase-statement node renames substitutions base)
+                                        definitions state))
+                                     statements))]
+          (swap! state update :statements + (count rewritten))
+          {:statements (into arg-statements rewritten)
+           :value nil})
+        (if (expression-body? statements)
         ;; State-free callee: substitute its return expression. The partition
         ;; base is still applied, because the expression may call stateful
         ;; modules whose own partitions are relative to this module's base.
-        (let [base (or (:state-base expr) 0)
-              value (rebase-expression (get-in statements [0 :value]) {}
-                                       substitutions base)
-              result (inline-value value definitions state)]
-          {:statements (into arg-statements (:statements result))
-           :value (:value result)})
+          (let [base (or (:state-base expr) 0)
+                value (rebase-expression (get-in statements [0 :value]) {}
+                                         substitutions base)
+                result (inline-value value definitions state)]
+            {:statements (into arg-statements (:statements result))
+             :value (:value result)})
         ;; A stateful module: rename its locals, rebase its state into this call
         ;; site's partition, and splice its statements in place (D19).
         ;;
@@ -198,31 +218,31 @@
         ;; `prepare-for-target` runs after lowering. Replacing it would churn the
         ;; canonical IR snapshots both worlds compare with no determinism gain
         ;; (Note 13).
-        (let [base (or (:state-base expr) 0)
-              renames (into {}
-                            (map (fn [local]
-                                   [(:name local)
-                                    (symbol (str "inl__"
-                                                 (:names (swap! state update :names inc))
-                                                 "__" (name (:name local))))]))
-                            (:locals callee))
-              body-nodes (pop statements)
-              return-node (peek statements)
-              rewritten (vec (mapcat (fn [node]
-                                       (inline-statement
-                                        (rebase-statement node renames substitutions base)
-                                        definitions state))
-                                     body-nodes))
-              return-value (rebase-expression (:value return-node)
-                                              renames substitutions base)
-              result (inline-value return-value definitions state)
-              _ (swap! state update :statements + (count rewritten))
-              _ (when (> (:statements @state) inlining-statement-limit)
-                  (lowering/fail "DSP inlining exceeded the code-size budget"
-                                 {:limit inlining-statement-limit
-                                  :function-id (:function-id expr)}))]
-          {:statements (into arg-statements (into rewritten (:statements result)))
-           :value (:value result)})))))
+          (let [base (or (:state-base expr) 0)
+                renames (into {}
+                              (map (fn [local]
+                                     [(:name local)
+                                      (symbol (str "inl__"
+                                                   (:names (swap! state update :names inc))
+                                                   "__" (name (:name local))))]))
+                              (:locals callee))
+                body-nodes (pop statements)
+                return-node (peek statements)
+                rewritten (vec (mapcat (fn [node]
+                                         (inline-statement
+                                          (rebase-statement node renames substitutions base)
+                                          definitions state))
+                                       body-nodes))
+                return-value (rebase-expression (:value return-node)
+                                                renames substitutions base)
+                result (inline-value return-value definitions state)
+                _ (swap! state update :statements + (count rewritten))
+                _ (when (> (:statements @state) inlining-statement-limit)
+                    (lowering/fail "DSP inlining exceeded the code-size budget"
+                                   {:limit inlining-statement-limit
+                                    :function-id (:function-id expr)}))]
+            {:statements (into arg-statements (into rewritten (:statements result)))
+             :value (:value result)}))))))
 
 (defn- inline-statement
   "Inline a statement, returning the hoisted statement vector that replaces it."
@@ -257,8 +277,12 @@
                  [statement])
       :assign (let [value (expr (:value statement))]
                 (conj (:statements value) (assoc statement :value (:value value))))
+      ;; A `:void` call inlines to statements and *no* value; appending the
+      ;; original statement would emit a call the expansion replaced.
       :expression (let [value (expr (:value statement))]
-                    (conj (:statements value) (assoc statement :value (:value value))))
+                    (if (nil? (:value value))
+                      (vec (:statements value))
+                      (conj (:statements value) (assoc statement :value (:value value)))))
       :return (let [value (expr (:value statement))]
                 (conj (:statements value) (assoc statement :value (:value value))))
       :buffer-store (let [value (expr (:value statement))]

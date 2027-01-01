@@ -74,15 +74,19 @@ assertion passes; forms added to `linker/language-symbols` and
 **Still owed for P2:** browser (JS/Wasm) value coverage; the JVM test only
 compiles the IR for those targets.
 
-## P3 — `:void` helper return type (§3.4)
+## P3 — `:void` helper return type (§3.4) *(done)*
 
 `{:return-type :void}` on non-process helpers; `lower-call` emits a void call in
 statement position; value-position `:void` calls refused; `inline-call` handles
 `:void`; `DSP-T9` diagnostic names the callee.
 
-**Gate:** JVM suite green; `:void` calls in tail/`if`/`when`/`cond`/`case`/
-`while`/`dotimes`/`do` compile and run on all four targets; `DSP-T9` marked
-superseded.
+**Gate (met):** JVM suite green (476/3,862); `:void` calls in tail/`if`/`when`/
+`cond`/`case`/`while`/`dotimes`/`do` run on interpreter and JVM, and lower for JS
+and Wasm; `DSP-T9` marked superseded. `with-buffers` was also adapted, because a
+void call no longer carries its call node as the fragment value.
+
+**Still owed for P3:** a browser check that *runs* a `:void` helper on the JS and
+Wasm targets (the JVM test only compiles them).
 
 ## P4 — Builtins and state shorthand (§3.8)
 

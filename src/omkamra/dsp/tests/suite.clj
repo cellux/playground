@@ -39,6 +39,7 @@
             [omkamra.dsp.tests.harness]
             [omkamra.dsp.tests.interpreter]
             [omkamra.dsp.tests.control]
+            [omkamra.dsp.tests.void]
             [omkamra.dsp.tests.ir]
             [omkamra.dsp.tests.js]
             [omkamra.dsp.tests.jvm]

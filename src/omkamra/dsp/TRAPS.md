@@ -212,6 +212,15 @@ test, prefer `(* 1.0 …)`/`(clojure.core/double …)` over the bare cast.
 
 ## DSP-T9 — a bare `dsp/defn` returns `:float`, and the refusal names the callee
 
+**Superseded (2027-01-01, `20270101-ergonomics-and-record-params` §3.4).** Both
+halves of the confusion below are gone: the return-type mismatch now carries
+`:dsp/definition`, the callee's qualified name, so the message points at the
+helper rather than reading as a call-site rule; and `{:return-type :void}` is a
+valid helper return, so a side-effecting callee no longer needs a dummy value.
+The underlying rule — a definition with no `:return-type` is `:float`, as a bare
+parameter is — is unchanged and is documented in `omkamra.dsp/defn`; only the
+diagnostic and the `:void` escape changed. The entry is kept for its history.
+
 **Symptom:** compiling an entry that calls a helper fails with
 `DSP expression does not match the declared return type` and
 `{:expected :float :actual :int …}` — but the `:form` in the error is **inside
@@ -234,6 +243,13 @@ ignored, because a block-mode body's own value is dropped (D151); an integer
 *value* must be declared, and a caller is free to ignore a declared `:int`.
 
 ## DSP-T10 — a 32-bit mask written as an unsigned literal is a runtime overflow
+
+**Superseded (2027-01-01, `20270101-ergonomics-and-record-params` §3.6).**
+`omkamra.dsp.numbers/int32` now normalizes an integer literal written in its
+unsigned spelling into the signed 32-bit slot, and a value outside
+`[-2147483648, 4294967295]` is refused with `:invalid-definition` instead of
+overflowing the host, so the remedy below (*write the signed equivalent*) is no
+longer required. The entry is kept for its history.
 
 **Symptom:** a kernel that compiled cleanly throws
 `java.lang.ArithmeticException: integer overflow` from `clojure.lang.RT.intCast`

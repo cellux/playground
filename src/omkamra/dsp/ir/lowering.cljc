@@ -1319,7 +1319,17 @@
   (let [call-form (nth form 2)
         {:keys [function-id regions]} (resolve-with-buffers form env)
         call (lower-value call-form env)
-        base (long (or (:state-base (:value call)) 0))
+        ;; A `:void` callee returns no value, so its call node lives in the
+        ;; fragment's statements as an expression statement; a value-returning
+        ;; callee keeps it as the fragment value. Either way the call node is
+        ;; what carries the call site's `:state-base`.
+        call-node (or (:value call)
+                      (some (fn [statement]
+                              (when (and (= :expression (:op statement))
+                                         (= :call (get-in statement [:value :op])))
+                                (:value statement)))
+                            (:statements call)))
+        base (long (or (:state-base call-node) 0))
         slots (:region-slots (get (:modules env) function-id))]
     (doseq [[callee-buffer region-name] regions]
       (let [slot (get slots callee-buffer)]
@@ -2177,7 +2187,13 @@
                                     :type (:type out)
                                     :effects #{:read-state}})
                                  out-slots)})
-        (fragment argument-statements call)))))
+        ;; A `:void` callee still has to *run* wherever it appears, so its call
+        ;; becomes an expression statement and the fragment carries no value.
+        ;; Leaving it in `:value` dropped a tail or `if`-branch call silently.
+        (if (= :void (:return-type signature))
+          (void-fragment (conj (vec argument-statements)
+                               {:op :expression :value call}))
+          (fragment argument-statements call))))))
 
 (defn- lower-conversion
   [form env operator from-type to-type]
@@ -2945,10 +2961,11 @@
          ;; returns nothing (F2, D57).
          returned (lower-forms (:body definition) env)
          void? (= :void return-type)
-         _ (when (and void? (:value returned)
-                      (not= :void (:type (:value returned))))
-             (fail "a void DSP definition must not produce a value"
-                   {:body (:body definition) :type (:type (:value returned))}))
+         ;; A `:void` body discards its tail value (its own rule and `when`'s
+         ;; alike); a call there still has to run, so it becomes an expression
+         ;; statement rather than a dropped value.
+         discarded-call (when (and void? (= :call (:op (:value returned))))
+                          {:op :expression :value (:value returned)})
          _ (when (and (not void?) (not (:value returned)))
              (fail "DSP function body does not produce a value"
                    {:body (:body definition)}))
@@ -3058,6 +3075,7 @@
                (vec
                 (concat
                  (:statements returned)
+                 (when discarded-call [discarded-call])
                  result-declarations
                  transitions
                  out-stores

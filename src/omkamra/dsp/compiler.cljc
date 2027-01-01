@@ -405,6 +405,15 @@
                 {:entry entry
                  :dsp/definition (:name lowered)
                  :expected :process
+                 :actual entry}))
+  ;; A `:void` helper has nothing to return, so it cannot be *invoked* as a
+  ;; value entry; it is only ever a callee or a process body (§3.4).
+  (when (and (= :function entry) (= :void (:return-type lowered)))
+    (error/fail "a void DSP definition requires the :process entry"
+                :invalid-definition
+                {:entry entry
+                 :dsp/definition (:name lowered)
+                 :expected :process
                  :actual entry})))
 
 (defn- check-strict-safety!
