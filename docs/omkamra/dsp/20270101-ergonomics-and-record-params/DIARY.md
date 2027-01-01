@@ -173,11 +173,18 @@ P4a's derived builtins. `run-all!` has not been run this session; the JVM tests
 only compile the IR for JavaScript and Wasm.
 
 **Verified state:** `(omkamra.dsp.tests.suite/run-jvm)` green at 477/3,888 (run
-twice). `run-all!` was attempted once: the JavaScript (50/50) and Wasm (57/57)
-page verdicts and the shared arm (1/1) passed, so the shared `.cljc` changes did
-not break the browser runtime; the run as a whole reported `:passed? false` for
-reasons that reproduce without this work — the container's worklet silence and
-its truncated coverage reading (`DSP-T6`), and two allocation-budget misses
-(`sequencer.clj:502` and `zero-alloc wasm/f32`) that are over budget under the
-concurrent browser load but pass in isolation, which was confirmed by re-running
-the sequencer test alone (2/2).
+twice). `run-all!` was attempted once and the browser suite then re-run alone:
+`run-browser` is `:passed? true`, 94/94 checks, so the shared `.cljc` changes do
+not break the browser runtime. The `run-all!` `:passed? false` was three
+independent things, none caused by this work:
+
+- the AudioWorklet event checks never got `events-ready` (`DSP-T6`), aborting the
+  page chain — which is also why coverage named three needles stale and parity
+  read INCOMPLETE; a clean browser run passes them;
+- the JVM suite's `tests.sequencer` allocation assertion failed only while it ran
+  concurrently with the browser run; it passes alone (2/2);
+- the `zero-alloc wasm/f32` and `/f64` budget, which *does* reproduce on a clean
+  run. It is the Playwright/Chrome upgrade (1.66.1 / Chrome for Testing
+  161.0.8219.4) moving the engine-side heap reading of an *unchanged* adapter —
+  `harness.worklet/allocation-findings` is clean and no adapter-path file was
+  touched. Recorded as **`DSP-T12`** in `src/omkamra/dsp/TRAPS.md`.

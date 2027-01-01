@@ -285,3 +285,35 @@ primitive array mnemonics behave the same way for the same reason.)
 implemented in a `deftype`, either spelling produces the same descriptor there —
 `^objects` works in `deftype` — but writing the class name in both is what makes
 the two signatures obviously identical.
+
+## DSP-T12 — the runtime zero-allocation budget moves with the browser, not the code
+
+**Symptom:** `run-all!` reports `zero-alloc wasm/f32` (often `/f64` too) as a
+Wasm-verdict failure — `the adapter allocates N bytes per block, M thousandths of
+the control's C, over 0.15`, with N around 35–40 and M around 0.24–0.29 — while
+`run-browser` is `:passed? true` (it does not fold the runtime arm into the suite
+verdict), every page check passes, and `harness.worklet/allocation-findings` on
+the served adapter returns `[]`.
+
+**Cause:** `omkamra.dsp.harness.browser/measure-adapter-zero-alloc!` measures the
+adapter's `process()` as a CDP heap growth on the page's *main thread*, under
+whatever Chromium `spel` launches — and `installed-headless-shell` deliberately
+picks the *newest* `chromium_headless_shell-*` under `PLAYWRIGHT_BROWSERS_PATH`.
+The number is V8's bookkeeping, not the code's: a Playwright/browser upgrade
+changes how the engine accounts for the wasm glue (and WebAssembly's
+main-thread behavior) without the emitted adapter changing at all. Seen when the
+sandbox moved to Playwright 1.66.1 / Chrome for Testing 161.0.8219.4 (revision
+1260): the wasm arms went from the ~0.11 of control the bound's own docstring
+records to 0.24–0.29, with the `one-pole` probe kernel and every adapter-path
+file (`hosts/`, `targets/`, `worklet_adapters/`, `harness/worklet.clj`)
+untouched. The JavaScript arms kept passing, so it is the engine's wasm path.
+
+**Remedy:** do not read a runtime zero-alloc failure as a regression until the
+two deterministic halves agree — `harness.worklet/allocation-findings` on the
+served adapter (a clean `[]` says the module did not change) and the git history
+of `hosts/`, `targets/`, and `worklet_adapters/`. When the adapter is unchanged
+and only the ratio moved after a browser upgrade, the engine is the cause: pin
+the browser revision, re-baseline `adapter-allocation-fraction` as a deliberate
+decision, or read the runtime arm as advisory and gate on the syntactic scan.
+Raising the bound just to silence it weakens the one arm that can see a per-block
+allocation the scan cannot.
