@@ -773,3 +773,19 @@ the rest of the host already uses for a foreign module's properties
 build reports `0 warnings`; the shared process matrix still passes on JavaScript
 and Wasm (106 cases each at `:f32` and `:f64`), which exercises `read-exported`
 and `read-specials!`.
+
+---
+
+## HANDOFF (after P9)
+
+**Next:** P8c (the XMP record-index packing), then P10 (the `omkamra.xmp`
+proving refactor), then P11. P8a/P8b/P9 are done, so the remaining order is the
+one in `PHASES.md`. P8c and P10 still share the XMP packer/kernel files; P9
+removed `omkamra.xmp.tests.instance`'s private readers in favour of
+`omkamra.dsp.instance/record-offsets`/`state-reader`, which P10's nested-struct
+key paths (`:voices.vib.phase`) already read correctly.
+
+**Verified state.** `run-all!` green at **549/4,096** (JVM), **96/96** (page),
+**63/63** (js), **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage
+**96, 0 unowned**; the XMP JVM suite green at **199/3,745**; `clj-kondo` and
+`cljfmt` clean on the touched paths; the testbed build reports zero warnings.
