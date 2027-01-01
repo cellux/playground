@@ -27,16 +27,23 @@
             ;; first use, so a static-only app never loads the interpreter.
             #?(:cljs [omkamra.dsp.sci :as sci])))
 
+(defn language-symbol?
+  "Whether a head is a form the DSP language owns, so the SCI macroexpander
+  never replaces it with a `clojure.core` macro (`§3.7`)."
+  [symbol]
+  (contains? linker/language-symbols symbol))
+
 #?(:clj
    (defn- evaluate-with-sci
      "Run SCI's evaluator, loading the interpreter the first time a source form
      is actually evaluated."
      [source options]
-     ((requiring-resolve 'omkamra.dsp.sci/evaluate-source) source options))
+     ((requiring-resolve 'omkamra.dsp.sci/evaluate-source)
+      source (assoc options :language-symbol? language-symbol?)))
    :cljs
    (defn- evaluate-with-sci
      [source options]
-     (sci/evaluate-source source options)))
+     (sci/evaluate-source source (assoc options :language-symbol? language-symbol?))))
 
 (def front-end-options
   "Options `compile` consumes itself; everything else is a compiler option."

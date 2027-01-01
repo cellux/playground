@@ -576,17 +576,28 @@
              (boolean? value)
              (and (map? value) (number? (:dsp/float value)))))))
 
-(defn- read-portable-forms
-  "Every top-level form of a `.cljc` resource, read for *no* world.
+(defn- portable-macro-form?
+  "A top-level `(defmacro …)`.
 
-  Reader conditionals are resolved for the empty feature set, so a form that
-  exists only under `:clj` or `:cljs` — an `ns` clause, a JVM-only constructor —
-  is left out rather than half-read. What remains is the portable half."
+  A body's user macro expansion needs the source to carry the macro that
+  expands it (`§3.7`), and a macro in a `.cljc` lives in its `#?(:clj …)` branch,
+  which is why `read-portable-forms` resolves the `:clj` feature."
+  [form]
+  (and (seq? form) (= 'defmacro (first form))))
+
+(defn- read-portable-forms
+  "Every top-level form of a `.cljc` resource, read for the `:clj` feature.
+
+  Reader conditionals are resolved for `:clj`, so a user macro in a
+  `#?(:clj (defmacro …))` branch is read — the extracted source must carry it.
+  A `dsp/defn`/`dsp/def`/`dsp/defstruct` is world-neutral, so nothing else in the
+  portable half changes; the `ns` form and host constructors are filtered out
+  regardless."
   [resource]
   (with-open [reader (io/reader (io/resource resource))]
     (let [pushback (java.io.PushbackReader. reader)]
       (loop [forms []]
-        (let [form (read {:read-cond :allow :features #{} :eof ::eof} pushback)]
+        (let [form (read {:read-cond :allow :features #{:clj} :eof ::eof} pushback)]
           (if (= ::eof form)
             forms
             (recur (conj forms form))))))))
@@ -605,7 +616,8 @@
   (let [forms (filter (fn [form]
                         (and (seq? form)
                              (or (contains? definition-heads (first form))
-                                 (portable-constant-form? form))))
+                                 (portable-constant-form? form)
+                                 (portable-macro-form? form))))
                       (read-portable-forms resource))]
     (str "(ns " namespace
          "\n  (:require " (str/join " " (map pr-str requires)) "))\n\n"

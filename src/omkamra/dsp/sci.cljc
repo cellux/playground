@@ -64,19 +64,28 @@
                       [sym (symbol (str ns-sym) (str (:name m)))]))))
           (ns-refers *ns*))))
 
+(defn macroexpand-step [form]
+  (macroexpand-1 form))
+
 (ns omkamra.dsp
   (:require [omkamra.dsp.capture :as capture]
             [omkamra.dsp.sci-support :as support]))
 
+(defn capture-options []
+  {:language-symbol? capture/language-symbol?
+   :macroexpand-step support/macroexpand-step})
+
 (defmacro defn [name & args]
   (let [descriptor (capture/function \"dsp/defn\" name &form (ns-name *ns*)
-                                     (support/aliases) (support/refers) args)]
+                                     (support/aliases) (support/refers) args
+                                     (capture-options))]
     (capture/register! descriptor)
     (list 'def name (list 'quote descriptor))))
 
 (defmacro fn [& args]
   (let [descriptor (capture/function \"dsp/fn\" (gensym \"dsp-fn-\") &form (ns-name *ns*)
-                                     (support/aliases) (support/refers) args)]
+                                     (support/aliases) (support/refers) args
+                                     (capture-options))]
     (capture/register! descriptor)
     (list 'quote descriptor)))
 
@@ -179,7 +188,7 @@
 
   The evaluator is fresh per call: no state carries between two sources, so a
   re-evaluated source replaces its definitions rather than accumulating."
-  [source {:keys [definition namespaces]}]
+  [source {:keys [definition namespaces language-symbol?]}]
   (let [captured (atom [])
         context (sci/init
                  {:namespaces
@@ -189,6 +198,10 @@
                    {'omkamra.dsp.capture
                     {'function capture/capture-function
                      'struct capture/capture-struct
+                     ;; The language's own forms, so the bootstrap's
+                     ;; macroexpander never replaces `when`, `case`, or `let`
+                     ;; with their `clojure.core` macros (`§3.7`).
+                     'language-symbol? (or language-symbol? (fn [_] false))
                      ;; The bootstrap's `dsp/def` reads its source location
                      ;; with the shared capture and refuses through the
                      ;; canonical envelope, so SCI and the JVM macro agree.

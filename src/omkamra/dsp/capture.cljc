@@ -274,89 +274,210 @@
                             (value-symbols seeds [(:next state)]))))
           states)))
 
+(def ^:private macro-expansion-limit
+  "The deepest one macro site may expand before the front end refuses it. A
+  macro that expands to itself, or a cycle of them, would otherwise recurse until
+  the stack runs out."
+  64)
+
+(defn macroexpand-forms
+  "Expand the user macros `forms` call, scope-aware and bounded (`§3.7`).
+
+  `language-symbol?` says whether a head is one the language owns and must never
+  be expanded, and `macroexpand-step` is the front end's one-step expander: it
+  returns `form` unchanged when the head is not a macro. A `let`, `dotimes`, or
+  `with-buffers` binding is scoped to its body; `seeds` (the parameters and state
+  names) are in scope everywhere. An expansion chain longer than the limit fails
+  the definition rather than recursing forever."
+  [seeds language-symbol? macroexpand-step forms source container]
+  (let [seeds (set (map (fn [s] (if (symbol? s) s (:name s))) seeds))]
+    (letfn [(language-head?
+              ;; A syntax-quoted template names the language's own forms
+              ;; `clojure.core/when`; that is still the language's, never
+              ;; `clojure.core`'s macro.
+              [head]
+              (or (language-symbol? head)
+                  (and (symbol? head)
+                       (= "clojure.core" (namespace head))
+                       (language-symbol? (symbol (name head))))))
+
+            (expand [scope form depth]
+              (cond
+                (seq? form)
+                (let [head (first form)]
+                  (if (and (symbol? head)
+                           (not (contains? scope head))
+                           (not (language-head? head)))
+                    (let [expanded (macroexpand-step form)]
+                      (if (= expanded form)
+                        (expand-seq scope form depth)
+                        (if (< depth macro-expansion-limit)
+                          (expand scope expanded (inc depth))
+                          (fail "DSP macro expansion did not terminate"
+                                source container [:body]
+                                {:form form :limit macro-expansion-limit}))))
+                    (expand-seq scope form depth)))
+
+                (symbol? form)
+                ;; A syntax-quoted template emits `clojure.core/when`,
+                ;; `clojure.core/-` … for the language's own forms. The language
+                ;; wins, so an unqualified language symbol is what the body
+                ;; carries (`§3.7`). A `clojure.core` name that is not a language
+                ;; form (a host function) is left for the ordinary diagnostic.
+                (let [bare (symbol (name form))]
+                  (if (and (= "clojure.core" (namespace form))
+                           (language-symbol? bare))
+                    bare
+                    form))
+
+                (vector? form) (mapv #(expand scope % depth) form)
+
+                (map? form)
+                (into (empty form)
+                      (map (fn [[key value]]
+                             [(expand scope key depth) (expand scope value depth)]))
+                      form)
+
+                (set? form) (into #{} (map #(expand scope % depth)) form)
+
+                :else form))
+
+            (expand-seq [scope form depth]
+              (let [head (first form)]
+                (cond
+                  (and (= 'let head) (vector? (second form)))
+                  (let [[_ bindings & body] form
+                        [bindings scope]
+                        (reduce (fn [[out scope] [pattern init]]
+                                  [(conj out pattern (expand scope init depth))
+                                   (into scope (binding-names pattern))])
+                                [[] scope]
+                                (partition 2 bindings))]
+                    (list* 'let bindings (map #(expand scope % depth) body)))
+
+                  (and (= 'dotimes head)
+                       (vector? (second form))
+                       (= 2 (count (second form))))
+                  (let [[_ [index count] & body] form
+                        count (expand scope count depth)
+                        scope (into scope (binding-names index))]
+                    (list* 'dotimes [index count]
+                           (map #(expand scope % depth) body)))
+
+                  (and (= 'with-buffers head) (symbol? (second form)))
+                  (let [scope (conj scope (second form))]
+                    (apply list (map #(expand scope % depth) form)))
+
+                  :else (apply list (map #(expand scope % depth) form)))))]
+      (mapv #(expand seeds % 0) forms))))
+
 (defn capture-function
   "Build a `:function` descriptor from `dsp/defn`/`dsp/fn` arguments.
 
   `label` names the form for diagnostics, `name` is the definition's name (or a
   generated one for an anonymous `dsp/fn`), `form` is the macro's `&form` for the
   source location, `ns-name` the defining namespace, and `aliases`/`refers` the
-  definition site's resolved names (minus `clojure.core`)."
-  [label name form ns-name aliases refers args]
-  (let [source (source-of form ns-name)
-        [doc args] (if (string? (first args))
-                     [(first args) (next args)]
-                     [nil args])
+  definition site's resolved names (minus `clojure.core`).
+
+  `options` carries the front end's macro machinery: `:language-symbol?` and
+  `:macroexpand-step`. A caller that passes neither gets no expansion, which is
+  what a descriptor built directly (a transformer, a test) needs."
+  ([label name form ns-name aliases refers args]
+   (capture-function label name form ns-name aliases refers args {}))
+  ([label name form ns-name aliases refers args options]
+   (let [source (source-of form ns-name)
+         [doc args] (if (string? (first args))
+                      [(first args) (next args)]
+                      [nil args])
         ;; The optional options map precedes the params vector (N7):
         ;; `name doc? opts-map? [params] body…`. A typed parameter travels
         ;; inside the vector as `{:name x :type :int}`; a bare symbol is
         ;; `:float`.
-        [spec args] (if (map? (first args))
-                      [(first args) (next args)]
-                      [{} args])
-        [params & body] args
+         [spec args] (if (map? (first args))
+                       [(first args) (next args)]
+                       [{} args])
+         [params & body] args
         ;; A callee asks to be copied into its call sites rather than called,
         ;; with `^:inline` metadata (on the name for `dsp/defn`, on the form for
         ;; `dsp/fn`) or an `:inline true` spec key (D47).
-        inline? (boolean (or (:inline spec)
-                             (:inline (meta name))
-                             (:inline (meta form))))
+         inline? (boolean (or (:inline spec)
+                              (:inline (meta name))
+                              (:inline (meta form))))
         ;; A callee compiled against the entry's arena rather than a private
         ;; partition (Ext 3): it reads/writes the process's declared state by
         ;; name, so the call site passes base zero.
-        process-scoped? (boolean (or (:process-scoped spec)
-                                     (:process-scoped (meta name))
-                                     (:process-scoped (meta form))))]
-    (when (contains? spec :params)
-      (fail (str label " takes its parameters as a vector after the options map")
-            source form [:params] {:name name}))
-    (when-not (vector? params)
-      (fail (str label " params must be a vector")
-            source form [:params] {:name name :params params}))
-    (when-not (every? valid-param? params)
-      (fail (str label " parameters must be symbols or maps with a :name")
-            source form [:params] {:name name :params params}))
-    (when-not (= (count params)
-                 (count (set (map param-name params))))
-      (fail (str label " parameter names must be unique")
-            source form [:params] {:name name :params params}))
-    (when-not (pos? (count body))
-      (fail (str label " requires at least one body expression")
-            source form [:body] {:name name :body body}))
-    (when (contains? spec :dependencies)
-      (fail (str label " infers dependencies from ordinary DSP calls")
-            source form [:dependencies] {:name name}))
-    (let [state (:state spec)
+         process-scoped? (boolean (or (:process-scoped spec)
+                                      (:process-scoped (meta name))
+                                      (:process-scoped (meta form))))]
+     (when (contains? spec :params)
+       (fail (str label " takes its parameters as a vector after the options map")
+             source form [:params] {:name name}))
+     (when-not (vector? params)
+       (fail (str label " params must be a vector")
+             source form [:params] {:name name :params params}))
+     (when-not (every? valid-param? params)
+       (fail (str label " parameters must be symbols or maps with a :name")
+             source form [:params] {:name name :params params}))
+     (when-not (= (count params)
+                  (count (set (map param-name params))))
+       (fail (str label " parameter names must be unique")
+             source form [:params] {:name name :params params}))
+     (when-not (pos? (count body))
+       (fail (str label " requires at least one body expression")
+             source form [:body] {:name name :body body}))
+     (when (contains? spec :dependencies)
+       (fail (str label " infers dependencies from ordinary DSP calls")
+             source form [:dependencies] {:name name}))
+     (let [language-symbol? (:language-symbol? options (fn [_] false))
+           macroexpand-step (:macroexpand-step options (fn [f] f))
+          ;; Box floats *first*, on the unexpanded forms, so a macro's float
+          ;; argument arrives already carrying `#dsp/float` — the ordering that
+          ;; keeps `box-body` from re-reading unexpanded macro text (`§3.7`).
+           boxed (source-reader/box-body form body)
+           boxed-state (box-state-literals (:state spec))
+           seeds (concat params (map :name boxed-state))
+           expand1 (fn [form]
+                     (first (macroexpand-forms seeds language-symbol? macroexpand-step
+                                               [form] source form)))
+          ;; A macro's own output may contain a bare float the host read as a
+          ;; `Double`; box it so the expansion types like hand-written source.
+           expanded (mapv (fn [form] (literals/box-float-literals (expand1 form))) boxed)
+           state (mapv (fn [state]
+                         (if (some? (:next state))
+                           (update state :next
+                                   #(literals/box-float-literals (expand1 %)))
+                           state))
+                       boxed-state)
           ;; The ordinary `def` values this definition reads in value position
           ;; (`§3.5`); the front end resolves them against the caller's
           ;; namespace into `:dsp/dependencies` constant entries.
-          value-symbols (constant-candidates params state body)
-          struct-references (concat (keep :struct state)
-                                    [(when-not (contains? #{:float :int :boolean :void}
-                                                          (:return-type spec))
-                                       (:return-type spec))])
-          references (into (into (reference-symbols (concat body (keep :next state)))
-                                 value-symbols)
-                           (reference-candidates struct-references))]
-      (cond-> {:dsp/kind :function
-               :name name
-               :params params
-               :return-type (or (:return-type spec) :float)
-               :state (box-state-literals (:state spec))
+           value-symbols (constant-candidates params state expanded)
+           struct-references (concat (keep :struct state)
+                                     [(when-not (contains? #{:float :int :boolean :void}
+                                                           (:return-type spec))
+                                        (:return-type spec))])
+           references (into (into (reference-symbols (concat expanded (keep :next state)))
+                                  value-symbols)
+                            (reference-candidates struct-references))]
+       (cond-> {:dsp/kind :function
+                :name name
+                :params params
+                :return-type (or (:return-type spec) :float)
+                :state state
                ;; Like `clojure.core/defn`, several body forms are an implicit
                ;; `(do ...)`. A single form is left exactly as written, so a
                ;; captured descriptor's `[:body 0]` is still the author's form.
-               :body (let [boxed (source-reader/box-body form body)]
-                       (if (= 1 (count body)) boxed [(cons 'do boxed)]))
-               :source source
-               :dsp/value-symbols value-symbols
-               :resolution (resolution references aliases refers)}
-        (some? doc) (assoc :doc doc)
-        inline? (assoc :inline true)
-        process-scoped? (assoc :process-scoped true)
-        (contains? spec :process)
-        (assoc :process (:process spec))
-        (contains? spec :options)
-        (assoc :options (:options spec))))))
+                :body (if (= 1 (count expanded)) expanded [(cons 'do expanded)])
+                :source source
+                :dsp/value-symbols value-symbols
+                :resolution (resolution references aliases refers)}
+         (some? doc) (assoc :doc doc)
+         inline? (assoc :inline true)
+         process-scoped? (assoc :process-scoped true)
+         (contains? spec :process)
+         (assoc :process (:process spec))
+         (contains? spec :options)
+         (assoc :options (:options spec)))))))
 
 (defn capture-struct
   "Build a `:struct` descriptor from `dsp/defstruct` arguments.

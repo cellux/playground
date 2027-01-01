@@ -64,6 +64,15 @@
 (def min-pulse-width 0.05)
 (def max-pulse-width 0.95)
 
+;; A user macro the instrument's body expands (`§3.7`). It is `#?(:clj …)`
+;; because it is a *macro*: the ClojureScript capture reaches it through the
+;; analyzer's environment, and resolving it by name is what makes a browser
+;; prove the path. The emitted floats are boxed, or a browser would read `2.0`
+;; as the integer `2` (DSP-T4).
+#?(:clj
+   (defmacro bipolar [x]
+     `(- (* {:dsp/float 2.0} ~x) {:dsp/float 1.0})))
+
 (dsp/defn oscillator-bank
   "Mono, unison-able oscillator bank: a band-limited saw and a band-limited
   pulse (PWM), plus a hard-synced slave saw, blended by `osc-mix` and
@@ -81,7 +90,7 @@
   [note bend detune osc-mix pulse-width pwm-depth sync-mix sync-ratio
    lfo-rate lfo-shape vibrato-depth]
   (let [vib (omkamra.dsp.library.oscillator/lfo lfo-rate lfo-shape)
-        bipolar (- (* 2.0 vib) 1.0)
+        bipolar (bipolar vib)
         frequency (omkamra.dsp.library.pitch/pitch->frequency
                    note bend (+ detune (* vibrato-depth bipolar)) 440.0 69.0)
         width (clamp (+ pulse-width (* pwm-depth bipolar))

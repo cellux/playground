@@ -348,22 +348,67 @@ endpoint returned 500) — both the same `portable-definition-source` gap.
 
 ---
 
+## 2027-01-01T19:39Z — P5: user macro expansion inside DSP bodies (§3.7)
+
+After this entry: `run-all!` green — JVM **507 tests / 3,965 assertions**, page
+**94/94 checks**, js **62/62 rows**, wasm **65/65 rows**, parity **367 cases, 0
+gaps (complete)**, coverage **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on
+every touched path.
+
+- `capture/macroexpand-forms` walks the *boxed* body — float boxing first, then
+  expansion, then dependency/constant collection on the expansion — so a macro's
+  float argument already carries `#dsp/float`. It is scope-aware (a `let`,
+  `dotimes`, or `with-buffers` binding is never a macro) and language-first (a
+  language symbol is never expanded); a syntax-quoted template's
+  `clojure.core/when` is normalized back to the language's `when`. The chain is
+  capped at 64 expansions per site.
+- `capture-function` takes an options map (`:language-symbol?`,
+  `:macroexpand-step`) supplied by each front end. On the JVM and under
+  ClojureScript macroexpansion (`dsp.cljc`), `macroexpand-step` resolves the
+  caller's Var, or the analyzer's `:require-macros`/`:use-macros`/same namespace
+  (`cljs-macro-var`), and invokes the macro with the definition site's `&env`.
+  In SCI (`sci.cljc` bootstrap) it is SCI's own `macroexpand-1`, with the capture
+  namespace seeded with `language-symbol?`.
+- The linker's `unsupported-special-forms` keeps `fn*`, `loop*`, `.`, `new`, …
+  out of call resolution, so a macro expanding to one fails at lowering with the
+  standard unsupported-expression diagnostic instead of a host `(var …)` error.
+- `portable-definition-source` reads with the `:clj` feature and carries a
+  file's top-level `defmacro` forms, so the reference synth's own macro is part
+  of the source its SCI check evaluates.
+- New `tests/macros.clj` covers expansion to arithmetic, `when`/`set!`, a
+  constant, a boxed float argument, syntax-quote normalization, built-in
+  precedence, the depth cap, unsupported special forms, the ClojureScript
+  analyzer resolution, and SCI.
+- Verified in the browser by the *reference instrument* check:
+  `reference-synth/oscillator-bank` now reads a `bipolar` macro, so the page's
+  own `.cljc` capture expands it and the two worlds' artifacts agree.
+
+**Failure shown (R5).** Setting the expansion limit to 1 failed
+`a-diverging-macro-hits-the-depth-cap` (`(not (= 64 1))`); restoring passed.
+Before `unsupported-special-forms` existed, a macro expanding to `fn*` failed at
+`def` time with a host `Unable to resolve var: user/fn*` instead of the standard
+diagnostic. The first browser run of the reference instrument failed on the
+unexpanded `(bipolar vib)` — a Shadow macro-cache staleness (`T6`), cleared by
+`clean-build!`.
+
+---
+
 ## HANDOFF
 
-**Next:** P5 — user macro expansion (§3.7). It shares the multi-world capture
-plumbing P1b just finished, and its `macroexpand-step` callback follows the same
-per-world pattern `resolved-constant` now uses.
+**Next:** P6 — recursive `dsp/defstruct` composition (§3.1). It is the last
+prerequisite for P7 (record/record-array parameters) and P8 (typed `:data`
+views), and it also unlocks constant `:init`/`:size` in struct fields.
 
-**Then:** P6 — recursive `dsp/defstruct` composition (§3.1), which also unlocks
-constant `:init`/`:size` in struct fields.
+**Then:** P7 — `defstruct`-typed record/record-array parameters (§3.2), which
+removes `^:process-scoped`.
 
 **Also owed:** browser (JavaScript/Wasm) runtime *checks* for the phases before
 P1b — P1a's unsigned literals, P2's control forms, P3's `:void` helpers, P4a's
-derived builtins, and P4b's `update-field!`. Those JVM tests only compile the IR
-for JavaScript and Wasm. P1b's constants now *have* a browser check (the source
-and reference-instrument equivalence checks), which is the pattern the others
-can follow.
+derived builtins, and P4b's `update-field!`. Their JVM tests only compile the IR
+for JavaScript and Wasm. P1b's constants and P5's macros now *have* browser
+checks (the source and reference-instrument equivalence checks), which is the
+pattern the others can follow.
 
-**Verified state.** `run-all!` green at **499/3,944** (JVM), **94/94** (page),
+**Verified state.** `run-all!` green at **507/3,965** (JVM), **94/94** (page),
 **62/62** (js), **65/65** (wasm), **367 cases, 0 gaps** (parity), coverage
 **94, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.

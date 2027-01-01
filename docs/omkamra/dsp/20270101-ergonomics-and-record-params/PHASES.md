@@ -127,15 +127,20 @@ failure was shown by removing the index pre-binding.
 `tests/update_field.clj` only compiles the IR for those targets. The `:dsp/dependencies`
 constant walker P1b adds must not capture `update-field!`'s callable `f`.
 
-## P5 — User macro expansion (§3.7)
+## P5 — User macro expansion (§3.7) *(done)*
 
 Scope-aware user macroexpansion in `capture/capture-function` *after* float
 boxing and *before* dependency/constant collection; `macroexpand-step` callbacks
 for JVM, CLJS, and SCI; bounded depth.
 
-**Gate:** JVM suite green; macros expanding to DSP forms and `#dsp/float`
-literals work in all three worlds; built-ins never hijacked; divergent macros
-refused.
+**Gate (met):** `run-all!` green (507/3,965 JVM, 94/94 page); `tests/macros.clj`
+covers DSP-form expansions, a boxed float argument, built-in precedence, the
+64-step depth cap, unsupported special forms, the ClojureScript analyzer
+resolution, and SCI. The ClojureScript half is verified in the browser by the
+reference-instrument check (`reference-synth` expands its own `bipolar` macro).
+R5 failures were shown for the depth cap and for the unsupported-special-form
+diagnostic. A Shadow macro-cache staleness (`T6`) was cleared with
+`clean-build!`.
 
 ## P6 — Recursive `dsp/defstruct` composition (§3.1)
 

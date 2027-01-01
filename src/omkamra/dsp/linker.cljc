@@ -34,6 +34,16 @@
            dsp/call}
         builtins/operators))
 
+(def ^:private unsupported-special-forms
+  "Clojure special forms the DSP language does not implement.
+
+  A body headed by one is not a call: leaving it unresolved lets lowering report
+  its standard unsupported-expression diagnostic instead of the macro emitting a
+  `(var …)` the host cannot resolve. A user macro that expands to `fn*`, `loop*`,
+  `.`, or `new` therefore fails at lowering, not at definition (`§3.7`)."
+  '#{fn* let* loop* recur do* if* case* deftype* reify* try catch finally throw
+     quote var . new clojure.core/import* monitor-enter monitor-exit})
+
 (defn- fail
   [message data]
   (error/fail message :invalid-definition data))
@@ -213,6 +223,7 @@
   (and (seq? form)
        (symbol? (first form))
        (not (contains? language-symbols (first form)))
+       (not (contains? unsupported-special-forms (first form)))
        (not (contains? record-names (first form)))))
 
 (defn- with-buffers-form?
@@ -564,6 +575,7 @@
               (let [head (first form)
                     out (if (and (symbol? head)
                                  (not (contains? language-symbols head))
+                                 (not (contains? unsupported-special-forms head))
                                  (not (contains? lexical head)))
                           (conj out {:symbol head :form form})
                           out)

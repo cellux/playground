@@ -144,6 +144,56 @@
                        [(linker/qualified-reference descriptor sym) dependency])))
              (sort-by str (:dsp/value-symbols descriptor))))
 
+     (clojure.core/defn- macro-language-symbol?
+       "Whether `symbol` is a form the DSP language owns, which a user macro may
+  never replace (`§3.7`)."
+       [symbol]
+       (contains? linker/language-symbols symbol))
+
+     (clojure.core/defn- cljs-macro-var
+       "The ClojureScript macro Var `head` names at the definition site, or nil.
+
+  A macro is resolved through `:require-macros`/`:use-macros` (or, for a
+  self-required `.cljc`, its own namespace) — never through `:requires` alone,
+  where a *function* of the same name lives. The macro namespace is a JVM
+  namespace, so `ns-resolve` finds the macro the ClojureScript compiler will
+  call."
+       [ns-map head]
+       (let [name (if (namespace head) (symbol (clojure.core/name head)) head)
+             target (if-let [prefix (namespace head)]
+                      (let [prefix (symbol prefix)]
+                        (or (get (:require-macros ns-map) prefix)
+                            (get (:requires ns-map) prefix)
+                            (when (= prefix (:name ns-map)) (:name ns-map))))
+                      (or (get (:use-macros ns-map) head)
+                          (:name ns-map)))]
+         (when (and target (find-ns target))
+           (ns-resolve target name))))
+
+     (clojure.core/defn- macroexpand-step
+       "One step of user macroexpansion at the definition site, or `form`
+  unchanged.
+
+  On the JVM the macro is a Var in the caller's namespace; under ClojureScript
+  macroexpansion it is found through the analyzer's `&env` (`cljs-macro-var`).
+  Either way it is invoked with the definition site's `&env`, exactly as the
+  compiler would."
+       [env form]
+       (let [head (first form)
+             v (when (symbol? head)
+                 (if-let [ns-map (:ns env)]
+                   (cljs-macro-var ns-map head)
+                   (ns-resolve *ns* head)))]
+         (if (and (var? v) (:macro (meta v)))
+           (apply @v form env (rest form))
+           form)))
+
+     (clojure.core/defn- capture-options
+       "The macro machinery a `dsp/defn`/`dsp/fn` capture hands `capture`."
+       [env]
+       {:language-symbol? macro-language-symbol?
+        :macroexpand-step (clojure.core/fn [form] (macroexpand-step env form))})
+
      (clojure.core/defn- capture-definition-form
        "The macro's expansion for a captured definition: its quoted descriptor, or —
   when it references external definitions or `def` constants — one that names
@@ -227,7 +277,8 @@
                (capture-definition-form
                 &env
                 (capture/capture-function "dsp/defn" name &form ns-name
-                                          aliases refers args)))))
+                                          aliases refers args
+                                          (capture-options &env))))))
 
      (clojure.core/defmacro fn
        "Capture an anonymous DSP definition as a value.
@@ -257,7 +308,8 @@
          (capture-definition-form
           &env
           (capture/capture-function "dsp/fn" (gensym "dsp-fn-") &form ns-name
-                                    aliases refers args))))
+                                    aliases refers args
+                                    (capture-options &env)))))
 
      (clojure.core/defmacro defstruct
        "Capture a DSP state-record shape as data bound to a Var.
