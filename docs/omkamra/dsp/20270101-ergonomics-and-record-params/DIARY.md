@@ -669,3 +669,21 @@ interpreter, keeping the `"JavaScript "`/`"Wasm "` row-name prefixes so
 those targets. **P8c** — shared `:data` layout structs, `pack.cljc`/`scan.cljc`
 record indices (`header-version` 8 → 9), the kernel reading through `data-field`,
 and the `D77` dependency check.
+
+---
+
+## 2027-01-01T22:25Z — P8b: the browser runtime half of `data-field`
+
+- **`harness/testbed.cljs`** gained a `packed-header` shape declared with
+  `omkamra.dsp.layout/defstruct` (so the page exercises the `:cljs` self-macro)
+  and a `struct-data-fixture` that increments a field by name and reads a second
+  record's field through `data-field`/`data-field-set!`.
+- **`struct-data-target-test`** compiles the fixture for one target, uploads a
+  fresh `Int32Array` (a store mutates it, so the oracle and the target do not
+  share one), runs one frame, and compares against the interpreter.
+- The two rows are `"JavaScript struct-typed data region"` and `"Wasm
+  struct-typed data region"`. Both carry the target prefix the existing
+  `"JavaScript "`/`"Wasm "` needles match, so no `suites.clj` change was needed
+  and coverage stays a whole partition.
+- A narrowed browser run over `"struct-typed data region"` passes both rows; the
+  testbed ClojureScript build compiles. `clj-kondo` and `cljfmt` clean.

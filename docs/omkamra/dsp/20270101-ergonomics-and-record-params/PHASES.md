@@ -189,12 +189,16 @@ layout, the re-export, the `:dsp/dependencies` entry, interpreter/JVM reads at
 `:f32` and `:f64`, nested/array-field reads, writes, and the five refusals;
 JavaScript and Wasm lower. `clj-kondo` and `cljfmt` clean.
 
-## P8b — Browser runtime checks for `data-field` (§3.9)
+## P8b — Browser runtime checks for `data-field` (§3.9) *(done)*
 
 A testbed fixture reads and writes a struct-typed `:data` region on JavaScript
 and Wasm, compared with the interpreter, with `"JavaScript "`/`"Wasm "` row-name
 prefixes so `suites/coverage` stays `:total? true`. This is the runtime half of
-"all four targets read/write struct-typed `:data`".
+"all four targets read/write struct-typed `:data`". The shape is declared with
+`omkamra.dsp.layout/defstruct`, so the page exercises its `:cljs` self-macro.
+
+**Gate (met):** the two page rows pass (`JavaScript struct-typed data region`,
+`Wasm struct-typed data region`); the testbed build compiles.
 
 ## P8c — XMP record-index packing (§3.9)
 

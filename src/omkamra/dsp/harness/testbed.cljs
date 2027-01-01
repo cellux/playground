@@ -15,6 +15,7 @@
             [omkamra.dsp.harness.compare :as compare]
             [omkamra.dsp.harness.vectors :as vectors]
             [omkamra.dsp :as dsp]
+            [omkamra.dsp.layout :as layout]
             [omkamra.dsp.event :as event]
             [omkamra.dsp.ir :as ir]
             [omkamra.dsp.modulation :as modulation]
@@ -1992,6 +1993,66 @@
                 :passed? true
                 :detail (str "summed a Uint8Array region, read its length, and"
                              " round-tripped an Int32Array region from the page")})))))))
+
+;; ---------------------------------------------------------------------------
+;; A struct-typed data region on the JavaScript and Wasm targets (§3.9)
+;; ---------------------------------------------------------------------------
+
+;; The shape is declared with `omkamra.dsp.layout/defstruct` — the runtime-only
+;; half a host packer shares — so the page exercises the `:cljs` self-macro and
+;; the same flattening the kernel's `data-field` reads.
+(layout/defstruct packed-header
+  [{:name version :type :int}
+   {:name count :type :int}
+   {:name name :type :int}])
+
+(dsp/defn struct-data-fixture
+  "Read a field by name and store one back into a struct-typed `:data` region."
+  {:process {:input false
+             :data [{:name :header :type :i32 :struct packed-header
+                     :access :read-write}]}}
+  []
+  (data-field-set! :header :version (+ (data-field :header :version) 1))
+  (int->float (+ (data-field :header :version)
+                 (data-field :header 1 :count))))
+
+(defn- packed-header-array
+  "A fresh upload: a store mutates it, so the interpreter oracle and the target
+  must not share one, as with the external-data check above."
+  []
+  (js/Int32Array. #js [10 2 7 100 5 6]))
+
+(defn- struct-data-target-test
+  "Compile the struct-typed data fixture for one target, upload an `Int32Array`,
+  run one frame, and compare the field read/write with the interpreter oracle."
+  [target]
+  (let [label (if (= :wasm target) "Wasm" "JavaScript")
+        row-name (str label " struct-typed data region")
+        interpreter-art (dsp/compile struct-data-fixture
+                                     {:target :interpreter :entry :process
+                                      :precision :f32})
+        _ (dsp/set-data! interpreter-art :header (packed-header-array))
+        iout (js/Float32Array. 1)
+        _ (dsp/process! interpreter-art {:output iout :frames 1
+                                         :sample-rate 48000.0})
+        expected (real->vector iout)
+        artifact (dsp/compile struct-data-fixture
+                              {:target target :entry :process :precision :f32})]
+    (-> (loaded-module artifact target)
+        (.then
+         (clojure.core/fn [loaded]
+           (let [runner (browser-host/process-runner artifact loaded)
+                 out (js/Float32Array. 1)]
+             (dsp/set-data! runner :header (packed-header-array))
+             (dsp/process! runner {:output out :frames 1 :sample-rate 48000.0})
+             (let [actual (real->vector out)]
+               (require! (= actual expected)
+                         (str "the " label " struct-typed data check drifted: "
+                              (pr-str actual) " vs " (pr-str expected)))
+               {:name row-name
+                :passed? true
+                :detail (str "read version, stored version+1, and read record 1's"
+                             " count by field name on " label)})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Exported telemetry slots on the JavaScript and Wasm targets (Ext 5, P3)
@@ -6590,6 +6651,10 @@
                      (fn [] (-> (data-buffer-target-test :js) (.then (fn [r] [r])))))
                    (when (selected? selection "Wasm external data buffers")
                      (fn [] (-> (data-buffer-target-test :wasm) (.then (fn [r] [r])))))
+                   (when (selected? selection "JavaScript struct-typed data region")
+                     (fn [] (-> (struct-data-target-test :js) (.then (fn [r] [r])))))
+                   (when (selected? selection "Wasm struct-typed data region")
+                     (fn [] (-> (struct-data-target-test :wasm) (.then (fn [r] [r])))))
                    (when (selected? selection "JavaScript telemetry slots")
                      (fn [] (telemetry-tests :js)))
                    (when (selected? selection "Wasm telemetry slots")
