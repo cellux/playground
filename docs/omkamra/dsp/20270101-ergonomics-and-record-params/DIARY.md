@@ -687,3 +687,37 @@ and the `D77` dependency check.
   and coverage stays a whole partition.
 - A narrowed browser run over `"struct-typed data region"` passes both rows; the
   testbed ClojureScript build compiles. `clj-kondo` and `cljfmt` clean.
+
+---
+
+## HANDOFF (after P8b)
+
+**Next:** P8c — the XMP record-index packing (`PHASES.md`). The DSP half is
+done: `data-field`/`data-field-set!` read and write struct-typed `:data` on all
+four targets, and `omkamra.dsp.layout` is the shared shape. What remains is the
+consumer:
+
+- put the shared `:data` layout structs (`header-layout`, `channel-layout`,
+  `instrument-layout`, `subinstrument-layout`, `envelope-layout`, `sample-layout`,
+  `program-layout`, `event-layout`) in `omkamra.xmp.state` (or `pack`), declared
+  with `omkamra.dsp.layout/defstruct` so the packer stays free of the compiler
+  (`D77`, `D4`);
+- switch `pack.cljc`/`scan.cljc` field maths to `layout/field-index`/
+  `region-stride` over those shapes, and convert `:subinstruments`/`:tracks`
+  element offsets to record indices (`header-version` 8 → 9);
+- declare the kernel's struct-typed `:data` regions with `:struct` and read them
+  through `data-field`; this is where §3.1's `:process :data` references are
+  collected.
+- a `D77` check that `omkamra.xmp.pack` pulls no `malli`/`squint`/`sci`/
+  `omkamra.dsp.compiler`.
+
+**Then:** P9 (`omkamra.dsp.instance`), P10 (the `omkamra.xmp` proving refactor),
+P11 (tooling/docs).
+
+**Also owed from before P8a:** browser runtime checks for P1a's unsigned
+literals, P2's control forms, P3's `:void` helpers, P4a's derived builtins, and
+P4b's `update-field!` — JVM tests compile their IR for JavaScript and Wasm only.
+
+**Verified state.** `run-all!` green at **544/4,074** (JVM), **96/96** (page),
+**63/63** (js), **66/66** (wasm), **369 cases, 0 gaps** (parity), coverage
+**96, 0 unowned**; `clj-kondo` and `cljfmt` clean on the touched paths.
